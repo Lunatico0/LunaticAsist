@@ -1,0 +1,10 @@
+{
+  "app": { "name": "Lunatic", "sessionBase": "lunatic" },
+  "user": { "displayName": "Usuario", "fullName": "", "company": "", "mentionAliases": [], "honorific": "" },
+  "locale": { "timezone": null, "tzLabel": "hora local", "htmlLang": "es", "style": "español neutro", "language": "español" },
+  "workspace": { "cwd": null, "roots": [], "sessionPrefix": null },
+  "projects": { "names": {}, "groupFolders": [] },
+  "teams": { "importantGroups": [], "importantPeople": [], "excludedGroups": [] },
+  "routine": { "enabled": false, "skill": "", "stateFile": "", "group": "asistente", "doneCommand": "", "publishDir": "", "publishSessionPath": "", "extraText": "" },
+  "claude": { "extraDeny": [] }
+}

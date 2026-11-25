@@ -1,0 +1,10 @@
+node_modules/
+data/
+profile.json
+local/
+docs/capturas/
+.playwright-mcp/
+tmp-*.yml
+.claude/
+LEEME-privado.md
+*.log

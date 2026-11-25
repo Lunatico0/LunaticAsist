@@ -1,0 +1,11 @@
+{
+  "name": "lunatic-asist",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lunatic: asistente personal local con chat de IA, calendario y plan del dia. Node sin dependencias.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  }
+}

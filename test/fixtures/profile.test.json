@@ -1,0 +1,33 @@
+{
+  "app": { "name": "Asistente Acme", "sessionBase": "asistente" },
+  "user": { "displayName": "Ana", "fullName": "Ana Torres", "company": "Acme", "mentionAliases": ["Ana", "Ani"], "honorific": "Mi señor" },
+  "locale": { "timezone": "America/Argentina/Buenos_Aires", "tzLabel": "hora Argentina", "htmlLang": "es-AR", "style": "español rioplatense con voseo", "language": "español rioplatense" },
+  "workspace": { "cwd": "C:/ws/acme", "roots": ["C:/ws/acme", "C:/ws/personal"], "sessionPrefix": "acme-" },
+  "projects": {
+    "names": {
+      "kiosko-minipos": "Kiosko MiniPOS",
+      "estudio-app-peluqueria": "Peluqueria",
+      "estudio-service": "Estudio Service",
+      "estudio-admin": "Estudio Admin",
+      "caja-minipos": "Caja MiniPOS",
+      "acme": "Acme"
+    },
+    "groupFolders": ["Kiosko", "Estudio"]
+  },
+  "teams": {
+    "importantGroups": [{ "name": "Kiosko Testing", "match": "exacta" }, { "name": "Kiosko", "match": "exacta" }],
+    "importantPeople": ["JD Kim"],
+    "excludedGroups": ["[Proyecto - Estudio]"]
+  },
+  "routine": {
+    "enabled": true,
+    "skill": "acme-daily-log",
+    "stateFile": "~/.claude/acme-day/state.json",
+    "group": "asistente",
+    "doneCommand": "node C:/ws/hooks/acme-day-start.mjs done asistente",
+    "publishDir": "C:/ws/acme-day/publish/",
+    "publishSessionPath": "C:/ws/acme/asistente",
+    "extraText": "pull de los grupos, snapshot del Planner, daily con el carryover"
+  },
+  "claude": { "extraDeny": ["Bash(flutter build:*)"] }
+}

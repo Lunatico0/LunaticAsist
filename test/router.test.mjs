@@ -1,0 +1,83 @@
+import "./helpers/profile.mjs";
+// Router de mensajes: qué va a una terminal, qué se contesta local, qué es consulta rápida
+// y qué sigue al chat como siempre.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { routeMessage, quickPendingFor, normalizeFarewell, QUICK_TTL_MS, QUICK_MAX_CHARS } from "../lib/router.mjs";
+
+test("routeMessage: los comandos interactivos van a una terminal con el texto tal cual", () => {
+  for (const c of ["login", "logout", "design-login", "permissions", "doctor", "terminal-setup", "ide", "status", "resume", "hooks", "agents", "memory", "plugin"]) {
+    assert.deepEqual(routeMessage(`/${c}`), { kind: "terminal", command: `/${c}` }, c);
+  }
+  assert.deepEqual(routeMessage("  /Login  "), { kind: "terminal", command: "/Login" }, "mayúsculas y espacios");
+  assert.deepEqual(routeMessage("/resume abc-123"), { kind: "terminal", command: "/resume abc-123" }, "con argumentos también");
+});
+
+test("routeMessage: /mcp y /config van a la terminal solo pelados", () => {
+  assert.deepEqual(routeMessage("/mcp"), { kind: "terminal", command: "/mcp" });
+  assert.deepEqual(routeMessage("/config"), { kind: "terminal", command: "/config" });
+  assert.equal(routeMessage("/mcp reconnect x").kind, "chat");
+  assert.equal(routeMessage("/config set theme dark").kind, "chat");
+});
+
+test("routeMessage: el resto de los comandos y los mensajes comunes siguen al chat", () => {
+  for (const t of ["/model opus", "/model", "/acme-daily-log", "/compact", "hola", "", "  ", "login", "a /login", "/", "//login"]) {
+    assert.deepEqual(routeMessage(t), { kind: "chat" }, JSON.stringify(t));
+  }
+});
+
+test("routeMessage: /estado es local; /teams y /hoy son consulta rápida, solo pelados", () => {
+  assert.deepEqual(routeMessage("/estado"), { kind: "local", command: "estado" });
+  assert.deepEqual(routeMessage("/Estado "), { kind: "local", command: "estado" });
+  assert.deepEqual(routeMessage("/teams"), { kind: "quick", command: "teams" });
+  assert.deepEqual(routeMessage("/hoy"), { kind: "quick", command: "hoy" });
+  assert.equal(routeMessage("/teams de ayer").kind, "chat");
+  assert.equal(routeMessage("/hoy y mañana").kind, "chat");
+  assert.equal(routeMessage("/estado del vivo").kind, "chat");
+});
+
+test("routeMessage: despedida exacta, normalizada (mayúsculas, espacios, puntuación final, acentos)", () => {
+  for (const t of ["hasta mañana", "Hasta mañana!", "  HASTA   MAÑANA.  ", "hasta manana", "chau", "Chau!!", "chau.", "nos vemos mañana", "Nos vemos manana...", "buenas noches", "Buenas noches!", "¡Buenas noches!"]) {
+    assert.deepEqual(routeMessage(t), { kind: "local", command: "farewell" }, JSON.stringify(t));
+  }
+});
+
+test("routeMessage: una despedida con un pedido NO es despedida", () => {
+  for (const t of ["hasta mañana, hacé X", "chau, mandale a Juan", "buenas noches. Antes, revisá el plan", "chau chau", "chauu", "hasta"]) {
+    assert.deepEqual(routeMessage(t), { kind: "chat" }, JSON.stringify(t));
+  }
+});
+
+test("normalizeFarewell: minúsculas, sin acentos, espacios colapsados, sin puntuación final", () => {
+  assert.equal(normalizeFarewell("  ¡Hasta   MAÑANA!!  "), "hasta manana");
+  assert.equal(normalizeFarewell("Buenas noches..."), "buenas noches");
+  assert.equal(normalizeFarewell("hasta mañana, hacé X"), "hasta manana, hace x");
+});
+
+const NOW = new Date("2026-11-23T13:00:00Z");
+const ago = (min) => new Date(NOW.getTime() - min * 60000).toISOString();
+
+test("quickPendingFor: dentro de los 10 minutos devuelve la línea compacta", () => {
+  assert.equal(QUICK_TTL_MS, 10 * 60 * 1000);
+  const line = quickPendingFor(NOW, { command: "teams", text: "Juan pidió el build de Kiosko.", at: ago(3) });
+  assert.match(line, /^\[Consulta rápida \(\/teams\) de hace 3 min/);
+  assert.match(line, /Juan pidió el build de Kiosko\.\]$/);
+  assert.doesNotMatch(line, /[–—]/);
+});
+
+test("quickPendingFor: vencido, consumido, futuro o vacío no devuelve nada", () => {
+  assert.equal(quickPendingFor(NOW, { command: "hoy", text: "x", at: ago(11) }), null, "vencido");
+  assert.equal(quickPendingFor(NOW, { command: "hoy", text: "x", at: ago(10.1) }), null, "apenas vencido");
+  assert.equal(quickPendingFor(NOW, { command: "hoy", text: "x", at: ago(2), consumed: true }), null, "consumido");
+  assert.equal(quickPendingFor(NOW, { command: "hoy", text: "x", at: new Date(NOW.getTime() + 60000).toISOString() }), null, "futuro");
+  assert.equal(quickPendingFor(NOW, null), null);
+  assert.equal(quickPendingFor(NOW, undefined), null);
+  assert.equal(quickPendingFor(NOW, { command: "hoy", text: "   ", at: ago(1) }), null, "sin texto");
+});
+
+test("quickPendingFor: la línea nunca pasa del tope de caracteres", () => {
+  assert.ok(QUICK_MAX_CHARS <= 600);
+  const line = quickPendingFor(NOW, { command: "hoy", text: "palabra ".repeat(400), at: ago(1) });
+  assert.ok(line.length <= QUICK_MAX_CHARS, String(line.length));
+  assert.match(line, /\.\.\.\]$/);
+});
