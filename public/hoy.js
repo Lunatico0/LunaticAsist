@@ -1,0 +1,465 @@
+// Lógica pura de la pantalla Hoy: la cola "Te necesitan" (cola de sesiones, mensajes para
+// responder y novedades importantes), estado de las sesiones, línea del proceso vivo, montos,
+// anillo de uso y línea de tiempo del día. Sin DOM ni fetch: la testea test/hoy.test.mjs.
+
+/** US$ con coma decimal ("US$ 1,62"). Sin dato (null, NaN, negativo): null. */
+export function formatUsd(usd) {
+  if (typeof usd !== "number" || !Number.isFinite(usd) || usd < 0) return null;
+  return `US$ ${usd.toFixed(2).replace(".", ",")}`;
+}
+
+/** Tokens legibles: 850, "12,3 k", "1,5 M". Sin dato: null. */
+export function formatTokens(n) {
+  if (typeof n !== "number" || !Number.isFinite(n) || n < 0) return null;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1).replace(".", ",")} M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1).replace(".", ",")} k`;
+  return String(Math.round(n));
+}
+
+const SRC = { teams: "Teams", outlook: "Outlook" };
+const KINDS = {
+  reply: { label: "Para responder", tone: "warning", icon: "chat" },
+  cold: { label: "Respuesta de una sesión", tone: "brand", icon: "agents" },
+  question: { label: "Pregunta de una sesión", tone: "warning", icon: "chat" },
+  decision: { label: "Decisión pendiente", tone: "warning", icon: "alert" },
+  teams: { label: "Para responder en Teams", tone: "warning", icon: "chat" },
+  info: { label: "Aviso de una sesión", tone: "info", icon: "info" },
+};
+/** Rótulo, tono (warning, info, brand) e ícono de una tarjeta. source: el de la novedad. */
+export function queueKindMeta(kind, source) {
+  if (kind === "nov") {
+    const label = source === "calendario" ? "Cambio en el calendario" : SRC[source] ? `Novedad de ${SRC[source]}` : "Novedad";
+    return { label, tone: "info", icon: source === "calendario" ? "calendar" : "info" };
+  }
+  return { ...(KINDS[kind] || KINDS.info) };
+}
+
+const GENERIC_RE = /^(.{0,60}\s)?(sent (a|an) (message|image|file|attachment|photo|gif|sticker|video|voice message)|envi[oó] (un|una) (mensaje|imagen|archivo|adjunto|foto|gif|sticker|video|audio)|te envi[oó] (un|una) [\p{L} ]+|\(image\)|\(imagen\)|imagen|image|archivo adjunto|attachment)\.?$/iu;
+/** ¿El aviso de Windows vino recortado, vacío o genérico? Mismo criterio que el server. */
+export function isCutText(text) {
+  const s = String(text || "").trim();
+  if (!s) return true;
+  if (/(\.\.\.|…)$/.test(s)) return true;
+  return GENERIC_RE.test(s);
+}
+
+const TITLE_CLIP = 90;
+const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
+const clip = (s, n) => (s.length > n ? s.slice(0, n - 1).trimEnd() + "…" : s);
+const REASON_VERB = { "mención": "te mencionó" };
+
+function queueCard(it) {
+  const meta = queueKindMeta(it.kind);
+  const base = { id: `q-${it.id}`, src: "queue", ref: it.id, kind: it.kind, ...meta, at: it.createdAt, options: it.options || [], item: it };
+  if (it.kind === "cold") {
+    const where = [it.from, it.project, "sesión de Claude Code"].filter(Boolean).join(" · ");
+    return { ...base, title: it.title || `Respuesta de ${it.from}`, where, quote: it.detail || null, note: it.text, estimateUsd: it.estimateUsd };
+  }
+  const text = String(it.text || "");
+  const title = it.title || clip(oneLine(text), TITLE_CLIP);
+  const quote = it.detail || (it.title || oneLine(text).length > TITLE_CLIP ? text : null);
+  return { ...base, title, where: [it.from, it.project].filter(Boolean).join(" · "), quote };
+}
+
+function inboxCard(it) {
+  return { id: `in-${it.id}`, src: "inbox", ref: it.id, kind: "reply", ...queueKindMeta("reply"), at: it.date || null, title: `${it.from} te escribió`, where: it.where || "", quote: it.text || "", draft: it.draft || null, link: it.link || null, item: it };
+}
+
+function novCard(n) {
+  const fullOk = Boolean(n.full && n.full.status === "ok");
+  const text = fullOk ? n.full.text : n.text || n.body || "";
+  const isCal = n.source === "calendario";
+  const who = n.sender || n.title || "";
+  const title = isCal || !n.sender ? n.title || who : `${who} ${REASON_VERB[n.reason] || "te escribió"}`;
+  const canFull = n.source === "teams" || n.source === "outlook";
+  return {
+    id: `nov-${n.id}`, src: "nov", ref: n.id, kind: "nov", ...queueKindMeta("nov", n.source), at: n.at || null,
+    title, where: isCal ? "Calendario" : n.chat || SRC[n.source] || "", quote: isCal ? null : text || null,
+    cut: canFull && !fullOk && isCutText(text), canFull, fullState: n.full ? n.full.status : null, item: n,
+  };
+}
+
+/**
+ * Tarjetas de "Te necesitan": ítems abiertos de la cola de sesiones, mensajes pendientes de
+ * responder y novedades importantes sin ver. La más vieja primero (la que más espera).
+ */
+export function buildQueue({ queue = [], inbox = [], novedades = [] } = {}) {
+  const cards = [
+    ...queue.map(queueCard),
+    ...inbox.filter((i) => i.status === "pendiente").map(inboxCard),
+    ...novedades.filter((n) => !n.seen && n.important !== false).map(novCard),
+  ];
+  const t = (c) => { const v = Date.parse(c.at); return Number.isNaN(v) ? Infinity : v; };
+  return cards.sort((a, b) => t(a) - t(b));
+}
+
+const safeUrl = (u) => {
+  try { return ["https:", "msteams:"].includes(new URL(String(u)).protocol); } catch { return false; }
+};
+/** Pasos de UI para el efecto de una opción resuelta (copy, open, toast). Nada vuelve a la sesión. */
+export function effectSteps(effect) {
+  if (!effect || !effect.action) return [];
+  const a = effect.action;
+  if (effect.kind === "local") return [{ do: "toast", text: effect.summary || "Listo", tone: "success" }];
+  if (a.type === "copy") return [{ do: "copy", text: a.text }, { do: "toast", text: "Copiado", tone: "success" }];
+  if (a.type === "open") return safeUrl(a.url) ? [{ do: "open", url: a.url }] : [];
+  if (a.type === "teams-reply") {
+    const steps = [{ do: "copy", text: a.text }];
+    if (safeUrl(a.url)) steps.push({ do: "open", url: a.url });
+    steps.push({ do: "toast", text: "Respuesta copiada: pegala en Teams", tone: "info" });
+    return steps;
+  }
+  return [];
+}
+
+/**
+ * "Leerla con mi próximo mensaje" (fría) o "Visto" (el resto). La fría queda abierta hasta tu
+ * próximo mensaje en esa conversación (el server la cierra entonces): no se resuelve, la tarjeta
+ * solo se colapsa. Visto la resuelve. resolve: llamar a /resolve; collapse: colapsar sin sacarla.
+ */
+export function laterOutcome(item) {
+  if (item && item.kind === "cold") return { resolve: false, collapse: true, tone: "info", text: "La leo con tu próximo mensaje" };
+  return { resolve: true, collapse: false, tone: "info", text: "Listo" };
+}
+
+/** Resultado de "Procesar ahora" (POST /api/queue/:id/process). done: la tarjeta sale de la lista. */
+export function processOutcome(status, body = {}) {
+  if (status === 200 && body.empty) return { done: true, tone: "info", text: "Ya no había respuestas pendientes" };
+  if (status === 200) return { done: true, tone: "success", text: "Procesando la respuesta: aparece en el chat" };
+  if (status === 409) return { done: false, tone: "info", text: body.error || "Ya la estoy procesando." };
+  if (status === 404) return { done: true, tone: "info", text: "Ya no estaba en la lista" };
+  return { done: false, tone: "danger", text: body.error || `Error ${status}` };
+}
+
+const STATES = {
+  "te necesita": { label: "Te necesita", tone: "warning" },
+  "respondió": { label: "Respondió", tone: "info" },
+  trabajando: { label: "Trabajando", tone: "success" },
+  "en espera": { label: "En espera", tone: "muted" },
+  inactiva: { label: "Inactiva", tone: "muted" },
+};
+export function sessionStateMeta(state) {
+  return { ...(STATES[state] || STATES["en espera"]) };
+}
+
+/**
+ * Línea del proceso vivo sobre el chat. warmMin: null si el proceso vivo está en esta
+ * conversación, si no los minutos de caliente que le quedan (0: fría).
+ */
+export function liveLine({ streaming = false, hasConv = false, warmMin } = {}) {
+  if (streaming) return { tone: "brand", text: "Proceso vivo respondiendo" };
+  if (!hasConv) return { tone: "muted", text: "Conversación nueva" };
+  if (warmMin === null) return { tone: "success", text: "Proceso vivo esperando: seguir esta conversación sale barato" };
+  if (typeof warmMin === "number" && warmMin > 0) return { tone: "success", text: `Conversación caliente por ${warmMin} min más` };
+  return { tone: "muted", text: "Conversación fría: el próximo mensaje recarga el contexto" };
+}
+
+/** stroke-dasharray del anillo de uso (r=9, circunferencia 56.55 ~ 57). */
+export function ringDash(pct) {
+  const p = typeof pct === "number" && Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : 0;
+  return `${(p * 0.5655).toFixed(1)} 57`;
+}
+
+/** Lecturas completas que quedan hoy (tope diario de Ajustes menos las usadas hoy). */
+export function fullReadsLeft({ max, fullReads, today }) {
+  const used = fullReads && fullReads.date === today ? Number(fullReads.count) || 0 : 0;
+  return Math.max(0, (Number(max) || 0) - used);
+}
+
+/** Qué tarjeta abrir después de sacar removedId de ids: la siguiente, o la anterior. */
+export function nextOpenId(ids, removedId) {
+  const i = ids.indexOf(removedId);
+  if (i < 0) return ids[0] ?? null;
+  return ids[i + 1] ?? ids[i - 1] ?? null;
+}
+
+/** Disposición de Hoy: "wide" suma la columna del día; "narrow" la lleva a un panel. */
+export function layoutFor(width) {
+  return width >= 1200 ? "wide" : "narrow";
+}
+
+/**
+ * Filas de la línea de tiempo del día. events: [{ id, time "HH:MM" local, startMs, endMs, title,
+ * meta?, kind "outlook" | "personal", allDay? }]. Suma la fila del cierre a closeTime.
+ * past: ya terminó; current: en curso; next: la primera que todavía no empezó.
+ */
+export function timelineRows(events, { nowMs, nowHHMM, closeTime }) {
+  const rows = [...(events || [])]
+    .sort((a, b) => (a.allDay ? -1 : 0) - (b.allDay ? -1 : 0) || String(a.time).localeCompare(String(b.time)) || a.startMs - b.startMs)
+    .map((e) => ({ ...e, past: e.endMs <= nowMs, current: e.startMs <= nowMs && nowMs < e.endMs, next: false }));
+  const nx = rows.find((r) => !r.allDay && r.startMs > nowMs);
+  if (nx) nx.next = true;
+  if (closeTime) {
+    const close = { id: "closing", kind: "closing", time: closeTime, title: "Cierre del día", past: nowHHMM >= closeTime, current: false, next: false };
+    const at = rows.findIndex((r) => !r.allDay && String(r.time) > closeTime);
+    rows.splice(at < 0 ? rows.length : at, 0, close);
+  }
+  return rows;
+}
+
+/** Costo (US$) de los mensajes del día dayKey. keyOf(ts): fecha local AAAA-MM-DD. Sin ninguno: null. */
+export function costOn(messages, dayKey, keyOf) {
+  let total = 0, any = false;
+  for (const m of messages || []) {
+    if (!m || typeof m.cost !== "number" || !Number.isFinite(m.cost) || !m.ts) continue;
+    if (keyOf(m.ts) !== dayKey) continue;
+    total += m.cost; any = true;
+  }
+  return any ? Math.round(total * 10000) / 10000 : null;
+}
+
+/** Despertares automáticos de hoy contra el tope de Ajustes. */
+export function wakesView(w) {
+  if (!w || typeof w.today !== "number") return { pct: 0, text: "sin dato", off: false };
+  const max = Number(w.max) || 0;
+  if (max <= 0) return { pct: 0, text: "apagados", off: true };
+  return { pct: Math.min(100, Math.round((w.today / max) * 100)), text: `${w.today} de ${max}`, off: false };
+}
+
+/** Una sola acción primaria a la vista: con borrador en el chat es Enviar; si no, la de la tarjeta abierta. */
+export function emphasis(hasDraft) {
+  return hasDraft ? { card: "glass", send: "primary" } : { card: "primary", send: "glass" };
+}
+
+// ---------- Sesiones: hilos entre el asistente y las sesiones de Claude Code ----------
+const INBOX = "asistente (inbox)";
+const tsOf = (m) => { const v = Date.parse(m && m.ts); return Number.isNaN(v) ? 0 : v; };
+
+/** Tono, etiqueta y espera de un hilo según el registro de sesiones y quién escribió último. */
+function threadState(reg, lastFromMe, waiting) {
+  if (waiting) return { tone: "success", stateLabel: "Trabajando en tu pedido" };
+  if (reg && (reg.state === "te necesita" || reg.state === "respondió")) {
+    const m = sessionStateMeta(reg.state);
+    return { tone: m.tone, stateLabel: m.label };
+  }
+  return lastFromMe ? { tone: "muted", stateLabel: "Le escribió el asistente" } : { tone: "info", stateLabel: "Escribió la sesión" };
+}
+
+/** Clave de una sesión, la misma que lib/sessions.mjs (keyOf): sin espacios a los costados y en minúsculas. */
+export const sessionKey = (name) => String(name || "").trim().toLowerCase();
+
+/**
+ * Hilos de /api/agents: uno por conversación, el más reciente primero. me: el nombre del proceso
+ * vivo del asistente (sus mensajes y los del buzón son "del asistente"). La etiqueta del server
+ * ordena el par alfabéticamente, así que el nombre de la sesión sale de sacar al asistente del par.
+ * rootProject: el proyecto donde corre el asistente, que no cuenta si hay otro.
+ * sessions: el registro de /api/sessions (estado de cada sesión por nombre).
+ */
+export function sessionThreads(messages, { me, rootProject, sessions = [] } = {}) {
+  const mine = (n) => n === me || n === INBOX;
+  const byKey = new Map();
+  for (const m of messages || []) {
+    if (!m || !m.conversation) continue;
+    if (!byKey.has(m.conversation)) byKey.set(m.conversation, []);
+    byKey.get(m.conversation).push(m);
+  }
+  const reg = new Map((sessions || []).map((s) => [sessionKey(s.name), s]));
+  const out = [];
+  for (const [key, list] of byKey) {
+    const msgs = list.slice().sort((a, b) => tsOf(a) - tsOf(b));
+    const parts = key.split("|");
+    const name = parts.find((p) => !mine(p)) || parts[0];
+    const all = [...new Set(msgs.flatMap((m) => [m.fromProject, m.toProject]).filter(Boolean))];
+    const non = all.filter((p) => p !== rootProject).sort();
+    const projects = non.length ? non : all.sort();
+    const last = msgs[msgs.length - 1];
+    const lastFromMe = mine(last.from);
+    const r = reg.get(sessionKey(name)) || null;
+    const waiting = Boolean(r && r.state === "trabajando");
+    out.push({
+      key, name, label: msgs[0].conversationLabel || key, msgs, last, count: msgs.length, projects, project: projects[0] || "Otros",
+      lastFromMe, waiting, session: r, preview: `${last.summary ? `${last.summary}: ` : ""}${last.body || ""}`, ...threadState(r, lastFromMe, waiting),
+    });
+  }
+  return out.sort((a, b) => tsOf(b.last) - tsOf(a.last));
+}
+
+/** Filtro de la lista: proyecto ("all" o uno) y texto en el nombre, el resumen o el cuerpo. */
+export function filterThreads(threads, { project = "all", q = "" } = {}) {
+  const s = String(q || "").trim().toLowerCase();
+  return (threads || []).filter((t) => (project === "all" || t.projects.includes(project))
+    && (!s || t.name.toLowerCase().includes(s) || t.msgs.some((m) => `${m.summary || ""} ${m.body || ""}`.toLowerCase().includes(s))));
+}
+
+/** Grupos por proyecto principal, en el orden del hilo más reciente de cada uno. */
+export function groupThreads(threads) {
+  const groups = new Map();
+  for (const t of threads || []) {
+    if (!groups.has(t.project)) groups.set(t.project, []);
+    groups.get(t.project).push(t);
+  }
+  return [...groups].map(([name, list]) => ({ name, threads: list }));
+}
+
+/** Iniciales del avatar: hasta dos palabras. El asistente (vivo o buzón) lleva su marca. */
+export function initials(name, { me, mark } = {}) {
+  if (name === me || name === INBOX) return mark || "A";
+  const w = String(name || "").split(/[-_\s]+/).filter(Boolean);
+  return w.length ? w.slice(0, 2).map((x) => x[0]).join("").toUpperCase() : "?";
+}
+
+/**
+ * Pedido mandado desde "Pedir" ({ at, text }): se ve como mensaje sin confirmar hasta que aparece
+ * el mensaje real del asistente a la sesión, y el hilo espera hasta que la sesión contesta.
+ * answered: la sesión ya contestó, el pedido se puede olvidar. Sin pedido devuelve el mismo hilo.
+ */
+export function applyPending(thread, pending, me) {
+  if (!thread || !pending) return thread;
+  const at = Date.parse(pending.at) || 0;
+  const after = thread.msgs.filter((m) => tsOf(m) >= at);
+  const sent = after.some((m) => m.from === me && m.to === thread.name);
+  const answered = after.some((m) => m.from === thread.name);
+  const msgs = sent || answered ? thread.msgs : [...thread.msgs, { from: me, to: thread.name, body: pending.text, summary: "", pending: true, ts: pending.at }];
+  const waiting = thread.waiting || !answered;
+  return { ...thread, msgs, waiting, answered, ...threadState(thread.session, thread.lastFromMe, waiting) };
+}
+
+// ---------- Calendario: preparación por reunión ----------
+/** Anticipación legible, igual que lib/prep.mjs: "45 min", "2 h", "1 h 30 min". */
+export function fmtLead(m) {
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60), r = m % 60;
+  return r ? `${h} h ${r} min` : `${h} h`;
+}
+
+/** Preparación de una reunión (event.prep de /api/calendar). timeOf(iso): "HH:MM" local. text: el del item del plan. */
+export function prepView(prep, { timeOf, text = "" } = {}) {
+  if (!prep) return null;
+  if (!prep.enabled) return { on: false, line: "", text: "", leadMin: prep.leadMin, done: false };
+  const when = prep.at && timeOf ? `${timeOf(prep.at)} · ` : "";
+  return { on: true, line: `Preparación ${when}${fmtLead(prep.leadMin)} antes`, text: text || "", leadMin: prep.leadMin, done: Boolean(prep.done) };
+}
+
+/** ¿Se le puede prender la preparación? Reuniones de Outlook, ni de día completo ni canceladas. */
+export function canPrep(ev) {
+  return Boolean(ev && ev.prep && ev.kind !== "personal" && !ev.isAllDay && !ev.isCancelled);
+}
+
+/** Anticipación escrita a mano: vacío = la de Ajustes (null); si no, minutos enteros de 0 a 1440. */
+export function parseLead(v) {
+  const s = String(v ?? "").trim();
+  if (!s) return { ok: true, value: null };
+  if (!/^\d+$/.test(s) || Number(s) > 1440) return { ok: false, error: "Poné minutos enteros, de 0 a 1440." };
+  return { ok: true, value: Number(s) };
+}
+
+/** Aviso después de POST /api/calendar/:id/prep. req: lo pedido; res: la respuesta. */
+export function prepToast(req, res) {
+  if (res && res.reason) return { tone: "info", text: res.reason };
+  const p = (res && res.prep) || {};
+  if (!req.enabled) return { tone: "success", text: "Preparación apagada" };
+  if (typeof req.leadMin === "number") return { tone: "success", text: `Anticipación guardada: ${fmtLead(p.leadMin)} antes` };
+  return { tone: "success", text: `Preparación prendida: ${fmtLead(p.leadMin)} antes` };
+}
+
+/**
+ * Posición del popover de un evento, relativa al contenedor box: a la derecha del evento si
+ * entra, si no a la izquierda, si no pegado al borde; y sin salirse por abajo.
+ */
+export function popPlace(ev, box, { w, h, gap = 8, margin = 12 }) {
+  const maxL = box.width - margin - w;
+  let left = ev.right - box.left + gap;
+  if (left > maxL) left = ev.left - box.left - gap - w;
+  if (left < margin) left = Math.max(margin, Math.min(maxL, margin));
+  let top = ev.top - box.top;
+  const maxT = box.height - margin - h;
+  if (top > maxT) top = maxT;
+  return { left, top: Math.max(margin, top) };
+}
+
+// ---------- cierre del día ----------
+const PLAN_FROM = "Plan de hoy";
+/**
+ * Pendientes del cierre a partir de GET /api/closing/summary: cola abierta, Teams sin responder
+ * y plan de hoy sin hacer. Cada uno { id, src, text, from }: from es el origen que se lee abajo.
+ */
+export function closingPending(summary) {
+  const p = (summary && summary.pending) || {};
+  const queue = (p.queue || []).map((it) => ({ id: it.id, src: "queue", text: it.title || it.text, from: `${queueKindMeta(it.kind).label} · ${it.from}` }));
+  const inbox = (p.inbox || []).map((it) => ({ id: it.id, src: "inbox", text: it.text, from: `Para responder · Teams, ${it.from}` }));
+  const plan = (p.plan || []).map((it) => ({ id: it.id, src: "plan", text: it.text, from: it.time ? `${PLAN_FROM} · ${it.time}` : PLAN_FROM }));
+  return [...queue, ...inbox, ...plan];
+}
+
+const DECISIONS = ["move", "discard"];
+/** decisions de POST /api/closing: una por pendiente, "move" salvo que choices diga otra cosa válida. */
+export function closingDecisions(pending, choices = {}) {
+  const c = choices || {};
+  return Object.fromEntries((pending || []).map((p) => [p.id, DECISIONS.includes(c[p.id]) ? c[p.id] : "move"]));
+}
+
+/** Alterna un pendiente entre pasa a mañana y se descarta (sin decisión cuenta como pasa a mañana). */
+export function toggleDecision(choices, id) {
+  return { ...(choices || {}), [id]: (choices || {})[id] === "discard" ? "move" : "discard" };
+}
+
+/** ¿Se puede cerrar? El server exige una decisión válida para cada pendiente de la cola. */
+export function canClose(pending, decisions) {
+  const d = decisions || {};
+  return (pending || []).every((p) => DECISIONS.includes(d[p.id]));
+}
+
+/** Etiqueta del pendiente según su decisión. */
+export function pendingTag(decision) {
+  return decision === "discard" ? { label: "Se descarta", move: false } : { label: "Pasa a mañana", move: true };
+}
+
+/** Texto del botón primario: cuántos pasan a mañana, o Cerrar todo si no pasa ninguno. */
+export function closeLabel(decisions) {
+  const n = Object.values(decisions || {}).filter((d) => d === "move").length;
+  return n ? `Pasar ${n} a mañana y cerrar` : "Cerrar todo";
+}
+
+/** Línea de costo del cierre: US$ como dato principal, despertares, uso de 5 h y tokens como detalle. */
+export function closingCost({ usd, wakes, fivePct, inputTokens, outputTokens } = {}) {
+  const n = Number(wakes) || 0;
+  const tin = formatTokens(inputTokens), tout = formatTokens(outputTokens);
+  return {
+    usd: formatUsd(usd) || formatUsd(0),
+    wakes: n ? `en ${n} ${n === 1 ? "despertar" : "despertares"}` : "sin despertares automáticos",
+    usage: typeof fivePct === "number" && Number.isFinite(fivePct) ? `Uso de 5 h al ${fivePct} %.` : "",
+    tokens: tin && tout ? `${tin} tokens de entrada y ${tout} de salida` : null,
+  };
+}
+
+/** Primera letra en minúscula, salvo un nombre propio o una sigla al principio. */
+function lowerLead(s) {
+  const [w1, w2] = s.split(/\s+/);
+  if (w1.length > 1 && w1 === w1.toUpperCase()) return s;
+  if (w2 && /^\p{Lu}/u.test(w2)) return s;
+  return s.charAt(0).toLowerCase() + s.slice(1);
+}
+/** Mejoras para proponer: cuántas ideas abiertas quedan guardadas y cuáles. Sin notas, null. */
+export function notesLine(notes) {
+  const list = (notes || []).map((n) => lowerLead(String(n.text || "").trim().replace(/[.\s]+$/, ""))).filter(Boolean);
+  if (!list.length) return null;
+  const n = list.length;
+  const joined = n === 1 ? list[0] : `${list.slice(0, -1).join(", ")} y ${list.at(-1)}`;
+  return { lead: n === 1 ? "1 idea abierta queda guardada, sin fecha:" : `${n} ideas abiertas quedan guardadas, sin fecha:`, list: `${joined}.` };
+}
+
+/** Estado después de Hoy trabajo tarde o Seguir 30 min. time: la hora local del próximo aviso. */
+export function closingBack(answer, time = null) {
+  if (answer === "late") return { title: "Listo, hoy no te pregunto más", text: "Lo automático sigue andando. Cuando quieras cerrar, está en el anillo de uso de arriba." };
+  if (answer === "snooze") return { title: time ? `Te pregunto de nuevo a las ${time}` : "Te pregunto de nuevo en 30 min", text: "Mientras tanto, todo sigue igual." };
+  return null;
+}
+
+// ---------- ajustes ----------
+/** Presupuesto diario en % de la semanal. null es automático: 100 / días hábiles (mismo cálculo que lib/usage.mjs). */
+export function dailyPctView(settings) {
+  const s = settings || {};
+  const days = Array.isArray(s.workdays) ? s.workdays.length : 5;
+  const autoValue = days > 0 ? Math.round(100 / days) : 100;
+  const own = s.dailyUsagePct;
+  const auto = own === null || own === undefined || own === "";
+  return { auto, value: auto ? autoValue : Number(own), autoValue };
+}
+
+/** Entero de min a max a partir de lo que escribió el usuario. empty: vacío vale null. */
+export function parseIntIn(raw, min, max, { empty = false } = {}) {
+  const s = String(raw ?? "").trim();
+  if (!s && empty) return { ok: true, value: null };
+  if (!/^\d+$/.test(s) || Number(s) < min || Number(s) > max) return { ok: false, error: `Poné un número entero de ${min} a ${max}.` };
+  return { ok: true, value: Number(s) };
+}

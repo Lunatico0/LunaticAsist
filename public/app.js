@@ -5,13 +5,14 @@ import { ghostFor, tabComplete, createDrafts } from "/suggest.js";
 import * as T from "/lib/time.mjs";
 import { computePrep, describePrep } from "/lib/prep.mjs";
 import { usageView, usageSummary } from "/lib/usage.mjs";
+import * as H from "/hoy.js";
 // Import tolerante: con un server viejo (sin /lib/notes.mjs) la app sigue andando, solo sin el bloque de mejoras.
 const NOTES = await import("/lib/notes.mjs").catch(() => null);
 
 // ---------- utilidades ----------
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
-const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 const reduced = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -27,11 +28,15 @@ async function api(method, path, body) {
 
 const S = {
   status: null, plan: null, calendar: null, inbox: null, agents: null, settings: null,
-  route: "chat", cal: { view: window.innerWidth < 860 ? "day" : "workweek", date: null, keepScroll: false },
-  personal: null, novedades: null, notes: null,
+  route: "hoy", cal: { view: window.innerWidth < 860 ? "day" : "workweek", date: null, keepScroll: false },
+  personal: null, novedades: null, notes: null, queue: null, sessions: null,
+  hoy: { open: undefined, dayOpen: false }, // open: tarjeta abierta de Te necesitan (undefined: la primera; null: ninguna)
   chat: { convs: [], conv: null, streaming: false, att: [] }, // att: imágenes elegidas para el próximo mensaje (todavía sin subir)
   ag: { project: "all", q: "", showAll: new Set() },
-  off: false, closingOpen: false,
+  // Sesiones: hilo elegido (nombre de la sesión), filtros, pedidos mandados con "Pedir" por sesión
+  // ({ at, text }), borradores por sesión y el popover "Abrir".
+  ses: { sel: null, project: "all", q: "", pending: {}, drafts: {}, asking: null, open: false, openProject: "", openText: "" },
+  off: false, closingOpen: false, closeMoved: 0,
   // Lo que la UI necesita del perfil (GET /api/profile). Hasta que llega, valores genéricos.
   profile: { appName: "Lunatic", displayName: "", tzLabel: "hora local", rootProject: "", htmlLang: "es" },
 };
@@ -185,14 +190,19 @@ function applyTheme(theme) {
   store.set("asistente-theme", document.documentElement.dataset.theme);
 }
 
-// ---------- sidebar ----------
-const NAV = [
-  { to: "chat", label: "Chat", icon: "chat" },
-  { to: "hoy", label: "Hoy", icon: "sun" },
-  { to: "calendario", label: "Calendario", icon: "calendar" },
-  { to: "agentes", label: "Agentes", icon: "agents" },
-  { to: "ajustes", label: "Ajustes", icon: "sliders" },
+// ---------- barra superior ----------
+// Pestañas de la barra. Una pantalla nueva (Sesiones, Calendario, Cierre) se suma acá y en VIEWS:
+// { to: ruta, label, count?: () => número para el contador }. El resto de la barra no cambia.
+const TABS = [
+  { to: "hoy", label: "Hoy", count: () => hoyQueue().length },
+  { to: "sesiones", label: "Sesiones" },
+  { to: "calendario", label: "Calendario" },
 ];
+// Título de la pestaña del navegador por ruta.
+const TITLES = { hoy: "Hoy", sesiones: "Sesiones", agentes: "Sesiones", calendario: "Calendario", ajustes: "Ajustes" };
+const isWide = () => H.layoutFor(window.innerWidth) === "wide";
+let popOpen = null; // popover abierto de la barra: "meet", "usage" o null
+
 function assistantChip() {
   const a = S.status && S.status.assistant;
   if (!a) return chip("neutral", "Cargando");
@@ -201,24 +211,10 @@ function assistantChip() {
   const [tone, txt] = map[a.reason] || ["neutral", "En pausa"];
   return chip(tone, txt, { icon: "power" });
 }
-// Sidebar plegable a un riel de íconos. Se recuerda; sin elección, por debajo de 1400 px arranca plegado.
-function sideMode() {
-  const v = store.get("asistente-side");
-  return v === "rail" || v === "full" ? v : (window.innerWidth < 1400 ? "rail" : "full");
-}
-function toggleSide() {
-  store.set("asistente-side", sideMode() === "rail" ? "full" : "rail");
-  renderSidebar();
-  requestAnimationFrame(() => { const b = $("[data-side-toggle]"); if (b) b.focus(); });
-}
-// Medidor de uso de Claude: barras con % y reinicio; compacto en el riel (barras verticales con tooltip).
-function usageMeter(compact) {
+// Medidor de uso de Claude (Ajustes y el popover de uso): barras con % y reinicio.
+function usageMeter() {
   const v = usageView(S.usage, new Date());
-  const tip = usageSummary(S.usage, new Date());
   const rows = ["five_hour", "seven_day"].map((k) => v[k]);
-  if (compact) {
-    return `<div class="usage usage-rail" role="img" aria-label="${esc(tip.replace(/\n/g, ". "))}" title="${esc(tip)}">${rows.map((w) => `<span class="ubar-v" data-level="${w.level}"><i style="height:${w.pct ?? 0}%"></i></span>`).join("")}</div>`;
-  }
   return `<div class="usage" role="group" aria-label="Uso de Claude">${rows.map((w) => `<div class="urow" data-level="${w.level}">
       <div class="uhead"><span>${w.label}</span><span class="mono">${w.pct === null ? "sin dato" : w.pct + " %"}</span></div>
       <div class="ubar" role="meter" aria-label="${w.label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${w.pct ?? 0}"${w.pct === null ? ' aria-valuetext="sin dato"' : ""}><i style="width:${w.pct ?? 0}%"></i></div>
@@ -226,45 +222,142 @@ function usageMeter(compact) {
     <p class="umeta">${esc(v.updated)}. Solo se actualiza cuando corre Claude.</p></div>`;
 }
 function refreshUsage() {
-  for (const el of document.querySelectorAll("[data-usage-slot]")) el.innerHTML = usageMeter(el.dataset.usageSlot === "rail");
+  for (const el of document.querySelectorAll("[data-usage-slot]")) el.innerHTML = usageMeter();
+  renderTopbar();
 }
-function renderSidebar() {
-  const pending = ((S.inbox && S.inbox.items) || []).filter((i) => i.status === "pendiente").length
-    + ((S.novedades && S.novedades.items) || []).filter((n) => !n.seen && n.important !== false).length;
-  const theme = document.documentElement.dataset.theme;
-  const rail = sideMode() === "rail";
-  document.body.dataset.side = rail ? "rail" : "full";
+/** Próxima reunión (o la que está en curso) con su cuenta regresiva. */
+function nextMeet() {
+  const n = T.nextEvent((S.calendar && S.calendar.events) || [], new Date());
+  if (!n) return null;
+  const e = n.event, startKey = T.localDateKey(new Date(e.start)), today = T.localDateKey();
+  const ms = n.ongoing ? Date.parse(e.end) - Date.now() : Date.parse(e.start) - Date.now();
+  const day = startKey === today ? "hoy" : startKey === T.addDays(today, 1) ? "mañana" : `${T.dayShort(startKey)} ${T.shortDate(startKey)}`;
+  return { e, ongoing: n.ongoing, ms, day, isToday: startKey === today };
+}
+function meetPill(wide) {
+  const n = nextMeet();
+  if (!n) return "";
+  const when = n.ongoing ? "en curso" : n.isToday ? `en ${T.formatCountdown(n.ms)}` : n.day;
+  return `<button type="button" class="pill" data-pop="meet" aria-expanded="${popOpen === "meet"}" aria-controls="pop-meet" aria-label="${esc(n.ongoing ? "Reunión en curso" : "Próxima reunión")}: ${esc(n.e.subject)}, ${esc(when)}. Ver detalle">
+    <span class="pill-ic" aria-hidden="true">${icon("video", 16)}</span><span class="mono pill-num">${esc(T.localTime(new Date(n.e.start)))}</span>${wide ? `<span class="ellipsis pill-title">${esc(n.e.subject)}</span>` : ""}<span class="muted pill-when">${esc(when)}</span></button>`;
+}
+function meetPop() {
+  const n = nextMeet();
+  if (!n) return "";
+  const e = n.e, today = T.localDateKey();
+  const lead = (S.settings && S.settings.prepLeadMinutes) || 120;
+  const evs = (S.calendar && S.calendar.events) || [];
+  // Nota de preparación: solo si un ítem del plan de hoy está ligado a esta reunión.
+  const prepIt = (((S.plan && S.plan.days) || {})[today] || []).find((it) => it.meetingRef && !it.done && (computePrep(it, evs, lead).meeting || {}).id === e.id);
+  const prep = prepIt ? `<div class="note note-brand"><span class="ctime">${esc(describePrep(computePrep(prepIt, evs, lead)))}</span><span class="sm">${esc(prepIt.text)}</span></div>` : "";
+  const org = e.organizer && e.organizer.name ? ` · ${esc(e.organizer.name)}` : "";
+  return `<div class="lg-glass pop" data-level="3" role="dialog" aria-label="${n.ongoing ? "Reunión en curso" : "Próxima reunión"}" id="pop-meet" style="width:320px">
+    <div class="row between"><span class="eyebrow brand">${n.ongoing ? "Reunión en curso" : "Próxima reunión"}</span>${chip("brand", n.day, { icon: "clock" })}</div>
+    <div><p class="pop-big" data-countdown>${n.ongoing ? "Termina en " : "En "}${esc(T.formatCountdown(n.ms))}</p><p class="pop-what">${esc(e.subject)}</p><p class="sm muted pop-meta">${esc(evRange(e))}${org}</p></div>
+    ${prep}
+    <div class="actions">${e.teamsUrl ? `<a class="lg-btn lg-btn-glass" data-size="sm" href="${esc(e.teamsUrl)}" target="_blank" rel="noopener noreferrer">${icon("video")}<span>Unirme en Teams</span></a>` : ""}<a class="lg-btn lg-btn-ghost" data-size="sm" href="#/calendario"><span>Ver en el calendario</span></a></div>
+  </div>`;
+}
+function dayPill() {
+  if (S.route !== "hoy" || isWide()) return "";
+  const items = (((S.plan && S.plan.days) || {})[T.localDateKey()]) || [];
+  return `<button type="button" class="pill" data-day-toggle aria-expanded="${Boolean(S.hoy.dayOpen)}" aria-controls="hoy-day">
+    <span class="pill-ic" aria-hidden="true">${icon("list", 16)}</span><span>Mi día</span>${items.length ? `<span class="mono muted pill-sub">${items.filter((i) => i.done).length}/${items.length}</span>` : ""}</button>`;
+}
+function usagePill() {
+  const w = usageView(S.usage, new Date()).five_hour;
   const a = S.status && S.status.assistant;
-  const closedToday = Boolean(a && a.reason === "cerrado-hoy");
-  const toggle = `<button type="button" class="side-toggle" data-side-toggle aria-expanded="${!rail}" aria-controls="sidebar" aria-keyshortcuts="Control+B" aria-label="${rail ? "Desplegar el menú" : "Plegar el menú"}" title="${rail ? "Desplegar" : "Plegar"} el menú (Ctrl+B)">${icon("sidebar", 18)}</button>`;
-  $("#sidebar").innerHTML = `
-    <div class="lg-brand"><span class="lg-brand-mark" aria-hidden="true">${esc(brandMark())}</span><span class="lg-brand-name">${esc(S.profile.appName)}</span>${toggle}</div>
-    <nav class="lg-nav" aria-label="Secciones"><span class="lg-nav-pill" aria-hidden="true"></span>
-      ${NAV.map((n) => { const badge = n.to === "hoy" && pending ? pending : 0; return `<a href="#/${n.to}" class="lg-nav-item"${S.route === n.to ? ' aria-current="page"' : ""}${rail ? ` title="${n.label}${badge ? ` (${badge} pendientes)` : ""}" aria-label="${n.label}${badge ? `, ${badge} pendientes y novedades` : ""}"` : ""}>${icon(n.icon)}<span class="nav-label">${n.label}</span>${badge ? `<span class="lg-nav-badge" aria-label="${badge} pendientes y novedades">${badge}</span>` : ""}</a>`; }).join("")}
-    </nav>
-    <div class="side-status">
-      <div data-usage-slot="${rail ? "rail" : "full"}">${usageMeter(rail)}</div>
-      ${rail
-        ? `<span class="rail-dot" data-on="${Boolean(a && a.on)}" role="img" aria-label="Asistente ${a && a.on ? "activo" : "en pausa"}" title="Asistente ${a && a.on ? "activo" : "en pausa"}"></span>`
-        : `<div class="row"><span class="small muted">Asistente</span>${assistantChip()}</div>`}
-      <div class="row"><span class="small muted side-label">${closedToday ? "Reabrir" : "Cerrar por hoy"}</span>${btn(closedToday ? "Reabrir el asistente" : "Cerrar por hoy", { variant: "ghost", size: "sm", icon: "power", iconOnly: true, attrs: "data-close-today" })}</div>
-      <div class="row"><span class="small muted side-label">Tema ${theme === "light" ? "Niebla" : "Noche"}</span>${btn(theme === "light" ? "Pasar a Noche" : "Pasar a Niebla", { variant: "ghost", size: "sm", icon: theme === "light" ? "moon" : "sun", iconOnly: true, attrs: "data-theme-toggle" })}</div>
-    </div>`;
-  movePill();
-  $("[data-side-toggle]").addEventListener("click", toggleSide);
-  $("[data-close-today]").addEventListener("click", closedToday ? reopenToday : confirmCloseToday);
-  $("[data-theme-toggle]").addEventListener("click", async () => {
+  const on = Boolean(a && a.on);
+  return `<button type="button" class="pill" data-pop="usage" aria-expanded="${popOpen === "usage"}" aria-controls="pop-usage" aria-label="Uso de Claude ${w.pct === null ? "sin dato" : w.pct + " %"}, asistente ${on ? "activo" : "en pausa"}. Ver detalle">
+    <svg class="ring" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="9" class="ring-bg"></circle><circle cx="12" cy="12" r="9" class="ring-fg" data-level="${w.level}" style="stroke-dasharray:${H.ringDash(w.pct)}"></circle></svg>
+    <span class="mono pill-num">${w.pct === null ? "sin dato" : w.pct + " %"}</span><span class="dot" data-tone="${on ? "success" : "muted"}"></span></button>`;
+}
+/** Conversación abierta en el chat: su metadato (costo, minutos de caliente) de GET /api/chat. */
+const convMeta = () => (S.chat.conv && S.chat.convs.find((c) => c.id === S.chat.conv.id)) || null;
+function liveState() {
+  const meta = convMeta();
+  return H.liveLine({ streaming: S.chat.streaming, hasConv: Boolean(S.chat.conv && S.chat.conv.messages.length), warmMin: meta ? meta.warmMin : undefined });
+}
+function usagePop() {
+  const v = usageView(S.usage, new Date());
+  const wk = H.wakesView(S.status && S.status.wakes);
+  const ll = liveState();
+  const convToday = H.formatUsd(H.costOn(S.chat.conv && S.chat.conv.messages, T.localDateKey(), (ts) => T.localDateKey(new Date(ts))));
+  const ct = (S.status && S.status.costToday) || {};
+  const tok = ct.inputTokens || ct.outputTokens ? `${H.formatTokens(ct.inputTokens || 0)} de entrada, ${H.formatTokens(ct.outputTokens || 0)} de salida` : "";
+  const theme = document.documentElement.dataset.theme;
+  const urow = (label, pct, level, meta, valText) => `<div class="urow" data-level="${level}"><div class="uhead"><span>${label}</span><span class="mono xs">${valText}</span></div><div class="ubar" role="meter" aria-label="${label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}"><i style="width:${pct ?? 0}%"></i></div><span class="xs muted">${meta}</span></div>`;
+  return `<div class="lg-glass pop" data-level="3" role="dialog" aria-label="Uso y estado" id="pop-usage" style="width:320px">
+    <div class="row between"><span class="sm">Asistente</span>${assistantChip()}</div>
+    ${["five_hour", "seven_day"].map((k) => { const w = v[k]; return urow(k === "five_hour" ? "Sesión de 5 h" : "Semanal", w.pct, w.level, `${w.levelText ? `<strong>${esc(w.levelText)}.</strong> ` : ""}${esc(w.reset)}`, w.pct === null ? "sin dato" : w.pct + " %"); }).join("")}
+    ${urow("Despertares automáticos hoy", wk.pct, wk.pct >= 100 ? "danger" : "ok", wk.off ? "Apagados en Ajustes: lo que contestan las sesiones espera tu próximo mensaje" : "Pasado el tope, lo que contestan las sesiones espera tu próximo mensaje", esc(wk.text))}
+    <hr class="divider">
+    <div class="col" style="gap:6px">
+      <span class="row sm"><span class="dot" data-tone="${ll.tone}"></span>${esc(ll.text)}</span>
+      ${ll.tone === "success" ? `<span class="xs muted">Procesar una respuesta ahora sale barato. Después se enfría y retomarla recarga todo el contexto.</span>` : ""}
+      <span class="xs muted">Gastado hoy en esta conversación: <span class="mono ink">${esc(convToday || "US$ 0,00")}</span></span>
+      ${H.formatUsd(ct.usd) || tok ? `<span class="xs muted">Hoy en total: <span class="mono ink">${esc(H.formatUsd(ct.usd) || "US$ 0,00")}</span>${tok ? ` · ${esc(tok)}` : ""}</span>` : ""}
+    </div>
+    <hr class="divider">
+    <div class="row between"><span class="xs muted">${esc(v.updated)}</span><span class="row" style="gap:4px">${btn(theme === "light" ? "Pasar a Noche" : "Pasar a Niebla", { variant: "ghost", size: "sm", icon: theme === "light" ? "moon" : "sun", iconOnly: true, attrs: "data-theme-toggle" })}${btn("Cerrar por hoy", { variant: "ghost", size: "sm", icon: "power", attrs: "data-close-today" })}</span></div>
+  </div>`;
+}
+function renderTopbar() {
+  const bar = $("#topbar");
+  if (!bar) return;
+  // Si el foco estaba en la barra, vuelve al mismo control después de redibujar.
+  const f = bar.contains(document.activeElement) ? document.activeElement : null;
+  const key = f && (f.dataset.pop ? `[data-pop="${f.dataset.pop}"]` : f.hasAttribute("data-day-toggle") ? "[data-day-toggle]" : f.getAttribute("href") ? `[href="${f.getAttribute("href")}"]` : null);
+  const wide = isWide();
+  bar.innerHTML = `<span class="lg-brand-mark" aria-hidden="true">${esc(brandMark())}</span>${wide ? `<span class="lg-brand-name brand-name">${esc(S.profile.appName)}</span>` : ""}
+    <nav class="tabs" aria-label="Secciones">${TABS.map((t) => { const c = t.count ? t.count() : 0; return `<a href="#/${t.to}"${S.route === t.to ? ' aria-current="page"' : ""}>${esc(t.label)}${c ? `<span class="count" aria-label="${c} ${c === 1 ? "cosa te espera" : "cosas te esperan"}">${c}</span>` : ""}</a>`; }).join("")}</nav>
+    <span class="grow"></span>
+    ${meetPill(wide)}${dayPill()}${usagePill()}
+    <a class="icon-link" href="#/ajustes" aria-label="Ajustes" title="Ajustes"${S.route === "ajustes" ? ' aria-current="page"' : ""}>${icon("sliders")}</a>
+    ${popOpen === "meet" ? meetPop() : popOpen === "usage" ? usagePop() : ""}`;
+  placePop();
+  if (key) { const el = $(key, bar); if (el) el.focus(); }
+}
+/** El popover queda debajo de su pastilla, alineado por la derecha. */
+function placePop() {
+  const bar = $("#topbar"), pop = bar && $(".pop", bar), pill = popOpen && bar && $(`[data-pop="${popOpen}"]`, bar);
+  if (!pop) return;
+  if (!pill) { popOpen = null; pop.remove(); return; }
+  const br = bar.getBoundingClientRect(), pr = pill.getBoundingClientRect();
+  pop.style.right = Math.max(0, br.right - pr.right) + "px";
+}
+function closePop(focusPill = false) {
+  if (!popOpen) return;
+  const was = popOpen;
+  popOpen = null;
+  renderTopbar();
+  if (focusPill) { const b = $(`#topbar [data-pop="${was}"]`); if (b) b.focus(); }
+}
+async function topClick(e) {
+  const p = e.target.closest("[data-pop]");
+  if (p) {
+    popOpen = popOpen === p.dataset.pop ? null : p.dataset.pop;
+    renderTopbar();
+    const b = $(`#topbar [data-pop="${p.dataset.pop}"]`);
+    if (b) b.focus();
+    return;
+  }
+  if (e.target.closest("[data-day-toggle]")) { popOpen = null; toggleDay(); return; }
+  if (e.target.closest("[data-theme-toggle]")) {
     const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
-    applyTheme(next); renderSidebar();
-    try { S.settings = await api("PUT", "/api/settings", { theme: next }); } catch (e) { toast(e.message, "danger"); }
+    applyTheme(next); renderTopbar();
+    try { S.settings = await api("PUT", "/api/settings", { theme: next }); } catch (err) { toast(err.message, "danger"); }
     if (S.route === "ajustes") render();
-  });
+    return;
+  }
+  if (e.target.closest("[data-close-today]")) { closePop(); confirmCloseToday(); return; }
+  if (e.target.closest("a[href]")) popOpen = null; // el router redibuja la barra sin popover
 }
-function movePill() {
-  const nav = $("#sidebar .lg-nav"), on = $('[aria-current="page"]', nav), pill = $(".lg-nav-pill", nav);
-  if (!on || !pill) { if (pill) pill.style.opacity = "0"; return; }
-  pill.style.opacity = "1"; pill.style.transform = `translateY(${on.offsetTop}px)`;
-}
+// Clic afuera cierra el popover de la barra.
+document.addEventListener("mousedown", (e) => {
+  if (popOpen && !e.target.closest("#topbar .pop, #topbar [data-pop]")) closePop();
+});
+const renderSidebar = renderTopbar; // nombre viejo: Ajustes y otras vistas lo siguen llamando
 
 // ---------- datos ----------
 async function loadProfile() {
@@ -275,7 +368,7 @@ async function loadAll() {
   await loadProfile();
   const [status, plan, calendar, inbox, personal, novedades] = await Promise.all([api("GET", "/api/status"), api("GET", "/api/plan"), api("GET", "/api/calendar"), api("GET", "/api/inbox"), api("GET", "/api/personal"), api("GET", "/api/novedades")]);
   Object.assign(S, { status, plan, calendar, inbox, personal, novedades, settings: status.settings });
-  await loadNotes();
+  await Promise.all([loadNotes(), loadQueue(), loadSessions()]);
   try { S.usage = (await api("GET", "/api/usage")).usage; } catch { S.usage = null; }
   applyTheme(status.settings.theme);
   if (status.closing && status.closing.pending) openClosing();
@@ -283,162 +376,33 @@ async function loadAll() {
 async function loadNotes() {
   try { S.notes = await api("GET", "/api/notes"); } catch { S.notes = null; }
 }
+// Cola "Te necesitan" y registro de sesiones: con un server viejo (sin esos endpoints) quedan vacíos.
+async function loadQueue() {
+  try { S.queue = (await api("GET", "/api/queue")).items || []; } catch { S.queue = S.queue || []; }
+}
+async function loadSessions() {
+  try { S.sessions = (await api("GET", "/api/sessions")).sessions || []; } catch { S.sessions = S.sessions || []; }
+}
 async function loadAgents() {
   try { S.agents = await api("GET", "/api/agents"); } catch (e) { S.agents = { messages: [], sessions: [], projects: [], error: e.message }; }
 }
 
 // ---------- vista: Hoy ----------
-function greeting() {
-  const h = +T.localTime().slice(0, 2);
-  const who = S.profile.displayName ? `, ${S.profile.displayName}` : "";
-  return `${h < 12 ? "Buen día" : h < 20 ? "Buenas tardes" : "Buenas noches"}${who}`;
-}
-function statusLine() {
-  const st = S.status;
-  if (!st) return "";
-  const a = st.assistant;
-  if (!a.on) {
-    const r = { inactivo: "El asistente está apagado: no corre nada automático.", vacaciones: `De vacaciones hasta el ${T.shortDate(st.settings.vacationUntil)}: no corre nada automático.`, "no-habil": "Hoy no es día hábil: no corre nada automático.", "cerrado-hoy": "Cerraste el día: no corre nada automático hasta mañana." };
-    return r[a.reason] || "El asistente está en pausa.";
-  }
-  const cal = st.jobs.calendar;
-  const synced = cal.running ? "sincronizándose ahora" : `sincronizado ${relTime(cal.lastResult && cal.lastResult.ok ? cal.lastResult.at : null)} (una vez por día; los cambios de reuniones llegan por las notificaciones)`;
-  return `Asistente activo. Calendario ${synced}. Cierre a las ${st.settings.closeTime}.`;
-}
-function planBlock() {
-  const days = (S.plan && S.plan.days) || {};
-  const today = T.localDateKey();
-  let key = days[today] && days[today].length ? today : Object.keys(days).filter((k) => k > today && days[k].length).sort()[0];
-  if (!key) return panel({ title: "Plan del día", body: empty("list", "No hay plan cargado", "Pedíselo al asistente en el Chat y lo arma con tus reuniones y lo que hay para responder.") });
-  const items = days[key];
-  const done = items.filter((i) => i.done).length;
-  const label = key === today ? "Plan de hoy" : key === T.addDays(today, 1) ? `Plan de mañana` : `Plan del ${T.dayName(key)}`;
-  return panel({
-    title: label, subtitle: `${T.longDate(key)} · ${done} de ${items.length} hechos`,
-    actions: key !== today ? chip("info", "Próximo", { icon: "calendar" }) : "",
-    body: `<ul class="list">${items.map((it, i) => `<li style="--i:${i}"><button type="button" class="check" role="checkbox" aria-checked="${it.done}" data-plan="${esc(key)}|${esc(it.id)}">
-      <span class="check-box">${icon("check")}</span><span class="check-text">${it.meetingRef ? `<span class="check-time" data-prep>${esc(describePrep(computePrep(it, (S.calendar && S.calendar.events) || [], (S.settings && S.settings.prepLeadMinutes) || 120)))}</span>` : it.time ? `<span class="check-time">${esc(it.time)}</span>` : ""}<span class="check-label">${esc(it.text)}</span></span></button>${it.meetingRef ? btn("Anticipación", { variant: "ghost", size: "sm", icon: "clock", attrs: `data-lead="${esc(key)}|${esc(it.id)}"` }) : ""}</li>`).join("")}</ul>`,
-  });
-}
-/** Mejoras para proponer: las notas abiertas (la más vieja primero) y las hechas hoy, tachadas. Sin notas, no se muestra. */
-function notesBlock() {
-  if (!NOTES || !S.notes) return "";
-  const list = NOTES.visibleNotes(S.notes);
-  if (!list.length) return "";
-  const open = list.filter((n) => !n.doneAt).length;
-  return panel({
-    title: "Mejoras para proponer",
-    subtitle: open ? (open === 1 ? "1 idea abierta" : `${open} ideas abiertas`) : "Todo hecho por hoy",
-    cls: "notes",
-    body: `<ul class="list notes-list">${list.map((n, i) => `<li style="--i:${i}"${n.doneAt ? " data-done" : ""}>
-      <p class="note-text">${n.doneAt ? '<span class="sr-only">Hecha hoy: </span>' : ""}${esc(n.text)}</p>
-      <p class="item-meta note-meta">${n.project ? chip("brand", n.project) : ""}<span>${n.doneAt ? "Hecha hoy" : esc(NOTES.noteAgeLabel(n))}</span></p></li>`).join("")}</ul>`,
-  });
-}
+// Tres partes que se repintan por separado: #hoy-left (Te necesitan y Sesiones), #chat-host (chat)
+// y #hoy-day (Mi día: columna en ancho, panel en angosto). Así un aviso nuevo no tira el chat.
+const SRC_LABEL = { teams: "Teams", outlook: "Outlook", asistente: "Asistente" };
 function todayEvents() {
   const own = ((S.personal && S.personal.events) || []).map((e) => ({ id: e.id, subject: e.title, start: e.start, end: e.end, isAllDay: false, kind: "personal", notes: e.notes || "" }));
   return T.groupEventsByDay([...((S.calendar && S.calendar.events) || []), ...own]).get(T.localDateKey()) || [];
 }
-const SRC_LABEL = { teams: "Teams", outlook: "Outlook", asistente: "Asistente" };
-const REASON_LABEL = { directo: "Directo", "mención": "Te mencionan", calendario: "Calendario", grupo: "Grupo importante", persona: "Persona importante" };
 function fullState(n) {
   const f = n.full;
   if (!f) return "";
-  if (f.status === "leyendo") return `<p class="item-meta nov-full"><span class="lg-spinner" aria-hidden="true"></span> Leyendo el mensaje completo en Teams</p>`;
-  if (f.status === "cupo") return `<p class="item-meta nov-full">El aviso vino recortado y hoy ya se usó el cupo para leer completos (Ajustes).</p>`;
-  if (f.status === "no-encontrado") return `<p class="item-meta nov-full">El aviso vino recortado y no encontré el mensaje completo.</p>`;
-  if (f.status === "error") return `<p class="item-meta nov-full">No pude leer el mensaje completo: ${esc(f.error || "")}</p>`;
+  if (f.status === "leyendo") return `<p class="xs muted row"><span class="lg-spinner" aria-hidden="true"></span> Leyendo el mensaje completo en Teams</p>`;
+  if (f.status === "cupo") return `<p class="xs muted">Hoy ya se usó el cupo para leer completos (Ajustes).</p>`;
+  if (f.status === "no-encontrado") return `<p class="xs muted">No encontré el mensaje completo.</p>`;
+  if (f.status === "error") return `<p class="xs muted">No pude leer el mensaje completo: ${esc(f.error || "")}</p>`;
   return "";
-}
-function novItem(n, i) {
-  const full = n.full && n.full.status === "ok" ? n.full.text : null;
-  const body = full || n.text || n.body;
-  const isCal = n.kind === "calendar" || n.kind === "calendar-change";
-  const srcChip = n.source === "calendario" ? chip("warning", "Calendario", { icon: "calendar" }) : chip(n.source === "teams" ? "brand" : "info", SRC_LABEL[n.source] || n.source, { icon: n.source === "teams" ? "chat" : "inbox" });
-  const why = n.important ? (n.reason && n.reason !== "calendario" ? chip("neutral", REASON_LABEL[n.reason] || n.reason) : "") : chip("neutral", n.reason === "prueba" ? "Notificación de prueba" : "No importante");
-  const title = n.kind === "calendar-change" ? n.title : (n.sender && n.chat ? `${n.sender} en ${n.chat}` : n.sender || n.title);
-  return `<li style="--i:${i}"${n.seen ? "" : " data-unseen"}${n.important === false ? " data-minor" : ""}>
-    <div class="item-head"><p class="item-title">${esc(title)}</p><span class="lg-row-flex" style="gap:6px">${srcChip}${n.kind === "calendar" ? chip("warning", "Reunión", { icon: "calendar" }) : ""}${why}${full ? chip("success", "Completo", { icon: "check" }) : ""}</span></div>
-    <p class="item-meta">${esc(relTime(n.at))}</p>
-    ${body && n.kind !== "calendar-change" ? `<p class="item-text nov-body">${esc(body)}</p>` : ""}
-    ${fullState(n)}
-    <div class="item-actions">${n.kind === "test" ? "" : isCal ? `<a class="lg-btn lg-btn-ghost" data-size="sm" href="#/calendario">${icon("calendar")}<span>Ver calendario</span></a>` : btn(full ? "Preguntarle al asistente" : "Leer completo", { variant: "ghost", size: "sm", icon: "chat", attrs: `data-nov-read="${esc(n.id)}"` })}</div></li>`;
-}
-function novedadesBlock() {
-  const all = (S.novedades && S.novedades.items) || [];
-  const important = all.filter((n) => n.important !== false).slice(0, 8);
-  const minor = all.filter((n) => n.important === false).slice(0, 5);
-  const unseen = all.filter((n) => !n.seen && n.important !== false).length;
-  const w = S.novedades && S.novedades.watcher;
-  const sub = w && w.available ? "Directos, menciones, reuniones y tus grupos importantes" : `Sin acceso a las notificaciones de Windows${w && w.error ? `: ${esc(w.error)}` : ""}`;
-  const teamsOff = S.novedades && S.novedades.teamsRunning === false
-    ? `<div class="lg-alert" data-tone="warning" role="status"><span class="lg-alert-icon">${icon("alert")}</span><div class="lg-alert-body"><p class="lg-alert-title">Teams está cerrado: no llegan avisos</p><p class="lg-alert-text">Dejalo abierto (minimizado o en la bandeja) para que el asistente se entere de los mensajes.</p></div></div>` : "";
-  return panel({
-    title: "Novedades", subtitle: sub,
-    actions: unseen ? `${chip("info", `${unseen} nuevas`, { icon: "info" })}${btn("Marcar vistas", { variant: "ghost", size: "sm", icon: "check", attrs: "data-nov-seen" })}` : "",
-    body: teamsOff + (important.length ? `<ul class="list">${important.map(novItem).join("")}</ul>`
-      : empty("inbox", "Sin novedades importantes", "Cuando te escriban por privado, te mencionen, cambie una reunión o escriban en tus grupos importantes, aparece acá al instante. No gasta tokens mientras no llega nada."))
-      + (minor.length ? `<details class="nov-minor"><summary class="lg-btn lg-btn-ghost" data-size="sm">${icon("list")}<span>${minor.length} ${minor.length === 1 ? "no importante" : "no importantes"}</span></summary><ul class="list">${minor.map(novItem).join("")}</ul></details>` : ""),
-  });
-}
-function nextMeetBlock() {
-  const n = T.nextEvent((S.calendar && S.calendar.events) || [], new Date());
-  if (!n) return panel({ title: "Próxima reunión", body: empty("calendar", "No hay reuniones por delante", "Si esperabas alguna, sincronizá el calendario.") });
-  const e = n.event, startKey = T.localDateKey(new Date(e.start));
-  const ms = n.ongoing ? Date.parse(e.end) - Date.now() : Date.parse(e.start) - Date.now();
-  const dayTxt = startKey === T.localDateKey() ? "hoy" : startKey === T.addDays(T.localDateKey(), 1) ? "mañana" : `el ${T.dayName(startKey)} ${T.shortDate(startKey)}`;
-  return panel({
-    title: n.ongoing ? "Reunión en curso" : "Próxima reunión", glare: true,
-    actions: n.ongoing ? chip("success", "En curso", { live: true }) : chip("brand", `${dayTxt}`, { icon: "clock" }),
-    body: `<div class="next-meet"><span class="when" data-countdown>${n.ongoing ? "Termina en " : "En "}${T.formatCountdown(ms)}</span>
-      <p class="what">${esc(e.subject)}</p><p class="meta">${esc(evRange(e))}${e.organizer && e.organizer.name ? ` · ${esc(e.organizer.name)}` : ""}${e.note ? ` · ${esc(e.note)}` : ""}</p>
-      <div class="item-actions">${e.teamsUrl ? `<a class="lg-btn lg-btn-primary" href="${esc(e.teamsUrl)}" target="_blank" rel="noopener noreferrer">${icon("video")}<span>Unirme en Teams</span></a>` : ""}${btn("Ver detalle", { variant: "glass", size: "sm", icon: "info", attrs: `data-ev="${esc(e.id)}"` })}</div></div>`,
-  });
-}
-function meetingsBlock() {
-  const evs = todayEvents(), now = Date.now();
-  return panel({
-    title: "Reuniones de hoy", subtitle: evs.length ? `${evs.length} en total, ${S.profile.tzLabel}` : "",
-    body: evs.length ? `<ul class="list">${evs.map((e, i) => {
-      const past = Date.parse(e.end) < now, cur = Date.parse(e.start) <= now && !past;
-      const own = e.kind === "personal";
-      return `<li style="--i:${i}"><button type="button" class="meet-row" data-ev="${esc(e.id)}" data-kind="${own ? "personal" : "outlook"}"${past ? " data-past" : ""}${cur ? " data-now" : ""}>
-        <span class="meet-time">${esc(evRange(e))}</span><span class="meet-main"><span class="meet-line"><span class="item-title">${esc(e.subject)}</span>${cur ? chip("success", "Ahora", { live: true }) : ""}${own ? chip("info", "Personal", { icon: "user" }) : ""}</span><span class="item-meta">${esc(own ? e.notes || "Calendario personal" : (e.organizer && e.organizer.name) || "")}</span></span></button></li>`;
-    }).join("")}</ul>` : empty("calendar", "Hoy no tenés reuniones"),
-  });
-}
-const INBOX_TONE = { pendiente: "warning", decidido: "info", respondido: "success", descartado: "neutral" };
-const INBOX_LABEL = { pendiente: "Pendiente", decidido: "Decidido", respondido: "Respondido", descartado: "Descartado" };
-function inboxBlock() {
-  const items = [...((S.inbox && S.inbox.items) || [])].sort((a, b) => (a.status === "pendiente" ? 0 : 1) - (b.status === "pendiente" ? 0 : 1) || String(b.date).localeCompare(String(a.date)));
-  const pending = items.filter((i) => i.status === "pendiente").length;
-  const synced = S.inbox && S.inbox.syncedAt ? `Menciones sincronizadas ${relTime(S.inbox.syncedAt)}` : "Todavía sin sincronizar con Teams";
-  return panel({
-    title: "Para responder", subtitle: synced,
-    actions: pending ? chip("warning", `${pending} ${pending === 1 ? "pendiente" : "pendientes"}`) : chip("success", "Al día"),
-    body: items.length ? `<ul class="list">${items.map((it, i) => `<li style="--i:${i}">
-      <div class="item-head"><p class="item-title">${esc(it.from)}</p>${chip(INBOX_TONE[it.status] || "neutral", INBOX_LABEL[it.status] || it.status)}</div>
-      <p class="item-meta">${esc(it.where || "")}${it.date ? ` · ${esc(relTime(it.date))}` : ""}</p>
-      <p class="item-text">${esc(it.text)}</p>
-      ${it.draft ? `<details class="dr"><summary class="lg-btn lg-btn-ghost" data-size="sm" style="display:inline-flex;margin-top:6px">${icon("eye")}<span>Ver borrador</span></summary><div class="draft">${esc(it.draft)}</div></details>` : ""}
-      <div class="item-actions">
-        ${it.draft ? btn("Copiar borrador", { variant: "glass", size: "sm", icon: "copy", attrs: `data-copy="${esc(it.id)}"` }) : ""}
-        ${it.status !== "respondido" ? btn("Marcar respondido", { variant: "ghost", size: "sm", icon: "check", attrs: `data-inbox="${esc(it.id)}|respondido"` }) : btn("Volver a pendiente", { variant: "ghost", size: "sm", icon: "refresh", attrs: `data-inbox="${esc(it.id)}|pendiente"` })}
-        ${it.link ? `<a class="lg-btn lg-btn-ghost" data-size="sm" href="${esc(it.link)}" target="_blank" rel="noopener noreferrer">${icon("external")}<span>Abrir en Teams</span></a>` : ""}
-      </div></li>`).join("")}</ul>` : empty("inbox", "Nada para responder"),
-  });
-}
-function sessionsBlock() {
-  if (!S.agents) return panel({ title: "Sesiones de proyecto", body: skeleton(4) });
-  const ss = (S.agents.sessions || []).filter((s) => s.lastSaid).slice(0, 6);
-  return panel({
-    title: "Sesiones de proyecto", subtitle: "Lo último que dijo cada sesión de Claude",
-    actions: `<a class="lg-btn lg-btn-ghost" data-size="sm" href="#/agentes">${icon("arrowRight")}<span>Ver todo</span></a>`,
-    body: ss.length ? `<ul class="list">${ss.map((s, i) => `<li style="--i:${i}"><button type="button" class="sess" data-sess="${esc(s.name)}">
-      <span><span class="sess-name">${esc(s.name)}</span> <span class="item-meta" style="display:inline">· ${esc(s.project)}</span></span>
-      <span class="item-meta">${esc(relTime(s.lastSaid.ts))}</span>
-      <p class="sess-body">${esc(s.lastSaid.summary ? s.lastSaid.summary + ": " : "")}${esc(s.lastSaid.body.slice(0, 220))}</p></button></li>`).join("")}</ul>` : empty("agents", "Sin mensajes entre sesiones en los últimos 7 días"),
-  });
 }
 // "Trabajo hoy": en un día no hábil o de vacaciones, un botón para trabajar igual (vale hasta las 00:00).
 function workTodayBlock() {
@@ -446,7 +410,7 @@ function workTodayBlock() {
   if (!st) return "";
   const reason = st.assistant && st.assistant.reason;
   if (!st.workToday && reason !== "no-habil" && reason !== "vacaciones") return "";
-  const alert = (tone, title, text, action) => `<div class="lg-alert hoy-alert" data-tone="${tone}" role="status"><span class="lg-alert-icon">${icon("calendar")}</span><div class="lg-alert-body"><p class="lg-alert-title">${title}</p><p class="lg-alert-text">${text}</p></div>${action}</div>`;
+  const alert = (tone, title, text, action) => `<div class="lg-alert hoy-alert" data-tone="${tone}" role="status"><span class="lg-alert-icon">${icon("calendar")}</span><div class="lg-alert-body"><p class="lg-alert-title">${title}</p><p class="lg-alert-text">${text}</p>${action}</div></div>`;
   if (st.workToday) return alert("success", "Hoy trabajás", "Hoy es un día normal: syncs, widget y aviso de cierre. Vuelve solo a la normalidad a las 00:00.", btn("Deshacer", { variant: "ghost", size: "sm", icon: "refresh", attrs: 'data-work-today="off"' }));
   const why = reason === "vacaciones" ? "Estás de vacaciones" : "Hoy no es día hábil";
   return alert("info", `${why}: no corre nada automático`, "Si hoy trabajás igual, prendelo solo por hoy. No cambia tus días hábiles ni tus vacaciones.", btn("Trabajo hoy", { variant: "primary", size: "sm", icon: "power", attrs: 'data-work-today="on"' }));
@@ -455,35 +419,346 @@ async function setWorkToday(on) {
   try {
     await api("POST", "/api/work-today", { on });
     S.status = await api("GET", "/api/status");
-    renderSidebar(); render();
+    renderTopbar(); paintLeft();
     toast(on ? "Listo: hoy trabajás" : "Hoy vuelve a ser día libre", "info");
   } catch (err) { toast(err.message, "danger"); }
 }
-function renderHoy(main) {
-  const today = T.localDateKey();
-  main.innerHTML = pageHeader({ eyebrow: T.longDate(today), title: greeting(), desc: esc(statusLine()) })
-    + workTodayBlock()
-    + `<div class="cols"><div class="stack enter">${nextMeetBlock()}${planBlock()}${notesBlock()}${meetingsBlock()}</div><div class="stack enter">${novedadesBlock()}${inboxBlock()}${sessionsBlock()}</div></div>`;
-  bindHoy(main);
-  if (!S.agents) loadAgents().then(() => { if (S.route === "hoy") render(); });
+function alertsHtml() {
+  const nv = S.novedades;
+  const a = (tone, title, text) => `<div class="lg-alert hoy-alert" data-tone="${tone}" role="status"><span class="lg-alert-icon">${icon("alert")}</span><div class="lg-alert-body"><p class="lg-alert-title">${title}</p>${text ? `<p class="lg-alert-text">${text}</p>` : ""}</div></div>`;
+  return workTodayBlock()
+    + (nv && nv.teamsRunning === false ? a("warning", "Teams está cerrado: no llegan avisos", "Dejalo abierto (minimizado o en la bandeja) para que el asistente se entere de los mensajes.") : "")
+    + (nv && nv.watcher && nv.watcher.available === false ? a("warning", "Sin acceso a las notificaciones de Windows", esc(nv.watcher.error || "")) : "");
 }
-function bindHoy(main) {
+
+// ----- Te necesitan -----
+/** Tarjetas de la cola: sesiones, mensajes para responder y novedades importantes sin ver. */
+const hoyQueue = () => H.buildQueue({ queue: S.queue || [], inbox: (S.inbox && S.inbox.items) || [], novedades: (S.novedades && S.novedades.items) || [] });
+function openCardId(cards) {
+  const o = S.hoy.open;
+  if (o === null) return null;
+  return cards.some((c) => c.id === o) ? o : (cards[0] ? cards[0].id : null);
+}
+const fullLeft = () => H.fullReadsLeft({ max: S.settings && S.settings.fullReadDailyMax, fullReads: S.novedades && S.novedades.fullReads, today: T.localDateKey() });
+function cardBody(c, em) {
+  const p = (label, attrs, ic) => btn(label, { size: "sm", icon: ic, variant: em, attrs: `${attrs} data-primary` }); // la acción primaria de la tarjeta
+  const quote = c.quote ? `<p class="quote">${esc(c.quote)}</p>` : "";
+  if (c.src === "inbox") {
+    const it = c.item;
+    const link = c.link ? `<a class="lg-btn lg-btn-ghost" data-size="sm" href="${esc(c.link)}" target="_blank" rel="noopener noreferrer">${icon("external")}<span>Abrir en Teams</span></a>` : "";
+    if (!c.draft) return `${quote}<div class="actions">${p("Marcar respondido", `data-inbox="${esc(it.id)}"`, "check")}${link}</div>`;
+    return `${quote}<span class="xs muted row draft-label">${icon("sparkle", 14)}Borrador del asistente</span><p class="reply">${esc(c.draft)}</p>
+      <div class="actions">${p("Copiar borrador", `data-copy="${esc(it.id)}"`, "copy")}${btn("Marcar respondido", { variant: "glass", size: "sm", attrs: `data-inbox="${esc(it.id)}"` })}${link}</div>`;
+  }
+  if (c.src === "nov") {
+    const n = c.item, isCal = n.source === "calendario";
+    const reading = n.full && n.full.status === "leyendo";
+    const cut = c.cut && !reading && !(n.full && n.full.status === "cupo") ? `<span class="xs muted">El aviso de Windows vino recortado. Leerlo completo usa 1 de las ${fullLeft()} lecturas que te quedan hoy.</span>` : "";
+    const canRead = c.cut && c.canFull && !reading && fullLeft() > 0;
+    const ask = isCal ? `<a class="lg-btn lg-btn-${canRead ? "glass" : em}" data-size="sm" href="#/calendario"${canRead ? "" : " data-primary"}>${icon("calendar")}<span>Ver en el calendario</span></a>`
+      : canRead ? btn("Preguntarle al asistente", { variant: "glass", size: "sm", attrs: `data-nov-ask="${esc(n.id)}"` }) : p("Preguntarle al asistente", `data-nov-ask="${esc(n.id)}"`, "chat");
+    return `${quote}${cut}${fullState(n)}<div class="actions">${canRead ? p("Leer completo", `data-nov-full="${esc(n.id)}"`, "eye") : ""}${ask}${btn("Vista", { variant: "ghost", size: "sm", attrs: `data-nov-one="${esc(n.id)}"` })}</div>`;
+  }
+  const it = c.item;
+  if (c.kind === "cold") {
+    const est = H.formatUsd(c.estimateUsd);
+    return `${quote}${c.note ? `<p class="xs muted">${esc(c.note)}</p>` : ""}<div class="note note-warning"><span class="xs strong">La conversación está fría</span><span class="xs">Procesarla ahora recarga todo el contexto${est ? ` (unos ${esc(est)})` : ""}. Si esperás, la leo junto con tu próximo mensaje, sin costo extra.</span></div>
+      <div class="actions">${p("Leerla con mi próximo mensaje", `data-q-later="${esc(it.id)}"`)}${btn("Procesar ahora", { variant: "glass", size: "sm", attrs: `data-q-process="${esc(it.id)}"` })}</div>`;
+  }
+  const opts = c.options.map((o, i) => (i === 0 ? p(o.label, `data-q-opt="${esc(it.id)}|0"`) : btn(o.label, { variant: "glass", size: "sm", attrs: `data-q-opt="${esc(it.id)}|${i}"` }))).join("");
+  return `${quote}<div class="actions">${opts || p("Visto", `data-q-later="${esc(it.id)}"`, "check")}${btn("Descartar", { variant: "ghost", size: "sm", attrs: `data-q-discard="${esc(it.id)}"` })}</div>`;
+}
+function cardHtml(c, open, em) {
+  return `<article class="qcard" data-open="${open}" data-tone="${c.tone}">
+    <button type="button" class="qhead" aria-expanded="${open}"${open ? ` aria-controls="qb-${esc(c.id)}"` : ""} data-q-toggle="${esc(c.id)}">
+      <span class="qicon" data-tone="${c.tone}" aria-hidden="true">${icon(c.icon)}</span>
+      <span class="grow col qtext"><span class="xs strong qkind">${esc(c.label)}</span><span class="qtitle">${esc(c.title)}</span>${c.where ? `<span class="xs muted">${esc(c.where)}</span>` : ""}</span>
+      ${c.at ? `<span class="xs muted qago">${esc(relTime(c.at))}</span>` : ""}
+    </button>
+    ${open ? `<div class="qbody" id="qb-${esc(c.id)}">${cardBody(c, em)}</div>` : ""}
+  </article>`;
+}
+function queueHtml() {
+  const cards = hoyQueue(), open = openCardId(cards);
+  const ta = $("#ta");
+  const em = H.emphasis(Boolean(ta && ta.value.trim())).card;
+  const unseenNov = cards.filter((c) => c.src === "nov").length;
+  let body;
+  if (!cards.length) {
+    const n = nextMeet();
+    const next = n && n.isToday && !n.ongoing ? `Lo próximo es ${esc(n.e.subject)} a las ${esc(T.localTime(new Date(n.e.start)))}. ` : "";
+    body = `<div class="lg-empty q-empty"><span class="lg-empty-orb">${icon("check")}</span><p class="lg-empty-title">Nada te espera</p><p class="lg-empty-text">${next}Te aviso por el widget si llega algo.</p></div>`;
+  } else body = cards.map((c) => cardHtml(c, c.id === open, em)).join("");
+  return `<section class="lg-glass panel q-panel" data-level="1" aria-labelledby="t-need">
+    <div class="phead"><h2 class="ptitle" id="t-need" tabindex="-1">Te necesitan</h2>${cards.length ? `<span class="count">${cards.length}</span>` : ""}<span class="grow"></span>${unseenNov > 1 ? btn("Marcar todas vistas", { variant: "ghost", size: "sm", icon: "check", attrs: "data-nov-all" }) : ""}</div>
+    <div class="qlist">${body}</div></section>`;
+}
+
+// ----- Sesiones -----
+function sessionsHtml() {
+  const list = (S.sessions || []).slice().sort((a, b) => String(b.lastInAt || b.lastOutAt || "").localeCompare(String(a.lastInAt || a.lastOutAt || "")));
+  const rows = list.length ? list.map((s) => {
+    const st = H.sessionStateMeta(s.state);
+    const what = [s.project, s.lastSummary].filter(Boolean).join(" · ");
+    return `<button type="button" class="srow" data-sess="${esc(s.name)}"><span class="dot" data-tone="${st.tone}" aria-hidden="true"></span><span class="handle ellipsis">${esc(s.name)}</span><span class="xs strong sstate" data-tone="${st.tone}">${esc(st.label)}</span>${what ? `<span class="what">${esc(what)}</span>` : ""}</button>`;
+  }).join("") : S.sessions ? `<p class="sm muted s-empty">No hay sesiones registradas.</p>` : skeleton(3);
+  return `<section class="lg-glass panel s-panel" data-level="1" aria-labelledby="t-ses">
+    <div class="phead"><h2 class="ptitle" id="t-ses">Sesiones</h2><span class="xs muted">de Claude Code, por proyecto</span><span class="grow"></span>${btn("Abrir", { variant: "ghost", size: "sm", icon: "plus", attrs: "data-sess-open" })}</div>
+    <div class="slist">${rows}<p class="xs muted s-foot">Cada sesión es un Claude Code aparte: no gasta del asistente hasta que le contesta.</p></div></section>`;
+}
+function openSessionDialog() {
+  const d = openDialog({
+    title: "Abrir una sesión", icon: "agents",
+    description: "Abre un Claude Code aparte en el proyecto, con este primer pedido.",
+    body: `<div class="lg-field"><label class="lg-field-label" for="ses-project">Proyecto</label><input id="ses-project" class="lg-input" type="text" autocomplete="off" placeholder="Acme"></div>
+      <div class="lg-field"><label class="lg-field-label" for="ses-text">Qué tiene que hacer</label><textarea id="ses-text" class="lg-input lg-textarea" rows="3"></textarea></div>`,
+    actions: `${btn("Cancelar", { variant: "ghost", attrs: "data-close" })}${btn("Abrir", { variant: "primary", icon: "plus", attrs: "data-save" })}`,
+  });
+  $("[data-close]", d.el).addEventListener("click", d.close);
+  $("#ses-project", d.el).focus();
+  $("[data-save]", d.el).addEventListener("click", async (e) => {
+    const project = $("#ses-project", d.el).value.trim(), text = $("#ses-text", d.el).value.trim();
+    if (!project || !text) { toast("Falta el proyecto o el pedido.", "danger"); return; }
+    e.currentTarget.disabled = true;
+    try {
+      const r = await api("POST", "/api/sessions/open", { project, text });
+      d.close();
+      toast(r.summary || "Sesión abierta", "success");
+      await loadSessions(); paintLeft();
+    } catch (err) { e.currentTarget.disabled = false; toast(err.message, "danger"); }
+  });
+}
+
+// ----- Mi día -----
+function timelineHtml() {
+  const now = new Date();
+  const evs = todayEvents().map((e) => {
+    const own = e.kind === "personal";
+    return { id: e.id, kind: own ? "personal" : "outlook", allDay: Boolean(e.isAllDay), time: e.isAllDay ? "Día" : T.localTime(new Date(e.start)), startMs: Date.parse(e.start), endMs: Date.parse(e.end), title: e.subject, meta: own ? e.notes || "Calendario personal" : (e.organizer && e.organizer.name) || "" };
+  });
+  const rows = H.timelineRows(evs, { nowMs: now.getTime(), nowHHMM: T.localTime(now), closeTime: S.settings && S.settings.closeTime });
+  const st = (r) => (r.current ? "current" : r.next ? "next" : r.past ? "past" : "later");
+  const html = rows.map((r) => {
+    const inner = `<span class="mono xs tl-time">${esc(r.time)}</span><span class="tl-rail" aria-hidden="true"><span class="tl-dot"></span></span><span class="tl-main"><span class="sm tl-title">${esc(r.title)}${r.current ? ' <span class="sr-only">(ahora)</span>' : ""}</span>${r.meta ? `<span class="xs muted">${esc(r.meta)}</span>` : ""}</span>`;
+    return r.kind === "closing" ? `<div class="tl" data-state="${st(r)}" data-kind="closing">${inner}</div>`
+      : `<button type="button" class="tl" data-state="${st(r)}" data-kind="${r.kind}" data-ev="${esc(r.id)}">${inner}</button>`;
+  }).join("");
+  return `${evs.length ? "" : `<p class="xs muted">Hoy no tenés reuniones.</p>`}<div class="tl-list">${html}</div>`;
+}
+function planHtml() {
+  const days = (S.plan && S.plan.days) || {};
+  const today = T.localDateKey();
+  const key = days[today] && days[today].length ? today : Object.keys(days).filter((k) => k > today && days[k].length).sort()[0];
+  if (!key) return `<div><p class="eyebrow">Plan de hoy</p><p class="xs muted">No hay plan cargado. Pedíselo al asistente en el chat.</p></div>`;
+  const items = days[key];
+  const label = key === today ? "Plan de hoy" : key === T.addDays(today, 1) ? "Plan de mañana" : `Plan del ${T.dayName(key)}`;
+  const evs = (S.calendar && S.calendar.events) || [], lead = (S.settings && S.settings.prepLeadMinutes) || 120;
+  return `<div><div class="row between plan-head"><p class="eyebrow">${label}</p><span class="mono xs brand-ink">${items.filter((i) => i.done).length}/${items.length}</span></div>
+    ${items.map((it) => {
+      const time = it.meetingRef ? describePrep(computePrep(it, evs, lead)) : it.time || "";
+      return `<div class="pcheck-row"><button type="button" class="pcheck" role="checkbox" aria-checked="${it.done}" data-plan="${esc(key)}|${esc(it.id)}"><span class="cbox">${icon("check", 14)}</span><span class="col pcheck-text">${time ? `<span class="ctime">${esc(time)}</span>` : ""}<span class="lbl">${esc(it.text)}</span></span></button>${it.meetingRef ? btn("Anticipación", { variant: "ghost", size: "sm", icon: "clock", iconOnly: true, attrs: `data-lead="${esc(key)}|${esc(it.id)}"` }) : ""}</div>`;
+    }).join("")}</div>`;
+}
+/** Mejoras para proponer: las notas abiertas (la más vieja primero) y las hechas hoy, tachadas. Sin notas, no se muestra. */
+function notesHtml() {
+  if (!NOTES || !S.notes) return "";
+  const list = NOTES.visibleNotes(S.notes);
+  if (!list.length) return "";
+  return `<div class="col notes-col"><p class="eyebrow">Mejoras para proponer</p>${list.map((n) => `<div class="note"${n.doneAt ? " data-done" : ""}><span class="sm note-text">${n.doneAt ? '<span class="sr-only">Hecha hoy: </span>' : ""}${esc(n.text)}</span><span class="row xs muted">${n.project ? chip("brand", n.project) : ""}<span>${n.doneAt ? "Hecha hoy" : esc(NOTES.noteAgeLabel(n))}</span></span></div>`).join("")}</div>`;
+}
+function closingHtml() {
+  const close = S.settings && S.settings.closeTime;
+  if (!close) return "";
+  return `<div class="lg-glass close-card" data-level="2"><p class="eyebrow brand">${esc(close)} · Cierre del día</p><p class="sm">A las ${esc(close)} te pregunto si cerramos todo: corto lo automático y apago el server hasta mañana.</p>${btn("Ver el cierre", { variant: "glass", size: "sm", icon: "power", attrs: "data-closing-open" })}</div>`;
+}
+function paintDay() {
+  const slot = $("#hoy-day"), body = $(".hoy-body");
+  if (!slot || !body) return;
+  const wide = isWide();
+  body.dataset.layout = wide ? "wide" : "narrow";
+  const today = T.localDateKey(), dname = T.dayName(today);
+  const title = `${dname.charAt(0).toUpperCase()}${dname.slice(1)} ${+today.slice(8, 10)}`;
+  const prev = $(".day-scroll", slot), top = prev ? prev.scrollTop : 0;
+  const f = slot.contains(document.activeElement) ? document.activeElement : null;
+  const fk = f && [...f.attributes].find((a) => ["data-plan", "data-lead", "data-ev", "data-day-close", "data-closing-open"].includes(a.name));
+  const inner = `<div class="day-scroll">${timelineHtml()}${planHtml()}${notesHtml()}${closingHtml()}</div>`;
+  if (wide) slot.innerHTML = `<aside class="lg-glass col-day" data-level="1" aria-labelledby="t-day"><div class="phead"><h2 class="ptitle" id="t-day">${esc(title)}</h2><span class="grow"></span><a class="lg-btn lg-btn-ghost" data-size="sm" href="#/calendario">Calendario</a></div>${inner}</aside>`;
+  else if (S.hoy.dayOpen) slot.innerHTML = `<div class="day-scrim" data-day-close></div><aside class="lg-glass day-drawer" data-level="3" id="day-drawer" role="dialog" aria-modal="false" aria-labelledby="t-day"><div class="phead"><h2 class="ptitle" id="t-day">Mi día</h2><span class="xs muted">${esc(title)}</span><span class="grow"></span>${btn("Cerrar", { variant: "ghost", size: "sm", icon: "x", iconOnly: true, attrs: "data-day-close" })}</div>${inner}</aside>`;
+  else slot.innerHTML = "";
+  const sc = $(".day-scroll", slot);
+  if (sc) sc.scrollTop = top;
+  if (fk) { const el = $(`[${fk.name}="${CSS.escape(fk.value)}"]`, slot); if (el) el.focus(); }
+}
+/** Abre o cierra el panel de Mi día (pantalla angosta). */
+function toggleDay(open) {
+  S.hoy.dayOpen = open === undefined ? !S.hoy.dayOpen : open;
+  paintDay(); renderTopbar();
+  if (S.hoy.dayOpen) { const b = $("#day-drawer [data-day-close]"); if (b) b.focus(); }
+  else { const p = $("#topbar [data-day-toggle]"); if (p) p.focus(); }
+}
+
+// ----- columna izquierda -----
+/** Repinta Te necesitan y Sesiones. focusOpen: después de sacar una tarjeta, el foco va a la que quedó abierta. */
+function paintLeft(focusOpen = false) {
+  const left = $("#hoy-left");
+  if (!left) return;
+  const f = left.contains(document.activeElement) ? document.activeElement : null;
+  const fk = f && [...f.attributes].find((a) => a.name.startsWith("data-") && !["data-size", "data-icon-only", "data-primary", "data-variant"].includes(a.name));
+  const ql = $(".qlist", left), qTop = ql ? ql.scrollTop : 0;
+  left.innerHTML = alertsHtml() + queueHtml() + sessionsHtml();
+  const nq = $(".qlist", left);
+  if (nq) nq.scrollTop = qTop;
+  if (focusOpen) {
+    const h = $('.qhead[aria-expanded="true"]', left) || $(".qhead", left) || $("#t-need", left);
+    if (h) h.focus();
+  } else if (fk) { const el = $(`[${fk.name}="${CSS.escape(fk.value)}"]`, left); if (el) el.focus(); }
+}
+/** Saca una tarjeta y abre la siguiente (o la anterior). */
+function dropCard(cardId, mutate) {
+  const ids = hoyQueue().map((c) => c.id);
+  mutate();
+  S.hoy.open = H.nextOpenId(ids, cardId);
+  paintLeft(true); renderTopbar();
+}
+async function runEffect(effect) {
+  const steps = H.effectSteps(effect);
+  for (const st of steps) {
+    if (st.do === "copy") await copy(st.text);
+    else if (st.do === "open") window.open(st.url, "_blank", "noopener");
+    else toast(st.text, st.tone);
+  }
+  if (!steps.some((s) => s.do === "toast")) toast("Listo", "success");
+}
+async function apiRaw(method, path, body) {
+  const res = await fetch(path, { method, headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+  return { status: res.status, body: await res.json().catch(() => ({})) };
+}
+
+function renderHoy(main) {
+  document.body.dataset.fit = "1";
+  main.innerHTML = `<h1 class="sr-only">Hoy</h1><div class="hoy-body" data-layout="${H.layoutFor(window.innerWidth)}"><div class="col-left" id="hoy-left"></div><section class="lg-glass col-chat" data-level="1" id="chat-host" aria-label="Chat con el asistente"></section><div class="day-slot" id="hoy-day"></div></div>`;
   main.onclick = hoyClick;
+  paintLeft(); paintDay();
+  renderChat($("#chat-host"));
+  if (!S.sessions) loadSessions().then(() => { if (onHoy()) paintLeft(); });
 }
 async function hoyClick(e) {
+  if (e.target.closest("#chat-host")) return; // el chat tiene su propio manejador
   const wt = e.target.closest("[data-work-today]");
   if (wt) { wt.disabled = true; await setWorkToday(wt.dataset.workToday === "on"); return; }
+  const tg = e.target.closest("[data-q-toggle]");
+  if (tg) {
+    const cards = hoyQueue(), id = tg.dataset.qToggle;
+    S.hoy.open = openCardId(cards) === id ? null : id;
+    paintLeft();
+    return;
+  }
+  const opt = e.target.closest("[data-q-opt]");
+  if (opt) {
+    const [ref, i] = opt.dataset.qOpt.split("|");
+    opt.disabled = true;
+    try { const r = await api("POST", `/api/queue/${encodeURIComponent(ref)}/resolve`, { option: Number(i) }); await runEffect(r.effect); dropCard(`q-${ref}`, () => { S.queue = (S.queue || []).filter((x) => x.id !== ref); }); }
+    catch (err) { opt.disabled = false; toast(err.message, "danger"); }
+    return;
+  }
+  const later = e.target.closest("[data-q-later]");
+  if (later) {
+    const ref = later.dataset.qLater;
+    const o = H.laterOutcome((S.queue || []).find((x) => x.id === ref) || null);
+    // La fría queda abierta hasta tu próximo mensaje: solo se colapsa la tarjeta.
+    if (o.collapse) { S.hoy.open = null; paintLeft(); toast(o.text, o.tone); return; }
+    later.disabled = true;
+    try {
+      await api("POST", `/api/queue/${encodeURIComponent(ref)}/resolve`, {});
+      toast(o.text, o.tone);
+      dropCard(`q-${ref}`, () => { S.queue = (S.queue || []).filter((x) => x.id !== ref); });
+    } catch (err) { later.disabled = false; toast(err.message, "danger"); }
+    return;
+  }
+  const dis = e.target.closest("[data-q-discard]");
+  if (dis) {
+    const ref = dis.dataset.qDiscard;
+    dis.disabled = true;
+    try { await api("POST", `/api/queue/${encodeURIComponent(ref)}/discard`); toast("Descartado", "info"); dropCard(`q-${ref}`, () => { S.queue = (S.queue || []).filter((x) => x.id !== ref); }); }
+    catch (err) { dis.disabled = false; toast(err.message, "danger"); }
+    return;
+  }
+  const pr = e.target.closest("[data-q-process]");
+  if (pr) {
+    const ref = pr.dataset.qProcess;
+    pr.disabled = true;
+    try {
+      const r = await apiRaw("POST", `/api/queue/${encodeURIComponent(ref)}/process`);
+      const o = H.processOutcome(r.status, r.body);
+      toast(o.text, o.tone);
+      if (o.done) dropCard(`q-${ref}`, () => { S.queue = (S.queue || []).filter((x) => x.id !== ref); });
+      else pr.disabled = false;
+    } catch (err) { pr.disabled = false; toast(err.message, "danger"); }
+    return;
+  }
+  const cp = e.target.closest("[data-copy]");
+  if (cp) {
+    const it = S.inbox.items.find((x) => x.id === cp.dataset.copy);
+    if (it) { await copy(it.draft); toast("Borrador copiado"); }
+    return;
+  }
+  const ib = e.target.closest("[data-inbox]");
+  if (ib) {
+    const id = ib.dataset.inbox;
+    try {
+      await api("PATCH", `/api/inbox/${encodeURIComponent(id)}`, { status: "respondido" });
+      toast("Marcado como respondido");
+      dropCard(`in-${id}`, () => { const it = S.inbox.items.find((x) => x.id === id); if (it) it.status = "respondido"; });
+    } catch (err) { toast(err.message, "danger"); }
+    return;
+  }
+  const one = e.target.closest("[data-nov-one]");
+  if (one) {
+    const id = one.dataset.novOne;
+    try { await api("POST", `/api/novedades/${encodeURIComponent(id)}/seen`); dropCard(`nov-${id}`, () => { const n = S.novedades.items.find((x) => x.id === id); if (n) n.seen = true; }); }
+    catch (err) { toast(err.message, "danger"); }
+    return;
+  }
+  if (e.target.closest("[data-nov-all]")) {
+    try { await api("POST", "/api/novedades/seen"); S.novedades.items.forEach((n) => (n.seen = true)); S.hoy.open = undefined; paintLeft(true); renderTopbar(); }
+    catch (err) { toast(err.message, "danger"); }
+    return;
+  }
+  const fr = e.target.closest("[data-nov-full]");
+  if (fr) {
+    const id = fr.dataset.novFull;
+    fr.disabled = true;
+    try {
+      const r = await apiRaw("POST", `/api/novedades/${encodeURIComponent(id)}/full`);
+      const n = S.novedades.items.find((x) => x.id === id);
+      if (r.status === 202) { if (n) n.full = { status: r.body.status || "leyendo" }; S.novedades.fullReads = { date: T.localDateKey(), count: (S.novedades.fullReads && S.novedades.fullReads.date === T.localDateKey() ? S.novedades.fullReads.count : 0) + 1 }; }
+      else if (r.status === 200) { try { S.novedades = await api("GET", "/api/novedades"); } catch { /* llega por el evento */ } }
+      else toast(r.body.error || `Error ${r.status}`, r.status === 429 || r.status === 409 ? "info" : "danger");
+      paintLeft();
+    } catch (err) { fr.disabled = false; toast(err.message, "danger"); }
+    return;
+  }
+  const nr = e.target.closest("[data-nov-ask]");
+  if (nr) {
+    const n = S.novedades.items.find((x) => x.id === nr.dataset.novAsk);
+    if (n) askInChat(n.full && n.full.status === "ok"
+      ? `Me escribió ${n.sender || n.title}${n.chat ? " en " + n.chat : ""}: "${n.full.text}". Mirá el hilo si hace falta y decime qué me piden y si tengo que responder.`
+      : `Me llegó esta notificación de ${SRC_LABEL[n.source] || n.source}: "${n.title}: ${n.body}". Buscala por MCP, leela completa (con el hilo si hace falta) y decime qué me piden y si tengo que responder.`);
+    return;
+  }
+  if (e.target.closest("[data-sess-open]")) return openSessionDialog();
+  const ss = e.target.closest("[data-sess]");
+  if (ss) { S.ses.sel = ss.dataset.sess; S.ses.project = "all"; S.ses.q = ""; location.hash = "#/sesiones"; return; }
+  if (e.target.closest("[data-day-close]")) return toggleDay(false);
+  if (e.target.closest("[data-closing-open]")) return openClosing(false);
   const c = e.target.closest("[data-plan]");
   if (c) {
     const [date, id] = c.dataset.plan.split("|");
+    const it = S.plan.days[date].find((x) => x.id === id);
     const done = c.getAttribute("aria-checked") !== "true";
     c.setAttribute("aria-checked", String(done));
-    try {
-      await api("PATCH", "/api/plan/item", { date, id, done });
-      const it = S.plan.days[date].find((x) => x.id === id); it.done = done;
-      const sub = c.closest(".lg-panel").querySelector(".lg-panel-sub");
-      if (sub) sub.textContent = `${T.longDate(date)} · ${S.plan.days[date].filter((x) => x.done).length} de ${S.plan.days[date].length} hechos`;
-    } catch (err) { c.setAttribute("aria-checked", String(!done)); toast(err.message, "danger"); }
+    try { await api("PATCH", "/api/plan/item", { date, id, done }); it.done = done; paintDay(); renderTopbar(); }
+    catch (err) { c.setAttribute("aria-checked", String(!done)); toast(err.message, "danger"); }
     return;
   }
   const ld = e.target.closest("[data-lead]");
@@ -502,40 +777,13 @@ async function hoyClick(e) {
       const v = $("#lead-in", d.el).value.trim();
       try {
         await api("PATCH", "/api/plan/item", { date, id, leadMin: v === "" ? null : Number(v) });
-        S.plan = await api("GET", "/api/plan"); d.close(); render(); toast("Anticipación guardada");
+        S.plan = await api("GET", "/api/plan"); d.close(); paintDay(); toast("Anticipación guardada");
       } catch (err) { toast(err.message, "danger"); }
     });
     return;
   }
-  const cp = e.target.closest("[data-copy]");
-  if (cp) {
-    const it = S.inbox.items.find((x) => x.id === cp.dataset.copy);
-    await copy(it.draft); toast("Borrador copiado");
-    return;
-  }
-  const ib = e.target.closest("[data-inbox]");
-  if (ib) {
-    const [id, status] = ib.dataset.inbox.split("|");
-    try { await api("PATCH", `/api/inbox/${encodeURIComponent(id)}`, { status }); S.inbox.items.find((x) => x.id === id).status = status; toast(status === "respondido" ? "Marcado como respondido" : "Vuelve a pendiente"); render(); renderSidebar(); }
-    catch (err) { toast(err.message, "danger"); }
-    return;
-  }
   const ev = e.target.closest("[data-ev]");
   if (ev) return ev.dataset.kind === "personal" ? openPersonal({ id: ev.dataset.ev }) : openEvent(ev.dataset.ev);
-  if (e.target.closest("[data-nov-seen]")) {
-    try { await api("POST", "/api/novedades/seen"); S.novedades.items.forEach((n) => (n.seen = true)); render(); renderSidebar(); } catch (err) { toast(err.message, "danger"); }
-    return;
-  }
-  const nr = e.target.closest("[data-nov-read]");
-  if (nr) {
-    const n = S.novedades.items.find((x) => x.id === nr.dataset.novRead);
-    if (n) askInChat(n.full && n.full.status === "ok"
-      ? `Me escribió ${n.sender || n.title}${n.chat ? " en " + n.chat : ""}: "${n.full.text}". Mirá el hilo si hace falta y decime qué me piden y si tengo que responder.`
-      : `Me llegó esta notificación de ${SRC_LABEL[n.source] || n.source}: "${n.title}: ${n.body}". Buscala por MCP, leela completa (con el hilo si hace falta) y decime qué me piden y si tengo que responder.`);
-    return;
-  }
-  const ss = e.target.closest("[data-sess]");
-  if (ss) { S.ag.q = ss.dataset.sess; S.ag.project = "all"; location.hash = "#/agentes"; }
 }
 
 // ---------- detalle de evento ----------
@@ -595,8 +843,8 @@ function weekGrid(days) {
       const eMin = T.localDateKey(new Date(e.end)) > k ? 24 * 60 : minsOf(e.end);
       const w = 100 / nc, dur = eMin - sMin;
       const kind = e.kind === "personal" ? "personal" : "outlook";
-      return `<button type="button" class="cal-ev" data-kind="${kind}" data-ev="${esc(e.id)}" style="--s:${(sMin / 60).toFixed(4)};--d:${(dur / 60).toFixed(4)};left:calc(${col * w}% + 3px);width:calc(${w}% - 6px);--i:${n++}"${Date.parse(e.end) < now ? " data-past" : ""}${dur >= 50 ? " data-tall" : ""} title="${esc(e.subject)} (${esc(evRange(e))})${kind === "personal" ? " · personal" : ""}">
-        <span class="t">${esc(T.localTime(new Date(e.start)))}</span><span class="s">${esc(e.subject)}</span></button>`;
+      return `<button type="button" class="cal-ev" data-kind="${kind}" data-ev="${esc(e.id)}" aria-pressed="${e.id === S.cal.sel}" style="--s:${(sMin / 60).toFixed(4)};--d:${(dur / 60).toFixed(4)};left:calc(${col * w}% + 3px);width:calc(${w}% - 6px);--i:${n++}"${Date.parse(e.end) < now ? " data-past" : ""}${dur >= 50 ? " data-tall" : ""} title="${esc(e.subject)} (${esc(evRange(e))})${kind === "personal" ? " · personal" : ""}">
+        <span class="t">${esc(dur >= 50 ? evRange(e) : T.localTime(new Date(e.start)))}</span><span class="s">${esc(e.subject)}</span></button>`;
     }).join("");
     const nowLine = k === today ? `<div class="cal-now" aria-hidden="true"><span class="cal-now-label">${T.localTime()}</span></div>` : "";
     return `<div class="cal-col" data-col="${k}"${k === today ? " data-today" : ""}>${blocks}${nowLine}</div>`;
@@ -633,6 +881,8 @@ function calRangeLabel() {
   const d = calDays();
   return `${T.shortDate(d[0])} al ${T.shortDate(d[d.length - 1])}`;
 }
+const CAL_NAV = { day: ["Día anterior", "Día siguiente"], month: ["Mes anterior", "Mes siguiente"] };
+const calNavLabel = (d) => (CAL_NAV[S.cal.view] || ["Semana anterior", "Semana siguiente"])[d < 0 ? 0 : 1];
 function renderCal(main) {
   document.body.dataset.fit = "1";
   if (!S.cal.date) S.cal.date = T.localDateKey();
@@ -642,25 +892,32 @@ function renderCal(main) {
   const syncing = job && job.running;
   const L = layers();
   const src = cal.source === "seed" ? "Datos de ejemplo" : `Outlook sincronizado ${relTime(cal.syncedAt)}`;
-  const err = job && job.lastResult && !job.lastResult.ok ? `<div class="lg-alert" data-tone="danger" role="alert"><span class="lg-alert-icon">${icon("alert")}</span><div class="lg-alert-body"><p class="lg-alert-title">El último sync falló</p><p class="lg-alert-text">${esc(job.lastResult.error)} Se conservan los datos anteriores.</p></div></div>` : "";
+  const err = job && job.lastResult && !job.lastResult.ok ? `<div class="lg-alert cal-alert" data-tone="danger" role="alert"><span class="lg-alert-icon">${icon("alert")}</span><div class="lg-alert-body"><p class="lg-alert-title">El último sync falló</p><p class="lg-alert-text">${esc(job.lastResult.error)} Se conservan los datos anteriores.</p></div></div>` : "";
   const body = view === "month" ? `<div class="cal-body" data-month>${monthGrid(S.cal.date)}</div>` : `<div class="cal-body" id="calbody">${weekGrid(calDays())}</div>`;
-  main.innerHTML = `<section class="lg-glass lg-panel cal-panel" data-level="1">
-    <div class="cal-toolbar">
-      <div class="cal-nav">${btn("Anterior", { variant: "glass", size: "sm", icon: "chevronLeft", iconOnly: true, attrs: 'data-nav="-1"' })}${btn("Hoy", { variant: "glass", size: "sm", attrs: 'data-nav="0"' })}${btn("Siguiente", { variant: "glass", size: "sm", icon: "chevronRight", iconOnly: true, attrs: 'data-nav="1"' })}</div>
-      <h1 class="cal-range" aria-live="polite">${esc(calRangeLabel())}</h1>
-      <span class="cal-src">${esc(src)}</span>
+  const sync = `<button type="button" class="lg-btn lg-btn-glass" data-size="sm" data-sync="calendar"${syncing ? ' disabled aria-busy="true"' : ""}>${syncing ? '<span class="lg-spinner cal-spin" aria-hidden="true"></span>' : icon("refresh")}<span>${syncing ? "Sincronizando" : "Sincronizar"}</span></button>`;
+  const keep = popFocusKey($("#ev-pop-host")) || popKeep;
+  popKeep = null;
+  main.innerHTML = `<section class="lg-glass cal" data-level="1" aria-labelledby="t-range">
+    <div class="cal-bar">
+      ${btn(calNavLabel(-1), { variant: "glass", size: "sm", icon: "chevronLeft", iconOnly: true, attrs: 'data-nav="-1"' })}${btn(calNavLabel(1), { variant: "glass", size: "sm", icon: "chevronRight", iconOnly: true, attrs: 'data-nav="1"' })}${btn("Hoy", { variant: "ghost", size: "sm", attrs: 'data-nav="0"' })}
+      <h1 class="cal-range" id="t-range" aria-live="polite">${esc(calRangeLabel())}</h1>
       <span class="grow"></span>
-      <div class="chips" role="group" aria-label="Capas del calendario">
-        <button type="button" class="chip-btn layer" data-layer="outlook" aria-pressed="${L.outlook}"><i class="sw" data-kind="outlook"></i>Outlook</button>
-        <button type="button" class="chip-btn layer" data-layer="personal" aria-pressed="${L.personal}"><i class="sw" data-kind="personal"></i>Personal</button>
+      ${segmented("calview", CAL_VIEWS, view, "Vista", "sm")}
+    </div>
+    <div class="cal-bar cal-bar-sub">
+      <div class="cal-layers" role="group" aria-label="Capas del calendario">
+        <button type="button" class="layer" data-layer="outlook" aria-pressed="${L.outlook}"><span class="sw" aria-hidden="true"></span>Outlook</button>
+        <button type="button" class="layer" data-layer="personal" aria-pressed="${L.personal}"><span class="sw" data-kind="personal" aria-hidden="true"></span>Personal</button>
       </div>
-      ${segmented("calview", CAL_VIEWS, view, "Vista del calendario", "sm")}
-      ${btn("Nuevo evento personal", { variant: "glass", size: "sm", icon: "plus", attrs: "data-new-personal" })}
-      ${btn(syncing ? "Sincronizando" : "Sincronizar", { variant: "primary", size: "sm", icon: "refresh", busy: syncing, attrs: 'data-sync="calendar"' })}
-    </div>${err}${body}</section>`;
-  requestAnimationFrame(() => { placeThumbs(main); fitCalendar(true); });
-  bindSegmented(main, "calview", (v) => { S.cal.view = v; S.cal.keepScroll = false; renderCal(main); });
+      <span class="grow"></span>
+      <span class="xs muted cal-src">${esc(src)}</span>
+      ${sync}${btn("Evento personal", { variant: "ghost", size: "sm", icon: "plus", attrs: "data-new-personal" })}
+    </div>${err}${body}<div id="ev-pop-host"></div></section>`;
+  requestAnimationFrame(() => { placeThumbs(main); fitCalendar(true); paintEvPop(false, keep); });
+  bindSegmented(main, "calview", (v) => { S.cal.view = v; S.cal.keepScroll = false; S.cal.sel = null; renderCal(main); });
   main.onclick = calClick;
+  main.oninput = (e) => { if (e.target.id === "lead-in") S.cal.leadDraft = e.target.value; };
+  main.onkeydown = (e) => { if (e.key === "Enter" && e.target.id === "lead-in") { e.preventDefault(); saveLead(); } };
 }
 /** Alto de hora para que se vean 10 horas (09 a 19) y scroll inicial a las 09:00. */
 function fitCalendar(first) {
@@ -677,7 +934,7 @@ function fitCalendar(first) {
     const start = showsToday && (nowH < 9 || nowH > 19) ? Math.max(0, nowH - 7) : 9;
     body.scrollTop = S.cal.keepScroll != null && S.cal.keepScroll !== false ? S.cal.keepScroll : start * hour;
   }
-  body.onscroll = () => { S.cal.keepScroll = body.scrollTop; };
+  body.onscroll = () => { S.cal.keepScroll = body.scrollTop; placeEvPop(); };
 }
 /** La línea de ahora se mueve sola, sin volver a dibujar el calendario. */
 function tickNowLine() {
@@ -689,7 +946,22 @@ function tickNowLine() {
   const todayCol = $(`.cal-col[data-col="${T.localDateKey()}"]`, wk);
   if (todayCol && !$(".cal-now", todayCol)) render(); // cambió el día
 }
+async function startSync(kind) {
+  try {
+    await api("POST", `/api/sync/${kind}`);
+    if (S.status) S.status.jobs[kind].running = true;
+    toast(kind === "calendar" ? "Sincronizando el calendario. Tarda uno o dos minutos." : "Buscando menciones en Teams. Tarda unos minutos.", "info");
+    render();
+  } catch (err) { toast(err.message, "danger"); }
+}
+
 async function calClick(e) {
+  if (e.target.closest(".ev-pop")) return evPopClick(e);
+  // Con el detalle abierto, un clic afuera lo cierra; en la grilla, ese clic no hace nada más.
+  if (S.cal.sel && !e.target.closest("[data-ev]")) {
+    closeEvPop(false);
+    if (e.target.closest(".cal-body")) return;
+  }
   const nav = e.target.closest("[data-nav]");
   if (nav) {
     const d = +nav.dataset.nav, { view } = S.cal;
@@ -704,7 +976,7 @@ async function calClick(e) {
   const day = e.target.closest("[data-day]");
   if (day) { S.cal.date = day.dataset.day; S.cal.view = "day"; S.cal.keepScroll = false; return render(); }
   const ev = e.target.closest("[data-ev]");
-  if (ev) return ev.dataset.kind === "personal" ? openPersonal({ id: ev.dataset.ev }) : openEvent(ev.dataset.ev);
+  if (ev) return openEvPop(ev.dataset.ev);
   if (e.target.closest("[data-new-personal]")) {
     const k = S.cal.view === "day" ? S.cal.date : T.localDateKey();
     const next = Math.min(23 * 60, Math.ceil((T.localMinutes() + 1) / 30) * 30);
@@ -722,13 +994,138 @@ async function calClick(e) {
     return openPersonal({ date: col.dataset.col, startMin });
   }
 }
-async function startSync(kind) {
+
+// ---------- detalle de evento en el calendario (popover) ----------
+const selEvent = () => (S.cal.sel ? allEvents().find((x) => x.id === S.cal.sel) || null : null);
+const evDayKey = (e) => (e.isAllDay ? e.start.slice(0, 10) : T.localDateKey(new Date(e.start)));
+function prepBlock(e) {
+  const it = e.prep.enabled && e.prep.date ? (((S.plan && S.plan.days) || {})[e.prep.date] || []).find((i) => i.id === e.prep.itemId) : null;
+  const v = H.prepView(e.prep, { timeOf: (iso) => T.localTime(new Date(iso)), text: it ? it.text : "" });
+  const busy = S.cal.prepBusy === e.id;
+  const head = `<div class="row prep-head"><span class="strong" id="prep-lbl">Preparación</span><span class="grow"></span>${busy ? '<span class="lg-spinner cal-spin" aria-hidden="true"></span>' : ""}<button type="button" class="switch" role="switch" aria-checked="${v.on}" aria-labelledby="prep-lbl" data-prep-toggle${busy ? ' aria-disabled="true" aria-busy="true"' : ""}></button></div>`;
+  if (!v.on) return `<div class="note prep-note" data-off>${head}<span class="sm muted">Apagada. Si la prendés, te la sumo al plan ${esc(H.fmtLead(v.leadMin))} antes de la reunión.</span></div>`;
+  let edit = "";
+  if (!v.done && S.cal.leadEdit === e.id) {
+    const def = (S.settings && S.settings.prepLeadMinutes) || 120;
+    const val = S.cal.leadDraft ?? String((it && it.leadMin) ?? "");
+    const errMsg = S.cal.leadErr;
+    edit = `<div class="lg-field lead-field"${errMsg ? " data-invalid" : ""}><label class="lg-field-label" for="lead-in">Minutos antes</label>
+      <div class="row lead-row"><input id="lead-in" class="lg-input" type="text" inputmode="numeric" autocomplete="off" value="${esc(val)}" placeholder="${def}" aria-describedby="lead-help"${errMsg ? ' aria-invalid="true"' : ""}>${btn("Guardar", { variant: "primary", size: "sm", attrs: "data-lead-save" })}${btn("Cancelar", { variant: "ghost", size: "sm", attrs: "data-lead-cancel" })}</div>
+      <span class="lg-field-help" id="lead-help"${errMsg ? ' role="alert"' : ""}>${esc(errMsg || `Vacío usa el de Ajustes (${H.fmtLead(def)}).`)}</span></div>`;
+  } else if (!v.done) edit = btn("Cambiar la anticipación", { variant: "ghost", size: "sm", icon: "clock", attrs: "data-lead-edit" });
+  return `<div class="note prep-note">${head}<span class="ctime">${esc(v.line)}</span>${v.text ? `<span class="sm">${esc(v.text)}</span>` : ""}${v.done ? `<span>${chip("success", "Hecha", { icon: "check" })}</span>` : ""}${edit}</div>`;
+}
+function evPopHtml(e) {
+  const personal = e.kind === "personal";
+  const when = `${T.longDate(evDayKey(e))} · ${evRange(e)}`;
+  const n = (e.attendees || []).filter((a) => a && a.name).length;
+  const org = e.organizer && e.organizer.name;
+  const dl = !personal && (org || n || e.location) ? `<dl class="dl">${org ? `<dt>Organiza</dt><dd>${esc(org)}</dd>` : ""}${n ? `<dt>Invitados</dt><dd>${n === 1 ? "1 persona" : `${n} personas`}</dd>` : ""}${e.location ? `<dt>Dónde</dt><dd>${esc(e.location)}</dd>` : ""}</dl>` : "";
+  const link = (href, variant, ic, label) => `<a class="lg-btn lg-btn-${variant}" data-size="sm" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${icon(ic)}<span>${label}</span></a>`;
+  const actions = personal
+    ? `${btn("Editar", { variant: "glass", size: "sm", attrs: "data-pop-edit" })}${btn("Eliminar", { variant: "danger", size: "sm", attrs: "data-pop-del" })}`
+    : `${e.teamsUrl ? link(e.teamsUrl, "primary", "video", "Unirme en Teams") : ""}${e.webLink ? link(e.webLink, "glass", "external", "Abrir en Outlook") : ""}`;
+  return `<div class="lg-glass ev-pop" data-level="3" role="dialog" aria-labelledby="ev-pop-t" tabindex="-1">
+    <div class="row ev-pop-head"><div class="col ev-pop-ttl">${personal ? `<span>${chip("info", "Personal", { icon: "user" })}</span>` : ""}${e.isCancelled ? `<span>${chip("danger", "Cancelada")}</span>` : ""}<p class="ev-pop-title" id="ev-pop-t">${esc(e.subject)}</p><p class="sm muted">${esc(when)}</p></div>${btn("Cerrar", { variant: "ghost", size: "sm", icon: "x", iconOnly: true, attrs: "data-pop-close" })}</div>
+    ${dl}${H.canPrep(e) ? prepBlock(e) : ""}${personal && e.notes ? `<p class="sm ev-pop-notes">${esc(e.notes)}</p>` : ""}${personal ? '<p class="xs muted">Solo en tu calendario personal: nunca se sube a Outlook.</p>' : ""}
+    <div class="actions">${actions}${btn("Preguntarle al asistente", { variant: "ghost", size: "sm", icon: "chat", attrs: "data-pop-ask" })}</div></div>`;
+}
+const evAnchor = (id) => { const sec = $(".cal"); return (sec && $$("[data-ev]", sec).find((b) => b.dataset.ev === id)) || null; };
+/** Dibuja (o saca) el detalle del evento elegido, al lado del evento. */
+let popKeep = null;
+/** Qué control del pop tenía el foco (id o primer data- propio), para devolvérselo después de repintar. */
+function popFocusKey(host) {
+  const el = host && host.contains(document.activeElement) ? document.activeElement : null;
+  if (!el) return null;
+  if (el.id) return "#" + el.id;
+  const n = [...el.attributes].map((a) => a.name).find((x) => x.startsWith("data-") && !["data-size", "data-icon-only", "data-busy", "data-solid"].includes(x));
+  return n ? `[${n}]` : el.classList.contains("ev-pop") ? ".ev-pop" : null;
+}
+function paintEvPop(focus, keep) {
+  const host = $("#ev-pop-host");
+  if (!host) return;
+  const e = selEvent(), anchor = e && evAnchor(e.id);
+  for (const b of $$(".cal-ev[data-ev]", host.parentElement)) b.setAttribute("aria-pressed", String(b.dataset.ev === S.cal.sel));
+  if (!e || !anchor) { if (S.cal.sel) S.cal.sel = null; host.innerHTML = ""; return; }
+  const refocus = keep || popFocusKey(host);
+  host.innerHTML = evPopHtml(e);
+  placeEvPop();
+  const pop = $(".ev-pop", host);
+  if (focus) pop.focus();
+  // Si el control ya no está (por ejemplo, Guardar después de guardar), el foco queda en el pop.
+  else if (refocus) { const t = $(refocus, host); (t || pop).focus(); }
+}
+function placeEvPop() {
+  const host = $("#ev-pop-host"), pop = host && $(".ev-pop", host), anchor = S.cal.sel && evAnchor(S.cal.sel);
+  if (!pop || !anchor) return;
+  const box = host.parentElement.getBoundingClientRect();
+  const w = Math.min(320, box.width - 24);
+  pop.style.width = w + "px";
+  const p = H.popPlace(anchor.getBoundingClientRect(), box, { w, h: pop.offsetHeight });
+  pop.style.left = p.left + "px";
+  pop.style.top = p.top + "px";
+}
+function openEvPop(id) {
+  if (S.cal.sel === id) return closeEvPop(true);
+  Object.assign(S.cal, { sel: id, leadEdit: null, leadDraft: null, leadErr: null });
+  paintEvPop(true);
+}
+function closeEvPop(focusBack) {
+  const id = S.cal.sel;
+  Object.assign(S.cal, { sel: null, leadEdit: null, leadDraft: null, leadErr: null });
+  paintEvPop(false);
+  if (focusBack && id) { const a = evAnchor(id); if (a) a.focus(); }
+}
+function evPopClick(e) {
+  const ev = selEvent();
+  if (!ev) return closeEvPop(false);
+  if (e.target.closest("[data-pop-close]")) return closeEvPop(true);
+  if (e.target.closest("[data-pop-edit]")) { closeEvPop(false); return openPersonal({ id: ev.id }); }
+  if (e.target.closest("[data-pop-del]")) return delPersonal(ev);
+  if (e.target.closest("[data-pop-ask]")) return askAboutEvent(ev);
+  if (e.target.closest("[data-prep-toggle]")) return setPrep(ev, { enabled: !ev.prep.enabled });
+  if (e.target.closest("[data-lead-edit]")) { Object.assign(S.cal, { leadEdit: ev.id, leadDraft: null, leadErr: null }); paintEvPop(false); const i = $("#lead-in"); if (i) i.focus(); return; }
+  if (e.target.closest("[data-lead-cancel]")) { Object.assign(S.cal, { leadEdit: null, leadDraft: null, leadErr: null }); paintEvPop(false); const b = $("[data-lead-edit]"); if (b) b.focus(); return; }
+  if (e.target.closest("[data-lead-save]")) return saveLead();
+}
+/** Prende, apaga o cambia la anticipación de la preparación de una reunión. */
+async function setPrep(ev, req) {
+  if (S.cal.prepBusy) return;
+  S.cal.prepBusy = ev.id;
+  const keep = popFocusKey($("#ev-pop-host"));
+  paintEvPop(false);
   try {
-    await api("POST", `/api/sync/${kind}`);
-    if (S.status) S.status.jobs[kind].running = true;
-    toast(kind === "calendar" ? "Sincronizando el calendario. Tarda uno o dos minutos." : "Buscando menciones en Teams. Tarda unos minutos.", "info");
+    const r = await api("POST", `/api/calendar/${encodeURIComponent(ev.id)}/prep`, req);
+    // Vacío = la de Ajustes: el aviso dice cuál quedó.
+    const t = H.prepToast(req.leadMin === null ? { ...req, leadMin: r.prep && r.prep.leadMin } : req, r);
+    [S.calendar, S.plan] = await Promise.all([api("GET", "/api/calendar"), api("GET", "/api/plan")]);
+    Object.assign(S.cal, { leadEdit: null, leadDraft: null, leadErr: null });
+    toast(t.text, t.tone);
+  } catch (err) { toast(err.message, "danger"); }
+  finally { S.cal.prepBusy = null; if (S.route === "calendario") paintEvPop(false, keep); }
+}
+function saveLead() {
+  const ev = selEvent(), inp = $("#lead-in");
+  if (!ev || !inp) return;
+  const p = H.parseLead(inp.value);
+  if (!p.ok) { Object.assign(S.cal, { leadErr: p.error, leadDraft: inp.value }); paintEvPop(false); const i = $("#lead-in"); if (i) i.focus(); return; }
+  return setPrep(ev, { enabled: true, leadMin: p.value });
+}
+async function delPersonal(ev) {
+  try {
+    await api("DELETE", `/api/personal/${encodeURIComponent(ev.id)}`);
+    S.personal = await api("GET", "/api/personal");
+    S.cal.sel = null;
+    toast("Evento personal eliminado");
     render();
   } catch (err) { toast(err.message, "danger"); }
+}
+/** Lleva al chat de Hoy con la pregunta empezada. No la manda: la terminás y la mandás vos. */
+function askAboutEvent(ev) {
+  S.chat.prefill = `Sobre ${ev.kind === "personal" ? "mi evento" : "la reunión"} "${ev.subject}" del ${T.longDate(evDayKey(ev))} (${evRange(ev)}): `;
+  S.chat.focusTa = true;
+  S.cal.sel = null;
+  location.hash = "#/hoy";
 }
 
 // ---------- evento personal: crear y editar ----------
@@ -803,12 +1200,38 @@ function jumpToLast() {
   setJump(false);
 }
 
-// ---------- vista: Chat ----------
+// ---------- chat (columna central de Hoy) ----------
 const PROVIDERS = [{ value: "claude", label: "Claude Code" }, { value: "openai", label: "Alternativo" }];
-async function renderChat(main) {
-  document.body.dataset.fit = "1";
+const QUICK_ASKS = ["¿Qué más tengo hoy?", "¿Qué me falta responder?", "Pasá lo pendiente a mañana"];
+/** ¿El chat está en pantalla? Vive en Hoy, en #chat-host. */
+const isChatShown = () => S.route === "hoy" && Boolean($("#chat-host"));
+/** Redibuja el chat midiendo antes el scroll, así el autoscroll sabe dónde estabas. */
+function rerenderChat() {
+  const host = $("#chat-host");
+  if (!host || S.route !== "hoy") return;
+  const m = $("#msgs", host);
+  chatPrev = m ? { top: m.scrollTop, near: isNearBottom(m), convId: m.dataset.convId, count: +m.dataset.count || 0 } : null;
+  return renderChat(host);
+}
+/** Metadatos de las conversaciones (costo, minutos de caliente) frescos del server. */
+async function refreshConvMeta() {
+  try { S.chat.convs = (await api("GET", "/api/chat")).conversations; } catch { return; }
+  paintLive();
+  renderTopbar();
+}
+function liveHtml() {
+  const ll = liveState();
+  const spent = H.formatUsd(H.costOn(S.chat.conv && S.chat.conv.messages, T.localDateKey(), (ts) => T.localDateKey(new Date(ts))));
+  return `<span class="dot" data-tone="${ll.tone}" aria-hidden="true"></span><span class="grow">${esc(ll.text)}</span>${spent ? `<span class="mono">${esc(spent)} hoy</span>` : ""}`;
+}
+function paintLive() {
+  const el = $("#live");
+  if (el) el.innerHTML = liveHtml();
+}
+let dragDepth = 0; // arrastre de imágenes sobre el chat
+async function renderChat(host) {
   if (!S.chat.convs.length && !S.chat.loaded) {
-    main.innerHTML = panel({ body: skeleton(5) });
+    host.innerHTML = `<div class="chat-loading">${skeleton(5)}</div>`;
     const r = await api("GET", "/api/chat");
     S.chat.convs = r.conversations; S.chat.loaded = true;
     if (!S.chat.convs.length) { const c = await api("POST", "/api/chat/new"); S.chat.convs = [{ id: c.id, title: c.title, updatedAt: c.createdAt, count: 0 }]; }
@@ -819,65 +1242,81 @@ async function renderChat(main) {
     S.chat.conv = await api("GET", `/api/chat/${id}`);
     setActiveConv(id);
   }
-  if (S.route !== "chat") return;
+  if (!host.isConnected || S.route !== "hoy") return;
+  // "Preguntarle al asistente" desde otra vista: deja la pregunta empezada, sin mandarla.
+  if (S.chat.prefill) { drafts.set(S.chat.conv.id, S.chat.prefill); S.chat.prefill = null; }
   const conv = S.chat.conv, prov = (S.settings && S.settings.provider) || "claude";
   // Si estabas escribiendo, el redibujo no te mueve el cursor (el texto lo guarda drafts).
-  const prevTa = $("#ta", main), caret = prevTa && document.activeElement === prevTa ? [prevTa.selectionStart, prevTa.selectionEnd] : null;
-  main.innerHTML = `<div class="chat">
-    <section class="lg-glass lg-panel chat-main" data-level="1">
-      <div class="conv-scrim" data-close-drawer hidden></div>
-      <div class="conv-drawer lg-glass" data-level="2" id="conv-drawer" role="dialog" aria-modal="false" aria-labelledby="conv-drawer-ttl" hidden>
-        <div class="drawer-head"><span class="item-title" id="conv-drawer-ttl">Conversaciones</span>${btn("Nueva conversación", { variant: "glass", size: "sm", icon: "plus", attrs: "data-new" })}</div>
-        <div class="conv-scroll">${S.chat.convs.map((c) => `<div class="conv-row"><button type="button" class="conv" data-conv="${esc(c.id)}" aria-current="${c.id === conv.id}"><span class="ttl">${esc(c.title)}</span><span class="when">${esc(relTime(c.updatedAt))} · ${c.count} mensajes</span></button>${btn("Eliminar conversación", { variant: "ghost", size: "sm", icon: "trash", iconOnly: true, attrs: `data-del-conv="${esc(c.id)}"` })}</div>`).join("")}</div>
-        <p class="help drawer-foot">Esc cierra. Ctrl+K la abre desde cualquier lado.</p>
-      </div>
-      <div class="chat-top"><h1 class="chat-h1"><button type="button" class="conv-switch" data-open-drawer aria-haspopup="dialog" aria-expanded="false" aria-controls="conv-drawer" aria-keyshortcuts="Control+K" title="Conversaciones (Ctrl+K)">${icon("list", 18)}<span class="ttl">${esc(conv.title)}</span>${icon("chevron-down", 16)}</button></h1>${segmented("provider", PROVIDERS, prov, "Proveedor del chat", "sm")}${btn("Eliminar conversación", { variant: "ghost", size: "sm", icon: "trash", iconOnly: true, attrs: `data-del-conv="${esc(conv.id)}"` })}${btn("Nueva conversación", { variant: "glass", size: "sm", icon: "plus", iconOnly: true, attrs: "data-new" })}</div>
-      <div class="msgs-wrap"><div class="msgs" id="msgs" aria-live="polite" data-conv-id="${esc(conv.id)}" data-count="${conv.messages.length}">${conv.messages.length ? conv.messages.map(msgHtml).join("") : chatEmpty()}</div>
-        <button type="button" class="jump-last" id="jump-last" aria-label="Ir a lo último" hidden>${icon("chevron-down", 16)}<span>Ir a lo último</span><span class="jump-count"></span></button></div>
-      <div class="att-tray" id="att-tray" role="list" aria-label="Imágenes para mandar"${S.chat.att.length ? "" : " hidden"}>${trayHtml()}</div>
+  const prevTa = $("#ta", host), hadFocus = Boolean(prevTa && document.activeElement === prevTa);
+  const caret = hadFocus ? [prevTa.selectionStart, prevTa.selectionEnd] : null;
+  const sugs = currentSuggestions();
+  const chips = (sugs.length ? sugs.slice(0, 3) : QUICK_ASKS).map((x) => `<button type="button" class="chip-btn" data-suggest="${esc(x)}"${S.chat.streaming ? " disabled" : ""}>${esc(x)}</button>`).join("");
+  const draft = drafts.get(conv.id);
+  host.innerHTML = `<div class="conv-scrim" data-close-drawer hidden></div>
+    <div class="conv-drawer lg-glass" data-level="3" id="conv-drawer" role="dialog" aria-modal="false" aria-labelledby="conv-drawer-ttl" hidden>
+      <div class="row between"><span class="strong" id="conv-drawer-ttl">Conversaciones</span>${btn("Nueva", { variant: "glass", size: "sm", icon: "plus", attrs: "data-new" })}</div>
+      <div class="conv-scroll">${S.chat.convs.map((c) => { const cost = H.formatUsd(c.cost); return `<div class="conv-row"><button type="button" class="conv" data-conv="${esc(c.id)}" aria-current="${c.id === conv.id}"><span class="ttl">${esc(c.title)}</span><span class="when">${esc(relTime(c.updatedAt))} · ${c.count} mensajes${cost ? ` · ${esc(cost)}` : ""}</span></button>${btn("Eliminar conversación", { variant: "ghost", size: "sm", icon: "trash", iconOnly: true, attrs: `data-del-conv="${esc(c.id)}"` })}</div>`; }).join("")}</div>
+      <p class="xs muted drawer-foot">Esc cierra. Ctrl+K la abre desde cualquier lado.</p>
+    </div>
+    <div class="chead"><h2 class="chat-h"><button type="button" class="conv-switch" data-open-drawer aria-haspopup="dialog" aria-expanded="false" aria-controls="conv-drawer" aria-keyshortcuts="Control+K" title="Conversaciones (Ctrl+K)">${icon("list", 18)}<span class="ttl ellipsis">${esc(conv.title)}</span>${icon("chevron-down", 14)}</button></h2>
+      <span class="grow"></span>${segmented("provider", PROVIDERS, prov, "Proveedor del chat", "sm")}${btn("Eliminar conversación", { variant: "ghost", size: "sm", icon: "trash", iconOnly: true, attrs: `data-del-conv="${esc(conv.id)}"` })}${btn("Nueva conversación", { variant: "ghost", size: "sm", icon: "plus", iconOnly: true, attrs: "data-new" })}</div>
+    <div class="live" id="live" role="status">${liveHtml()}</div>
+    <div class="msgs-wrap"><div class="msgs" id="msgs" aria-live="polite" data-conv-id="${esc(conv.id)}" data-count="${conv.messages.length}">${conv.messages.length ? conv.messages.map(msgHtml).join("") : chatEmpty()}</div>
+      <button type="button" class="jump-last" id="jump-last" aria-label="Ir a lo último" hidden>${icon("chevron-down", 16)}<span>Ir a lo último</span><span class="jump-count"></span></button></div>
+    <div class="att-tray" id="att-tray" role="list" aria-label="Imágenes para mandar"${S.chat.att.length ? "" : " hidden"}>${trayHtml()}</div>
+    <div class="chat-foot">
+      <div class="chat-chips" role="group" aria-label="Pedidos rápidos">${chips}</div>
       <form class="composer" id="composer"><label class="sr-only" for="ta">Mensaje para el asistente</label>
         <input type="file" id="att-input" accept="${ATT_TYPES.join(",")}" multiple hidden>
         ${btn("Adjuntar imagen", { variant: "ghost", icon: "clip", iconOnly: true, attrs: `data-attach${S.chat.streaming ? " disabled" : ""}` })}
         <div class="ta-wrap"><div class="ghost" aria-hidden="true"><span class="ghost-typed"></span><span class="ghost-rest"></span></div>
-        <textarea id="ta" rows="1" aria-describedby="ta-hint" placeholder="${currentSuggestions().length ? "" : "Escribile al asistente. Enter manda, Shift+Enter baja de línea."}" ${S.chat.streaming ? "disabled" : ""}></textarea></div>
-        <span id="ta-hint" class="sr-only">${currentSuggestions().length ? "Tab completa la respuesta sugerida; Escape la descarta." : ""}</span>
-        ${S.chat.streaming ? btn("Detener", { variant: "danger", icon: "stop", attrs: "data-stop" }) : `<button type="submit" class="lg-btn lg-btn-primary">${icon("send")}<span>Enviar</span></button>`}
-      </form></section></div>`;
-  requestAnimationFrame(() => placeThumbs(main));
-  bindSegmented(main, "provider", async (v) => {
+        <textarea id="ta" rows="1" aria-describedby="ta-hint" placeholder="${sugs.length ? "" : "Escribile al asistente"}" ${S.chat.streaming ? "disabled" : ""}></textarea></div>
+        ${S.chat.streaming ? btn("Detener", { variant: "danger", icon: "stop", attrs: "data-stop" }) : `<button type="submit" class="lg-btn lg-btn-${H.emphasis(Boolean(draft.trim())).send}" data-icon-only="true" data-send aria-label="Enviar">${icon("send")}</button>`}
+      </form>
+      <p id="ta-hint" class="xs muted ta-hint">${sugs.length ? "Tab completa la respuesta sugerida; Escape la descarta." : "Enter manda, Shift+Enter baja de línea."}</p>
+    </div>`;
+  requestAnimationFrame(() => placeThumbs(host));
+  bindSegmented(host, "provider", async (v) => {
     try { S.settings = await api("PUT", "/api/settings", { provider: v }); S.status.settings = S.settings; toast(v === "claude" ? "Proveedor: Claude Code" : "Proveedor: alternativo", "info"); }
     catch (err) { toast(err.message, "danger"); }
   });
-  const msgs = $("#msgs");
+  const msgs = $("#msgs", host);
   const plan = chatScrollPlan(chatPrev, { convId: conv.id, count: conv.messages.length, force: S.chat.forceBottom });
   S.chat.forceBottom = false; chatPrev = null;
   if (plan.bottom) { msgs.scrollTop = msgs.scrollHeight; setJump(false); }
   else { msgs.scrollTop = plan.top; S.chat.unseen = (S.chat.unseen || 0) + plan.added; setJump(true); }
   msgs.addEventListener("scroll", () => { if (!$("#jump-last").hidden && isNearBottom(msgs)) setJump(false); }, { passive: true });
-  $("#jump-last").addEventListener("click", jumpToLast);
-  const ta = $("#ta");
+  $("#jump-last", host).addEventListener("click", jumpToLast);
+  const ta = $("#ta", host);
   const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(220, ta.scrollHeight) + "px"; };
-  ta.value = drafts.get(conv.id);
+  ta.value = draft;
   if (ta.value) grow();
   const paintGhost = () => {
-    const sugs = currentSuggestions();
-    const rest = S.chat.sugOff || S.chat.streaming ? "" : ghostFor(ta.value, sugs[0]);
-    $(".ghost-typed", main).textContent = rest ? ta.value : "";
-    $(".ghost-rest", main).textContent = rest;
+    const rest = S.chat.sugOff || S.chat.streaming ? "" : ghostFor(ta.value, currentSuggestions()[0]);
+    $(".ghost-typed", host).textContent = rest ? ta.value : "";
+    $(".ghost-rest", host).textContent = rest;
   };
-  ta.addEventListener("input", () => { drafts.set(conv.id, ta.value); grow(); paintGhost(); });
+  // Una sola acción primaria a la vista: con borrador, Enviar; si no, la de la tarjeta abierta.
+  const syncEmphasis = () => {
+    const em = H.emphasis(Boolean(ta.value.trim()));
+    const send = $("[data-send]", host);
+    if (send) send.className = `lg-btn lg-btn-${em.send}`;
+    for (const b of $$("#hoy-left [data-primary]")) b.className = `lg-btn lg-btn-${em.card}`;
+  };
+  ta.addEventListener("input", () => { drafts.set(conv.id, ta.value); grow(); paintGhost(); syncEmphasis(); });
   ta.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#composer").requestSubmit(); return; }
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#composer", host).requestSubmit(); return; }
     if (e.key === "Tab" && !e.shiftKey && !S.chat.sugOff) {
       const r = tabComplete(ta.value, currentSuggestions());
-      if (r) { e.preventDefault(); ta.value = r.value; drafts.set(conv.id, ta.value); grow(); paintGhost(); }
+      if (r) { e.preventDefault(); ta.value = r.value; drafts.set(conv.id, ta.value); grow(); paintGhost(); syncEmphasis(); }
       return;
     }
-    if (e.key === "Escape" && currentSuggestions().length && !S.chat.sugOff) { S.chat.sugOff = true; paintGhost(); }
+    if (e.key === "Escape" && currentSuggestions().length && !S.chat.sugOff) { e.stopPropagation(); S.chat.sugOff = true; paintGhost(); }
   });
   paintGhost();
-  $("#composer").addEventListener("submit", (e) => { e.preventDefault(); submitComposer(ta); });
-  // Imágenes: pegar (Ctrl+V), arrastrar sobre la conversación o el clip.
+  syncEmphasis();
+  $("#composer", host).addEventListener("submit", (e) => { e.preventDefault(); submitComposer(ta); });
+  // Imágenes: pegar (Ctrl+V), arrastrar sobre el chat o el clip.
   ta.addEventListener("paste", (e) => {
     const cd = e.clipboardData;
     // Si también trae texto (Excel, Word) se pega el texto: la imagen ahí es una vista previa, no lo que se quiere mandar.
@@ -885,24 +1324,27 @@ async function renderChat(main) {
     e.preventDefault();
     addAttachments(cd.files);
   });
-  $("#att-input").addEventListener("change", (e) => { addAttachments(e.target.files); e.target.value = ""; });
-  const sec = $(".chat-main", main);
-  let depth = 0;
-  const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
-  sec.addEventListener("dragenter", (e) => { if (!hasFiles(e) || S.chat.streaming) return; e.preventDefault(); depth++; sec.dataset.drop = ""; });
-  sec.addEventListener("dragover", (e) => { if (!hasFiles(e) || S.chat.streaming) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
-  sec.addEventListener("dragleave", () => { if (depth && --depth === 0) delete sec.dataset.drop; });
-  sec.addEventListener("drop", (e) => {
-    if (!hasFiles(e)) return;
-    e.preventDefault(); depth = 0; delete sec.dataset.drop;
-    if (!S.chat.streaming) addAttachments(e.dataTransfer.files);
-  });
-  main.onclick = (e) => {
+  $("#att-input", host).addEventListener("change", (e) => { addAttachments(e.target.files); e.target.value = ""; });
+  if (!host.dataset.dnd) {
+    // El host sobrevive a los redibujos del chat: los listeners de arrastre se ponen una sola vez.
+    host.dataset.dnd = "1";
+    const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+    host.addEventListener("dragenter", (e) => { if (!hasFiles(e) || S.chat.streaming) return; e.preventDefault(); dragDepth++; host.dataset.drop = ""; });
+    host.addEventListener("dragover", (e) => { if (!hasFiles(e) || S.chat.streaming) return; e.preventDefault(); e.dataTransfer.dropEffect = "copy"; });
+    host.addEventListener("dragleave", () => { if (dragDepth && --dragDepth === 0) delete host.dataset.drop; });
+    host.addEventListener("drop", (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); dragDepth = 0; delete host.dataset.drop;
+      if (!S.chat.streaming) addAttachments(e.dataTransfer.files);
+    });
+  }
+  host.onclick = (e) => {
     if (e.target.closest("[data-open-drawer]")) return toggleDrawer(true);
     if (e.target.closest("[data-close-drawer]")) return toggleDrawer(false);
     return chatClick(e);
   };
-  if (!S.chat.streaming) {
+  if (!S.chat.streaming && (hadFocus || S.chat.focusTa)) {
+    S.chat.focusTa = false;
     ta.focus();
     const end = ta.value.length;
     ta.setSelectionRange(caret ? Math.min(caret[0], end) : end, caret ? Math.min(caret[1], end) : end);
@@ -1017,7 +1459,7 @@ function msgHtml(m) {
   if (m.role === "user") return `<div class="msg" data-role="user">${msgAttachments(m)}${m.content ? `<div class="bubble">${esc(m.content)}</div>` : ""}<div class="meta">${esc(relTime(m.ts))}</div></div>`;
   const alert = m.status === "error" || m.status === "limit"
     ? `<div class="lg-alert" data-tone="${m.status === "limit" ? "warning" : "danger"}" role="alert"><span class="lg-alert-icon">${icon("alert")}</span><div class="lg-alert-body"><p class="lg-alert-title">${m.status === "limit" ? "Claude se quedó sin uso" : "No pude responder"}</p><p class="lg-alert-text">${esc(m.error || "")}${m.status === "limit" && m.resetsAt ? ` Vuelve ${esc(relTime(m.resetsAt))}.` : ""}${m.status === "limit" ? " Podés pasar al proveedor alternativo arriba o activar el fallback automático en Ajustes." : ""}</p></div></div>` : "";
-  return `<div class="msg" data-role="assistant" data-id="${esc(m.id)}"><div class="bubble md">${m.content ? renderMarkdown(stripActionBlocks(m.content)) : ""}</div>${actionChips(m)}${alert}<div class="meta">${icon("sparkle", 14)}${esc(provLabel(m))}${m.quick ? ' <span class="msg-tag">consulta rápida</span>' : ""} · ${esc(relTime(m.ts))}${m.status === "cancelled" ? " · detenido" : ""}${m.content ? `<button type="button" class="copy-msg" data-copy-msg="${esc(m.id)}" aria-label="Copiar la respuesta completa">${icon("copy", 14)}<span>Copiar respuesta</span></button>` : ""}</div></div>`;
+  return `<div class="msg" data-role="assistant" data-id="${esc(m.id)}"><div class="bubble md">${m.content ? renderMarkdown(stripActionBlocks(m.content)) : ""}</div>${actionChips(m)}${alert}<div class="meta">${icon("sparkle", 14)}${esc(provLabel(m))}${m.quick ? ' <span class="msg-tag">consulta rápida</span>' : ""} · ${esc(relTime(m.ts))}${H.formatUsd(m.cost) ? ` <span class="mono">· ${esc(H.formatUsd(m.cost))}</span>` : ""}${m.status === "cancelled" ? " · detenido" : ""}${m.content ? `<button type="button" class="copy-msg" data-copy-msg="${esc(m.id)}" aria-label="Copiar la respuesta completa">${icon("copy", 14)}<span>Copiar respuesta</span></button>` : ""}</div></div>`;
 }
 async function chatClick(e) {
   const cb = e.target.closest("[data-copy-code]");
@@ -1059,13 +1501,14 @@ async function chatClick(e) {
     const c = await api("POST", "/api/chat/new");
     S.chat.conv = c; setActiveConv(c.id); S.chat.forceBottom = true;
     S.chat.convs.unshift({ id: c.id, title: c.title, updatedAt: c.createdAt, count: 0 });
-    return render();
+    S.chat.focusTa = true;
+    return rerenderChat();
   }
   const cv = e.target.closest("[data-conv]");
   if (cv) {
     if (S.chat.streaming) return;
-    S.chat.conv = await api("GET", `/api/chat/${cv.dataset.conv}`); setActiveConv(cv.dataset.conv); S.chat.forceBottom = true;
-    return render();
+    S.chat.conv = await api("GET", `/api/chat/${cv.dataset.conv}`); setActiveConv(cv.dataset.conv); S.chat.forceBottom = true; S.chat.focusTa = true;
+    return rerenderChat();
   }
   const un = e.target.closest("[data-undo]");
   if (un) {
@@ -1077,7 +1520,8 @@ async function chatClick(e) {
       msg.actions[i] = r.action;
       toast(`Deshecho: ${r.action.summary}`, "info");
       await loadAll().catch(() => {});
-      render(); renderSidebar();
+      rerenderChat(); renderTopbar();
+      if (isChatShown()) { paintLeft(); paintDay(); }
     } catch (err) { toast(err.message, "danger"); }
     return;
   }
@@ -1105,13 +1549,13 @@ function confirmDeleteConv(id) {
         S.chat.conv = null;
         if (!S.chat.convs.length) { const c = await api("POST", "/api/chat/new"); S.chat.convs = [{ id: c.id, title: c.title, updatedAt: c.createdAt, count: 0 }]; }
       }
-      render();
+      rerenderChat();
       toast(`Conversación eliminada`, "success", { label: "Deshacer", ms: 8000, onClick: async () => {
         try {
           await api("POST", `/api/chat/${id}/restore`);
           S.chat.convs.unshift(meta);
           S.chat.conv = await api("GET", `/api/chat/${id}`); setActiveConv(id); S.chat.forceBottom = true;
-          render(); toast("Conversación recuperada", "info");
+          rerenderChat(); toast("Conversación recuperada", "info");
         } catch (err) { toast(err.message, "danger"); }
       } });
     } catch (err) { toast(err.message, "danger"); }
@@ -1123,10 +1567,10 @@ function flashCopied(el, label) {
   el.closest("button")?.setAttribute("data-copied", "");
   setTimeout(() => { el.textContent = label; el.closest("button")?.removeAttribute("data-copied"); }, 2000);
 }
-/** Abre el chat y le pide algo al asistente (lo usan las Novedades). */
+/** Le pide algo al asistente en el chat de Hoy (lo usan las novedades de Te necesitan). */
 function askInChat(text) {
   S.chat.pending = text;
-  if (S.route === "chat") render(); else location.hash = "#/chat";
+  if (isChatShown()) rerenderChat(); else location.hash = "#/hoy";
 }
 async function sendMsg(text, atts = []) {
   const conv = S.chat.conv;
@@ -1135,8 +1579,8 @@ async function sendMsg(text, atts = []) {
   if (atts.length) tmpUser.attachments = atts.map((a) => ({ name: a.name, path: a.path, mime: a.mime, size: a.size }));
   conv.messages.push(tmpUser);
   S.chat.forceBottom = true; // lo que mandás vos siempre te lleva al fondo
-  render();
-  const msgs = $("#msgs");
+  await rerenderChat();
+  const msgs = $("#msgs") || document.createElement("div"); // fuera de Hoy el chat no está en pantalla
   const live = document.createElement("div");
   live.className = "msg"; live.dataset.role = "assistant";
   live.innerHTML = `<div class="bubble md"></div><div class="thinking"><span class="lg-spinner" aria-hidden="true"></span><span class="shimmer">Pensando</span></div>`;
@@ -1179,8 +1623,10 @@ async function sendMsg(text, atts = []) {
   S.chat.sugOff = false;
   const meta = S.chat.convs.find((c) => c.id === conv.id);
   if (meta) { meta.title = conv.title; meta.count = conv.messages.length; meta.updatedAt = new Date().toISOString(); }
-  if (final && final.actions && final.actions.length) { await loadAll().catch(() => {}); renderSidebar(); }
-  if (S.route === "chat") render();
+  if (final && final.actions && final.actions.length) { await loadAll().catch(() => {}); renderTopbar(); if (isChatShown()) { paintLeft(); paintDay(); } }
+  S.chat.focusTa = true;
+  if (isChatShown()) rerenderChat();
+  refreshConvMeta();
 }
 
 // ---------- vista: Agentes ----------
@@ -1246,84 +1692,424 @@ function agClick(e) {
   if (e.target.closest("[data-reload]")) { S.agents = null; render(); }
 }
 
-// ---------- vista: Ajustes ----------
-const WD = [["L", 1, "lunes"], ["M", 2, "martes"], ["X", 3, "miércoles"], ["J", 4, "jueves"], ["V", 5, "viernes"], ["S", 6, "sábado"], ["D", 0, "domingo"]];
-function renderAjustes(main) {
-  const s = S.settings, st = S.status;
-  const sw = (key, on, label, help) => `<div class="setting"><div class="txt"><span class="ttl" id="lbl-${key}">${label}</span><p>${help}</p></div><button type="button" class="switch" role="switch" aria-checked="${on}" aria-labelledby="lbl-${key}" data-switch="${key}"></button></div>`;
-  const field = (id, label, value, { type = "text", help = "", placeholder = "", mono = false, attrs = "" } = {}) => `<div class="lg-field"><label class="lg-field-label" for="${id}">${label}</label><input id="${id}" class="lg-input" type="${type}" value="${esc(value ?? "")}" placeholder="${esc(placeholder)}"${mono ? " data-mono" : ""} ${attrs}>${help ? `<div class="lg-field-help">${help}</div>` : ""}</div>`;
-  const jobRow = (k, label) => {
-    const j = st.jobs[k], r = j.lastResult;
-    return `<div class="sync-row"><div><p class="item-title">${label}</p><p class="item-meta">${j.running ? "Sincronizando ahora" : r ? (r.ok ? `Bien ${relTime(r.at)}${r.count != null ? `, ${r.count} ${k === "calendar" ? (r.count === 1 ? "evento" : "eventos") : (r.count === 1 ? "mención" : "menciones")}` : ""}` : `Falló ${relTime(r.at)}: ${esc(r.error)}`) : "Nunca"}. Automático una vez por día: al arrancar o desde las 08:00${k === "calendar" ? ", y otra vez si llega un aviso de Teams u Outlook sobre una reunión" : ""}.</p></div>
-      ${btn(j.running ? "Sincronizando" : "Sincronizar", { variant: "glass", size: "sm", icon: "refresh", busy: j.running, attrs: `data-sync="${k}"` })}</div>`;
+// ---------- vista: Sesiones ----------
+// Lista de hilos (asistente y cada sesión de Claude Code) a la izquierda y el hilo elegido a la
+// derecha. "Pedir" no le escribe a la sesión: le deja el pedido al asistente en su chat, y nada
+// vuelve solo a una sesión. Se repinta por partes para no perder la búsqueda ni el borrador.
+const sesMe = () => (S.agents && S.agents.live && S.agents.live.name) || "";
+/** Hilos con los pedidos de "Pedir" encima; el que ya tuvo respuesta se olvida. */
+function sesThreads() {
+  const a = S.agents || { messages: [] };
+  const me = sesMe();
+  return H.sessionThreads(a.messages, { me, rootProject: S.profile.rootProject, sessions: S.sessions || [] }).map((t) => {
+    const p = S.ses.pending[t.name];
+    if (!p) return t;
+    const x = H.applyPending(t, p, me);
+    if (x.answered && S.ses.asking !== t.name) delete S.ses.pending[t.name];
+    return x;
+  });
+}
+/** Hilo a mostrar: el elegido; una sesión del registro sin mensajes todavía; o el primero visible. */
+function sesCurrent(all, visible) {
+  // El nombre elegido puede venir del registro (otras mayúsculas que el hilo): misma clave que lib/sessions.
+  const sel = S.ses.sel ? H.sessionKey(S.ses.sel) : "";
+  let t = sel ? all.find((x) => H.sessionKey(x.name) === sel) : null;
+  if (!t && sel) {
+    const s = (S.sessions || []).find((x) => H.sessionKey(x.name) === sel);
+    if (s) {
+      t = { key: `reg:${s.name}`, name: s.name, msgs: [], count: 0, projects: s.project ? [s.project] : [], project: s.project || "Otros", last: null, lastFromMe: false, waiting: s.state === "trabajando", session: s, preview: "" };
+      if (S.ses.pending[s.name]) t = H.applyPending(t, S.ses.pending[s.name], sesMe());
+    }
+  }
+  return t || visible[0] || all[0] || null;
+}
+const sesWhen = (ts) => relTime(ts).replace(/^hoy /, "");
+function renderSesiones(main) {
+  document.body.dataset.fit = "1";
+  if (!S.agents) {
+    main.innerHTML = `<div class="ses-body"><section class="lg-glass panel list-pane" data-level="1">${skeleton(5)}</section><section class="lg-glass panel thread-pane" data-level="1">${skeleton(6)}</section></div>`;
+    loadAgents().then(() => S.route === "sesiones" && render());
+    return;
+  }
+  main.innerHTML = `<div class="ses-body" id="ses-body">
+    <section class="lg-glass panel list-pane" data-level="1" aria-labelledby="t-list">
+      <div class="phead ses-phead"><h1 class="ptitle" id="t-list">Sesiones</h1><span class="xs muted">últimos 7 días</span><span class="grow"></span>${btn("Abrir", { variant: "glass", size: "sm", icon: "plus", attrs: `data-ses-open aria-expanded="${S.ses.open}" aria-haspopup="dialog"` })}</div>
+      <div class="ses-filters">
+        <div class="search">${icon("search", 16)}<label for="ses-q" class="sr-only">Buscar</label><input id="ses-q" type="search" autocomplete="off" placeholder="Buscar por sesión o texto" value="${esc(S.ses.q)}"></div>
+        <div class="ses-chips" id="ses-chips" role="group" aria-label="Filtrar por proyecto"></div>
+      </div>
+      <div class="ses-rows" id="ses-rows"></div>
+    </section>
+    <section class="lg-glass panel thread-pane" data-level="1" aria-labelledby="t-thread" id="ses-thread"></section>
+    <div id="ses-pop"></div>
+  </div>`;
+  paintSes(true);
+  paintOpenPop();
+  const q = $("#ses-q", main);
+  let tmr;
+  q.addEventListener("input", () => { clearTimeout(tmr); tmr = setTimeout(() => { S.ses.q = q.value; paintSesList(); }, 180); });
+  main.onclick = sesClick;
+  main.oninput = (e) => {
+    if (e.target.id === "ses-ask") S.ses.drafts[e.target.dataset.name] = e.target.value;
+    if (e.target.id === "op-ta") S.ses.openText = e.target.value;
+    if (e.target.id === "op-proj") { S.ses.openProject = e.target.value; paintOpenChips(); }
   };
-  main.innerHTML = pageHeader({ eyebrow: S.profile.appName, title: "Ajustes", desc: "Los cambios se guardan solos." }) + `<div class="cols"><div class="stack enter">
-    ${panel({ title: "Asistente", body: `<div class="form">
-      ${sw("active", s.active, "Asistente activo", "Apagalo para vacaciones o un día libre: no corre ningún sync, ni el arranque de las 8:00, ni la pregunta de cierre.")}
+  main.onkeydown = (e) => {
+    if (e.target.id === "ses-ask" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); sesAsk(); }
+    if (e.key === "Escape" && S.ses.open) { e.preventDefault(); e.stopPropagation(); toggleOpenPop(false); }
+  };
+}
+/** Repinta la lista y el hilo. full: también el pie con el campo de "Pedir" (cambió el hilo elegido). */
+function paintSes(full) {
+  paintSesList();
+  paintSesThread(full);
+}
+function paintSesList() {
+  const host = $("#ses-rows"), chipsHost = $("#ses-chips");
+  if (!host) return;
+  const all = sesThreads();
+  const projects = [...new Set(all.map((t) => t.project))];
+  if (S.ses.project !== "all" && !projects.includes(S.ses.project)) projects.push(S.ses.project);
+  chipsHost.innerHTML = ["all", ...projects].map((p) => `<button type="button" class="chip-btn" data-ses-proj="${esc(p)}" aria-pressed="${p === S.ses.project}">${p === "all" ? "Todos" : esc(p)}</button>`).join("");
+  const visible = H.filterThreads(all, { project: S.ses.project, q: S.ses.q });
+  const cur = sesCurrent(all, visible);
+  const rows = H.groupThreads(visible).map((g) => `<p class="proj">${esc(g.name)}</p>${g.threads.map((t) => `<button type="button" class="trow" data-ses-sel="${esc(t.name)}" aria-current="${Boolean(cur && cur.name === t.name)}">
+      <span class="row trow-top"><span class="dot" data-tone="${t.tone}" aria-hidden="true"></span><span class="sr-only">${esc(t.stateLabel)}: </span><span class="handle ellipsis grow">${esc(t.name)}</span><span class="xs muted">${esc(sesWhen(t.last.ts))}</span></span>
+      <span class="xs muted clamp2 trow-sub">${esc(t.preview)}</span>
+      ${t.waiting ? `<span class="xs strong trow-sub trow-wait">Trabajando en tu pedido</span>` : ""}</button>`).join("")}`).join("");
+  const err = S.agents && S.agents.error ? `<p class="xs muted trow-sub">No pude leer los mensajes: ${esc(S.agents.error)}</p>` : "";
+  host.innerHTML = err + (rows || (all.length
+    ? empty("search", "Nada con ese filtro", "Probá con otra búsqueda o con Todos.")
+    : empty("agents", "Todavía no hay mensajes", "Cuando el asistente y una sesión se escriban, aparece acá.")));
+}
+function sesLiveHtml() {
+  const lv = S.agents && S.agents.live;
+  if (!lv) return "";
+  const w = H.wakesView({ today: lv.wakesToday, max: lv.wakeMax });
+  const text = lv.running
+    ? `Proceso vivo <span class="mono">${esc(lv.name)}</span> ${lv.busy ? "respondiendo" : "esperando"}. Las sesiones le contestan por SendMessage.`
+    : `Proceso vivo apagado${lv.enabled === false ? " en Ajustes" : ""}: las sesiones le contestan al buzón del asistente.`;
+  return `<div class="live"><span class="dot" data-tone="${lv.running ? "success" : "muted"}" aria-hidden="true"></span><span class="grow">${text}</span><span>Despertares hoy <span class="mono">${esc(w.text)}</span></span></div>`;
+}
+function paintSesThread(full) {
+  const host = $("#ses-thread");
+  if (!host) return;
+  const all = sesThreads();
+  const cur = sesCurrent(all, H.filterThreads(all, { project: S.ses.project, q: S.ses.q }));
+  if (!cur) {
+    host.innerHTML = `<div class="ses-none">${empty("agents", "Ninguna sesión para mostrar", "Abrí una sesión o esperá a que alguna le escriba al asistente.")}</div>`;
+    host.dataset.name = "";
+    return;
+  }
+  const me = sesMe(), mark = brandMark();
+  const changed = host.dataset.name !== cur.name;
+  if (changed) full = true;
+  const list = $("#ses-msgs", host);
+  const keep = !full && list ? { top: list.scrollTop, near: isNearBottom(list) } : null;
+  const msgs = cur.msgs.map((m, i) => {
+    const mine = m.from === me || m.from === "asistente (inbox)";
+    return `<li class="smsg" style="--i:${Math.min(i, 8)}"><span class="avatar" data-mine="${mine}" aria-hidden="true">${esc(H.initials(m.from, { me, mark }))}</span>
+      <div class="col smsg-body"><div class="row xs smsg-who"><span class="handle">${esc(m.from)}</span>${icon("arrowRight", 14)}<span class="sr-only">a</span><span class="handle muted">${esc(m.to)}</span><span class="muted">· ${esc(m.pending ? "recién" : relTime(m.ts))}</span>${m.pending || m.delivered === false ? `<span class="lg-chip smsg-chip" data-tone="neutral">Sin confirmar entrega</span>` : ""}</div>
+      ${m.summary ? `<p class="smsg-sum">${esc(m.summary)}</p>` : ""}<p class="sm smsg-text">${esc(m.body)}</p></div></li>`;
+  }).join("");
+  const wait = cur.waiting ? `<li class="row xs muted smsg-wait"><span class="lg-spinner" aria-hidden="true"></span>${esc(cur.name)} todavía no contestó. Cuando lo haga, te aparece en Hoy.</li>` : "";
+  const none = cur.msgs.length ? "" : `<li class="xs muted smsg-wait">Todavía no hay mensajes con ${esc(cur.name)}.</li>`;
+  const last = cur.msgs[cur.msgs.length - 1];
+  const head = `<div class="chead ses-chead"><div class="grow col ses-title"><h2 id="t-thread" class="handle">${esc(cur.name)}</h2><span class="xs muted">${cur.count} ${cur.count === 1 ? "mensaje" : "mensajes"}${last ? ` · el último ${esc(last.pending ? "recién" : relTime(last.ts))}` : ""}</span></div>${cur.projects.map((p) => chip("brand", p)).join("")}</div>${sesLiveHtml()}`;
+  if (full) {
+    const asking = S.ses.asking === cur.name;
+    host.innerHTML = `<div id="ses-head">${head}</div><ol class="msgs ses-msgs" id="ses-msgs" aria-label="Mensajes con ${esc(cur.name)}">${msgs}${wait}${none}</ol>
+      <div class="ses-foot"><div class="composer ses-composer"><div class="ta-wrap"><label for="ses-ask" class="sr-only">Pedirle algo a esta sesión</label><input id="ses-ask" data-name="${esc(cur.name)}" type="text" autocomplete="off" placeholder="Pedile algo a ${esc(cur.name)} (lo manda el asistente)" value="${esc(S.ses.drafts[cur.name] || "")}"${asking ? " disabled" : ""}></div>
+      ${btn(asking ? "Pidiendo" : "Pedir", { variant: "primary", icon: "send", busy: asking, attrs: `data-ses-ask${asking ? " disabled" : ""}` })}</div>
+      <p class="xs muted ses-note">Se lee de los transcripts de Claude Code y del buzón del asistente. Mandar un pedido no gasta del asistente; procesar la respuesta, sí.</p></div>`;
+    host.dataset.name = cur.name;
+  } else {
+    $("#ses-head", host).innerHTML = head;
+    list.innerHTML = msgs + wait + none;
+  }
+  const ol = $("#ses-msgs", host);
+  if (keep && !keep.near) ol.scrollTop = keep.top; else ol.scrollTop = ol.scrollHeight;
+}
+/** Chips de proyecto del popover "Abrir": los de los hilos y los del registro de sesiones. */
+function openProjects() {
+  const fromThreads = sesThreads().map((t) => t.project).filter((p) => p && p !== "Otros");
+  const fromReg = (S.sessions || []).map((s) => s.project).filter(Boolean);
+  return [...new Set([...fromThreads, ...fromReg])];
+}
+function paintOpenChips() {
+  const host = $("#op-chips");
+  if (!host) return;
+  host.innerHTML = openProjects().map((p) => `<button type="button" class="chip-btn" data-op-proj="${esc(p)}" aria-pressed="${p === S.ses.openProject}">${esc(p)}</button>`).join("");
+}
+function paintOpenPop() {
+  const host = $("#ses-pop");
+  if (!host) return;
+  if (!S.ses.open) { host.innerHTML = ""; return; }
+  host.innerHTML = `<div class="lg-glass open-pop" data-level="3" role="dialog" aria-labelledby="op-t">
+    <p class="strong" id="op-t">Abrir una sesión de Claude Code</p>
+    <p class="xs muted">Se abre en Windows Terminal, en la carpeta del proyecto, con tu pedido como primer mensaje. Le pido que me conteste a mí.</p>
+    <div class="field"><label for="op-proj">Proyecto</label><div class="ses-chips wrap" id="op-chips" role="group" aria-label="Proyectos conocidos"></div><input id="op-proj" class="ses-in" type="text" autocomplete="off" placeholder="O escribí el nombre de la carpeta" value="${esc(S.ses.openProject)}"></div>
+    <div class="field"><label for="op-ta">Qué tiene que hacer</label><textarea id="op-ta" class="ses-ta" placeholder="Por ejemplo: revisá el PR 214 y decime si se puede mergear">${esc(S.ses.openText)}</textarea></div>
+    <div class="actions ses-pop-actions">${btn("Cancelar", { variant: "ghost", size: "sm", attrs: "data-op-cancel" })}${btn("Abrir sesión", { variant: "primary", size: "sm", icon: "external", attrs: "data-op-go" })}</div></div>`;
+  paintOpenChips();
+}
+function toggleOpenPop(on) {
+  S.ses.open = on;
+  paintOpenPop();
+  const b = $("[data-ses-open]");
+  if (b) b.setAttribute("aria-expanded", String(on));
+  if (on) setTimeout(() => { const f = $(S.ses.openProject ? "#op-ta" : "#op-proj"); if (f) f.focus(); }, 30);
+  else if (b) b.focus();
+}
+async function sesOpenGo(button) {
+  const project = S.ses.openProject.trim(), text = S.ses.openText.trim();
+  if (!project || !text) { toast(!project ? "Elegí o escribí el proyecto." : "Escribí qué tiene que hacer.", "danger"); return; }
+  button.disabled = true;
+  try {
+    const r = await api("POST", "/api/sessions/open", { project, text });
+    S.ses.openText = ""; S.ses.open = false;
+    toast(r.summary || `Sesión abierta en ${project}: aparece acá cuando conteste`, "success");
+    paintOpenPop();
+    const b = $("[data-ses-open]");
+    if (b) { b.setAttribute("aria-expanded", "false"); b.focus(); }
+    await loadSessions();
+    if (r.session && r.session.name) S.ses.sel = r.session.name;
+    paintSes(true);
+  } catch (err) { button.disabled = false; toast(err.message, "danger"); }
+}
+/**
+ * "Pedir": POST /api/sessions/:name/ask deja "Pedile a <sesión>: ..." en el chat del asistente
+ * (conversación activa) y devuelve su respuesta en streaming, que se consume hasta el final.
+ */
+async function sesAsk() {
+  const inp = $("#ses-ask");
+  if (!inp || S.ses.asking) return;
+  const name = inp.dataset.name, text = inp.value.trim();
+  if (!text) { inp.focus(); return; }
+  S.ses.asking = name;
+  S.ses.pending[name] = { at: new Date().toISOString(), text };
+  S.ses.drafts[name] = "";
+  paintSes(true);
+  let failed = null;
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(name)}/ask`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
+    if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || `Error ${res.status}`); }
+    const reader = res.body.getReader(), dec = new TextDecoder();
+    let buf = "", started = false;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n\n")) >= 0) {
+        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+        const line = chunk.split("\n").find((l) => l.startsWith("data:"));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(5));
+        if (ev.type === "start" && !started) { started = true; toast(`El asistente se lo pide a ${name}`, "success"); }
+        else if (ev.type === "error") throw new Error(ev.error);
+      }
+    }
+  } catch (err) { failed = err; }
+  S.ses.asking = null;
+  if (failed) {
+    delete S.ses.pending[name];
+    S.ses.drafts[name] = text; // el pedido no salió: vuelve al campo
+    toast(failed.message, "danger");
+  }
+  // El chat del asistente cambió (el pedido y su respuesta): Hoy lo vuelve a leer.
+  if (S.chat.conv && !S.chat.streaming) { try { S.chat.conv = await api("GET", `/api/chat/${S.chat.conv.id}`); } catch { /* sin cambios */ } }
+  refreshConvMeta();
+  await Promise.all([loadAgents(), loadSessions()]);
+  if (S.route === "sesiones") { paintSes(true); const f = $("#ses-ask"); if (f) f.focus(); }
+}
+function sesClick(e) {
+  const sel = e.target.closest("[data-ses-sel]");
+  if (sel) { S.ses.sel = sel.dataset.sesSel; paintSes(true); return; }
+  const pr = e.target.closest("[data-ses-proj]");
+  if (pr) { S.ses.project = pr.dataset.sesProj; paintSesList(); return; }
+  if (e.target.closest("[data-ses-ask]")) return sesAsk();
+  if (e.target.closest("[data-ses-open]")) return toggleOpenPop(!S.ses.open);
+  if (e.target.closest("[data-op-cancel]")) return toggleOpenPop(false);
+  const op = e.target.closest("[data-op-proj]");
+  if (op) { S.ses.openProject = op.dataset.opProj; const inp = $("#op-proj"); if (inp) inp.value = S.ses.openProject; paintOpenChips(); $("#op-ta").focus(); return; }
+  const go = e.target.closest("[data-op-go]");
+  if (go) return sesOpenGo(go);
+}
+/** Refresco (SSE "sessions" o el reloj): recarga y repinta sin tirar la búsqueda ni el borrador. */
+async function refreshSesiones() {
+  await Promise.all([loadAgents(), loadSessions()]);
+  if (S.route === "sesiones" && $("#ses-body")) paintSes(false);
+}
+
+// ---------- vista: Ajustes ----------
+// Una sección a la vez: la nav lateral elige cuál. Los cambios se guardan solos (PUT /api/settings).
+const WD = [["L", 1, "lunes"], ["M", 2, "martes"], ["X", 3, "miércoles"], ["J", 4, "jueves"], ["V", 5, "viernes"], ["S", 6, "sábado"], ["D", 0, "domingo"]];
+const AJ_SECS = [
+  { id: "asistente", label: "Asistente", icon: "power" },
+  { id: "chat", label: "Chat", icon: "chat" },
+  { id: "uso", label: "Uso y costo", icon: "clock" },
+  { id: "avisos", label: "Avisos", icon: "alert" },
+  { id: "sync", label: "Sincronización", icon: "refresh" },
+  { id: "apariencia", label: "Apariencia", icon: "moon" },
+  { id: "acerca", label: "Acerca de", icon: "info" },
+];
+let ajSec = "asistente";
+// Campos numéricos: rango que valida el server (lib/store.mjs) y la clave que guardan.
+const AJ_NUM = {
+  prep: { key: "prepLeadMinutes", min: 0, max: 1440 },
+  wakeMax: { key: "autoWakeDailyMax", min: 0, max: 200 },
+  fullMax: { key: "fullReadDailyMax", min: 0, max: 200 },
+  alertPct: { key: "usageAlertPct", min: 50, max: 100 },
+  dailyPct: { key: "dailyUsagePct", min: 1, max: 100, empty: true },
+};
+const AJ_TEXT = { syncModel: (v) => ({ syncModel: v }), claudeModel: (v) => ({ claudeModel: v }), baseUrl: (v) => ({ openai: { baseUrl: v } }), model: (v) => ({ openai: { model: v } }), apiKeyEnv: (v) => ({ openai: { apiKeyEnv: v } }) };
+
+const ajSwitch = (key, on, label, help) => `<div class="setting"><div><span class="strong" id="l-${key}">${label}</span><p>${help}</p></div><button type="button" class="switch" role="switch" aria-checked="${Boolean(on)}" aria-labelledby="l-${key}" data-switch="${key}"></button></div>`;
+const ajInput = (id, value, { type = "text", mono = false, num = false, placeholder = "", attrs = "" } = {}) => `<input id="${id}" class="aj-in${mono ? " mono" : ""}${num ? " num" : ""}" type="${type}" value="${esc(value ?? "")}" placeholder="${esc(placeholder)}" aria-describedby="${id}-h ${id}-e" ${attrs}>`;
+const ajField = (id, label, control, help = "", cls = "") => `<div class="field${cls ? " " + cls : ""}"><label for="${id}">${label}</label>${control}${help ? `<p class="help" id="${id}-h">${help}</p>` : ""}<p class="field-err" id="${id}-e" role="alert" hidden></p></div>`;
+const ajNumber = (id, value, suffix, attrs = "", placeholder = "") => `<div class="row">${ajInput(id, value, { type: "number", mono: true, num: true, placeholder, attrs: `inputmode="numeric" ${attrs}` })}${suffix ? `<span class="sm muted">${suffix}</span>` : ""}</div>`;
+const ajHead = (title, help = "") => `<div><h1 class="sec-h" id="sec-h" tabindex="-1">${title}</h1>${help ? `<p class="help">${help}</p>` : ""}</div>`;
+const segField = (label, seg, help = "") => `<div class="field"><span class="lbl-t">${label}</span><div>${seg}</div>${help ? `<p class="help">${help}</p>` : ""}</div>`;
+
+const AJ_BODY = {
+  asistente(s) {
+    return `${ajHead("Asistente", "Cuándo trabaja solo y cuándo se queda quieto.")}
+      ${ajSwitch("active", s.active, "Asistente activo", "Apagalo para vacaciones o un día libre: no corre ningún sync, ni el arranque de las 8:00, ni la pregunta de cierre.")}
       <hr class="divider">
-      <div class="inline">${field("vac", "De vacaciones hasta", s.vacationUntil || "", { type: "date", help: "Inclusive. Hasta esa fecha no corre nada automático." })}${s.vacationUntil ? btn("Quitar fecha", { variant: "ghost", size: "sm", icon: "x", attrs: "data-clear-vac" }) : ""}</div>
-      <div class="lg-field"><span class="lg-field-label" id="lbl-days">Días hábiles</span><div class="days" role="group" aria-labelledby="lbl-days">${WD.map(([l, n, name]) => `<button type="button" class="chip-btn" data-wd="${n}" aria-pressed="${s.workdays.includes(n)}" aria-label="${name}">${l}</button>`).join("")}</div></div>
-      ${field("close", "Hora de cierre", s.closeTime, { type: "time", help: "A esa hora te pregunta si cerramos todo." })}
-      ${field("prepLead", "Anticipación de preparación (minutos)", s.prepLeadMinutes, { type: "number", help: "Los items del plan ligados a una reunión te avisan esto antes. Cada item puede tener la suya.", attrs: 'min="0" max="1440" step="5"' })}
-      ${sw("widget", s.widget, "Widget de escritorio", "Ícono flotante siempre al frente que te avisa y te deja responderle al asistente sin abrir la app.")}
-      ${sw("widgetSound", s.widgetSound !== false, "Sonido del widget", "Un sonido propio cuando llega un aviso: fuerte para el agente, Teams importante y el cierre; suave para reuniones. Si no lo abrís, se repite a los 5 min (máximo 2 veces). Clic derecho en el ícono: \"Silenciar 1 h\".")}
-      ${sw("liveChat", s.liveChat !== false, "Proceso vivo del chat", "La conversación activa queda abierta en Claude: las sesiones le contestan por SendMessage y el asistente las procesa solo, aunque no le escribas.")}
-      ${field("wakeMax", "Tope de despertares automáticos por día", s.autoWakeDailyMax ?? 15, { type: "number", help: "Cada respuesta de una sesión que el asistente procesa solo gasta Claude. Pasado el tope se cierra y las respuestas caen al buzón, sin gastar. 0 lo apaga.", attrs: 'min="0" max="200" step="1"' })}
-      <div class="lg-field"><span class="lg-field-label">Burbuja para avisos de Teams</span>${segmented("teamsBubble", [{ value: "importantes", label: "Solo importantes" }, { value: "ninguno", label: "Ninguno" }], s.teamsBubble || "importantes", "Burbuja para avisos de Teams")}<div class="lg-field-help">Lo que no es importante queda plegado en Novedades: sin burbuja, sin punto en el ícono y sin gastar Claude.</div></div>
-      <div class="item-actions">${btn("Probar el aviso de cierre", { variant: "glass", size: "sm", icon: "clock", attrs: "data-test-closing" })}</div>
-    </div>` })}
-    ${panel({ title: "Sincronización", subtitle: "Outlook y Teams, leídos por Claude Code con los MCP de Microsoft 365.", body: `<div class="form">${jobRow("calendar", "Calendario")}<hr class="divider">${jobRow("inbox", "Menciones en Teams")}<hr class="divider">
-      ${field("syncModel", "Modelo para los syncs", s.syncModel, { mono: true, placeholder: "sonnet", help: "Vacío usa el modelo por defecto de Claude Code. Sonnet alcanza y gasta menos." })}</div>` })}
-  </div><div class="stack enter">
-    ${panel({ title: "Chat", body: `<div class="form">
-      <div class="lg-field"><span class="lg-field-label">Proveedor</span>${segmented("prov", PROVIDERS, s.provider, "Proveedor del chat")}</div>
-      ${sw("autoFallback", s.autoFallback, "Fallback automático", "Si Claude Code se queda sin uso, reintento la misma pregunta con el proveedor alternativo.")}
-      ${field("claudeModel", "Modelo de Claude Code", s.claudeModel, { mono: true, placeholder: "por defecto", help: "Vacío usa el de tu configuración. Ejemplos: opus, sonnet." })}
-      <hr class="divider"><p class="item-title" style="margin:0">Proveedor alternativo (API compatible con OpenAI)</p>
-      ${field("baseUrl", "Base URL", s.openai.baseUrl, { mono: true, placeholder: "http://localhost:11434/v1" })}
-      ${field("model", "Modelo", s.openai.model, { mono: true, placeholder: "llama3.1" })}
-      ${field("apiKeyEnv", "Variable de entorno con la API key", s.openai.apiKeyEnv, { mono: true, placeholder: "OPENROUTER_API_KEY", help: "El nombre, no la clave. Vacío para Ollama. Ejemplos en el LEEME: Ollama, OpenRouter, OpenAI." })}
-    </div>` })}
-    ${panel({ title: "Uso de Claude", subtitle: "Del último aviso de uso que mandó Claude Code al correr el chat o un sync.", body: `<div data-usage-slot="full">${usageMeter(false)}</div>` })}
-    ${panel({ title: "Apariencia", body: `<div class="form"><div class="lg-field"><span class="lg-field-label">Tema</span>${segmented("theme", [{ value: "dark", label: "Noche" }, { value: "light", label: "Niebla" }], s.theme, "Tema")}</div></div>` })}
-    ${panel({ title: "Qué te avisa", subtitle: "Directos, menciones y reuniones avisan siempre. Además, estas personas y estos grupos.", body: `<div class="form">
-      <div class="lg-field"><span class="lg-field-label" id="lbl-people">Personas importantes</span><p class="help">Un mensaje suyo avisa en cualquier grupo. Coincide por nombre, sin mayúsculas ni tildes.</p>
-      <div class="chips" role="list" aria-labelledby="lbl-people">${(s.importantPeople || []).map((p) => `<span class="lg-chip grp" data-tone="brand" role="listitem">${icon("user", 14)}${esc(p)}<button type="button" class="grp-x" data-person-del="${esc(p)}" aria-label="Quitar ${esc(p)}">${icon("x", 14)}</button></span>`).join("") || '<span class="help">Sin personas.</span>'}</div></div>
-      <form class="inline" id="person-form"><div class="lg-field"><label class="lg-field-label" for="person-new">Agregar persona</label><input id="person-new" class="lg-input" type="text" maxlength="120" placeholder="Nombre como aparece en Teams"></div>${btn("Agregar", { variant: "glass", icon: "plus", attrs: "data-person-add" })}</form>
+      <div class="field"><span class="lbl-t" id="l-days">Días hábiles</span><div class="days" role="group" aria-labelledby="l-days">${WD.map(([l, n, name]) => `<button type="button" class="chip-btn" data-wd="${n}" aria-pressed="${s.workdays.includes(n)}" aria-label="${name}">${l}</button>`).join("")}</div></div>
+      <div class="aj-row">
+        ${ajField("vac", "De vacaciones hasta", ajInput("vac", s.vacationUntil || "", { type: "date" }) + (s.vacationUntil ? btn("Quitar fecha", { variant: "ghost", size: "sm", icon: "x", attrs: "data-clear-vac" }) : ""), "Inclusive. Hasta esa fecha no corre nada automático.")}
+        ${ajField("close", "Hora de cierre", ajInput("close", s.closeTime, { type: "time", mono: true }), "Te pregunto si cerramos todo.", "fixed")}
+      </div>
+      ${ajField("prep", "Anticipación de la preparación", ajNumber("prep", s.prepLeadMinutes, "minutos", 'min="0" max="1440" step="5"'), "Los items del plan ligados a una reunión te avisan esto antes. Cada uno puede tener la suya.")}
+      <div class="aj-card"><div class="row between"><span class="strong">Probar el aviso de cierre</span>${btn("Probar", { variant: "glass", size: "sm", attrs: "data-test-closing" })}</div><p class="help">Te muestra la pregunta de las ${esc(s.closeTime)} sin cerrar nada.</p></div>`;
+  },
+  chat(s) {
+    return `${ajHead("Chat", "Con qué IA hablás y qué pasa si se queda sin uso.")}
+      ${segField("Proveedor", segmented("prov", PROVIDERS, s.provider, "Proveedor del chat"))}
+      ${ajSwitch("autoFallback", s.autoFallback, "Fallback automático", "Si Claude Code se queda sin uso, repito la misma pregunta con el proveedor alternativo.")}
+      ${ajField("claudeModel", "Modelo de Claude Code", ajInput("claudeModel", s.claudeModel, { mono: true, placeholder: "por defecto" }), "Vacío usa el de tu configuración. Ejemplos: opus, sonnet.")}
+      <div class="aj-card"><span class="strong">Proveedor alternativo</span>
+        <p class="help">Cualquier API compatible con OpenAI: Ollama, LM Studio, OpenRouter. No tiene herramientas: le paso tu día en el prompt.</p>
+        ${ajField("baseUrl", "Base URL", ajInput("baseUrl", s.openai.baseUrl, { mono: true, placeholder: "http://localhost:11434/v1" }))}
+        <div class="aj-row">${ajField("model", "Modelo", ajInput("model", s.openai.model, { mono: true, placeholder: "llama3.1" }))}${ajField("apiKeyEnv", "Variable con la API key", ajInput("apiKeyEnv", s.openai.apiKeyEnv, { mono: true, placeholder: "OPENROUTER_API_KEY" }))}</div>
+        <p class="help">El nombre de la variable, nunca la clave. Vacío para Ollama.</p>
+      </div>`;
+  },
+  uso(s) {
+    const st = S.status || {};
+    const wakes = (st.wakes && st.wakes.today) || 0;
+    const reads = S.novedades && S.novedades.fullReads && S.novedades.fullReads.date === T.localDateKey() ? S.novedades.fullReads.count : 0;
+    const dv = H.dailyPctView(s);
+    const used = st.usage && typeof st.usage.usedTodayPct === "number" ? st.usage.usedTodayPct : null;
+    const alertPct = s.usageAlertPct ?? 80;
+    const nDays = (s.workdays || []).length;
+    const dailyHelp = dv.auto
+      ? `Automático: ${dv.autoValue} % por día (100 dividido ${nDays === 1 ? "tu día hábil" : `tus ${nDays} días hábiles`}). Escribí un valor para fijarlo.`
+      : `Fijado a mano. En automático sería ${dv.autoValue} %.`;
+    return `${ajHead("Uso y costo", "Lo que gasta Claude el asistente y cómo cuidarlo.")}
+      <div class="aj-card"><div data-usage-slot="full">${usageMeter()}</div><p class="help">Del último aviso de uso que mandó Claude Code. Te aviso desde el ${esc(alertPct)} %.</p></div>
+      <div class="aj-row">
+        ${ajField("alertPct", "Avisarme desde", ajNumber("alertPct", alertPct, "% de la semanal", 'min="50" max="100" step="1"'), "De 50 a 100. Llega una novedad y la burbuja del widget.")}
+        ${ajField("dailyPct", "Presupuesto por día", ajNumber("dailyPct", dv.auto ? "" : dv.value, used === null ? "% de la semanal" : `% de la semanal · hoy van ${used} %`, 'min="1" max="100" step="1"', String(dv.autoValue)) + (dv.auto ? "" : btn("Volver a automático", { variant: "ghost", size: "sm", attrs: "data-daily-auto" })), dailyHelp)}
+      </div>
+      ${ajSwitch("liveChat", s.liveChat !== false, "Proceso vivo del chat", "La conversación activa queda abierta en Claude: las sesiones le contestan por SendMessage y el asistente las procesa solo, aunque no le escribas.")}
+      ${ajField("wakeMax", "Tope de despertares automáticos por día", ajNumber("wakeMax", s.autoWakeDailyMax ?? 15, `hoy van ${wakes}`, 'min="0" max="200" step="1"'), "Pasado el tope, lo que contestan las sesiones espera tu próximo mensaje, sin gastar. 0 lo apaga.")}
+      <div class="aj-card" data-tone="warning"><span class="strong">Conversación fría: qué hago con las respuestas</span>
+        <p class="help">Después de 30 min sin hablar, retomar la conversación recarga todo el contexto (entre US$ 1,40 y 3,50). Preguntarme: te dejo en Te necesitan el costo estimado y vos decidís. Esperar siempre: la respuesta espera tu próximo mensaje, sin gastar.</p>
+        <div>${segmented("coldPolicy", [{ value: "preguntar", label: "Preguntarme" }, { value: "esperar", label: "Esperar siempre" }], s.coldPolicy || "esperar", "Respuestas con la conversación fría")}</div>
+      </div>
+      ${ajField("syncModel", "Modelo para los syncs", ajInput("syncModel", s.syncModel, { mono: true, placeholder: "sonnet" }), "Sonnet alcanza para leer Outlook y Teams, y gasta menos. Vacío usa el modelo por defecto de Claude Code.")}
+      ${ajField("fullMax", "Tope diario de lecturas completas", ajNumber("fullMax", s.fullReadDailyMax, `hoy van ${reads}`, 'min="0" max="200" step="1"'), "Cuando un aviso importante viene recortado, hago una lectura en Teams. 0 las apaga.")}`;
+  },
+  avisos(s) {
+    const people = s.importantPeople || [], groups = s.importantGroups || [];
+    return `${ajHead("Avisos", "Directos, menciones y cambios de reuniones avisan siempre. Además, estas personas y estos grupos.")}
+      <div class="field"><span class="lbl-t" id="l-people">Personas importantes</span><p class="help">Un mensaje suyo avisa en cualquier grupo. Coincide por nombre, sin mayúsculas ni tildes.</p>
+        <div class="tags" role="list" aria-labelledby="l-people">${people.map((p) => `<span class="tag" role="listitem">${esc(p)}<button type="button" data-person-del="${esc(p)}" aria-label="Quitar ${esc(p)}">${icon("x", 14)}</button></span>`).join("") || '<span class="help">Sin personas.</span>'}</div>
+        <form class="tag-add" id="person-form"><label for="person-new" class="sr-only">Agregar persona</label><input id="person-new" class="aj-in" type="text" maxlength="120" placeholder="Nombre como aparece en Teams">${btn("Agregar", { variant: "glass", attrs: "data-person-add" })}</form>
+      </div>
       <hr class="divider">
-      <div class="lg-field"><span class="lg-field-label" id="lbl-groups">Grupos importantes</span><p class="help">Avisan aunque no te mencionen. "Exacta": el nombre del chat igual (sin mayúsculas). "Contiene": cualquier chat que lo incluya.</p>
-      <div class="chips" role="list" aria-labelledby="lbl-groups">${(s.importantGroups || []).map((g) => `<span class="lg-chip grp" data-tone="brand" role="listitem">${esc(g.name)}<button type="button" class="grp-mode" data-group-mode="${esc(g.name)}" title="Cambiar a ${g.match === "contiene" ? "exacta" : "contiene"}">${g.match === "contiene" ? "contiene" : "exacta"}</button><button type="button" class="grp-x" data-group-del="${esc(g.name)}" aria-label="Quitar ${esc(g.name)}">${icon("x", 14)}</button></span>`).join("") || '<span class="help">Sin grupos.</span>'}</div></div>
-      <form class="inline" id="grp-form"><div class="lg-field"><label class="lg-field-label" for="grp-new">Agregar grupo</label><input id="grp-new" class="lg-input" type="text" maxlength="120" placeholder="Nombre del chat"></div>${btn("Agregar", { variant: "glass", icon: "plus", attrs: "data-group-add" })}</form>
+      <div class="field"><span class="lbl-t" id="l-groups">Grupos importantes</span><p class="help">Avisan aunque no te mencionen. Tocá "exacta" o "contiene" para cambiar cómo coincide el nombre.</p>
+        <div class="tags" role="list" aria-labelledby="l-groups">${groups.map((g) => `<span class="tag" role="listitem">${esc(g.name)}<button type="button" class="mode" data-group-mode="${esc(g.name)}" title="Cambiar a ${g.match === "contiene" ? "exacta" : "contiene"}">${g.match === "contiene" ? "contiene" : "exacta"}</button><button type="button" data-group-del="${esc(g.name)}" aria-label="Quitar ${esc(g.name)}">${icon("x", 14)}</button></span>`).join("") || '<span class="help">Sin grupos.</span>'}</div>
+        <form class="tag-add" id="grp-form"><label for="grp-new" class="sr-only">Agregar grupo</label><input id="grp-new" class="aj-in" type="text" maxlength="120" placeholder="Nombre del chat">${btn("Agregar", { variant: "glass", attrs: "data-group-add" })}</form>
+      </div>
       <hr class="divider">
-      ${field("fullMax", "Tope diario para leer mensajes completos", s.fullReadDailyMax, { type: "number", help: "Cuando un aviso importante viene recortado, el asistente hace UNA lectura por Teams. 0 las apaga.", attrs: 'min="0" max="200" step="1"' })}
-      <p class="help">Hoy: ${S.novedades && S.novedades.fullReads && S.novedades.fullReads.date === T.localDateKey() ? S.novedades.fullReads.count : 0} lecturas completas.</p>
-    </div>` })}
-    ${panel({ title: "Novedades", subtitle: "Notificaciones de Teams y Outlook que llegan a Windows", body: (() => {
-      const w = (S.novedades && S.novedades.watcher) || {};
-      return `<p class="help">${w.available ? `Vigilando desde ${esc(relTime(w.startedAt))}: ${w.checks} chequeos locales, ${w.found} notificaciones nuevas. Cero tokens mientras no llega nada.` : `No disponible${w.error ? ": " + esc(w.error) : ""}.`} Solo se guardan las de Teams y Outlook; un aviso de reunión dispara un sync del calendario.</p>`;
-    })() })}
-    ${panel({ title: "Acerca de", body: `<p class="help">Versión ${esc(st.version)}. Server en <code>http://127.0.0.1:4521</code>, encendido ${esc(relTime(st.startedAt))}. Claude Code ${st.claudeBin ? "encontrado" : "<strong>no encontrado</strong>"}. Datos en <code>asistente/data</code>.</p>` })}
-  </div></div>`;
-  requestAnimationFrame(() => placeThumbs(main));
-  bindSegmented(main, "prov", (v) => save({ provider: v }));
-  bindSegmented(main, "teamsBubble", (v) => save({ teamsBubble: v }));
-  bindSegmented(main, "theme", (v) => { applyTheme(v); renderSidebar(); save({ theme: v }); });
-  const onChange = (id, fn) => { const el = $("#" + id, main); el.addEventListener("change", () => fn(el.value)); };
-  onChange("vac", (v) => save({ vacationUntil: v || null }, true));
-  onChange("close", (v) => v && save({ closeTime: v }));
-  onChange("syncModel", (v) => save({ syncModel: v }));
-  onChange("claudeModel", (v) => save({ claudeModel: v }));
-  onChange("baseUrl", (v) => save({ openai: { baseUrl: v } }));
-  onChange("model", (v) => save({ openai: { model: v } }));
-  onChange("apiKeyEnv", (v) => save({ openai: { apiKeyEnv: v } }));
-  onChange("fullMax", (v) => v !== "" && save({ fullReadDailyMax: Number(v) }));
-  onChange("prepLead", (v) => v !== "" && save({ prepLeadMinutes: Number(v) }));
-  onChange("wakeMax", (v) => v !== "" && save({ autoWakeDailyMax: Number(v) }));
-  const gf = $("#grp-form", main);
-  if (gf) gf.addEventListener("submit", (e) => { e.preventDefault(); const v = $("#grp-new", main).value.trim(); if (v) save({ importantGroups: [...(S.settings.importantGroups || []), { name: v, match: "exacta" }] }, true); });
-  const pf = $("#person-form", main);
-  if (pf) pf.addEventListener("submit", (e) => { e.preventDefault(); const v = $("#person-new", main).value.trim(); if (v) save({ importantPeople: [...(S.settings.importantPeople || []), v] }, true); });
+      ${ajSwitch("widget", s.widget, "Widget de escritorio", "Ícono siempre al frente que te avisa y te deja responderle al asistente sin abrir la app.")}
+      ${ajSwitch("widgetSound", s.widgetSound !== false, "Sonido del widget", "Fuerte para el agente, Teams importante y el cierre; suave para reuniones. Si no lo abrís, se repite a los 5 min (máximo 2 veces). Clic derecho en el ícono: \"Silenciar 1 h\".")}
+      ${segField("Burbuja para avisos de Teams", segmented("teamsBubble", [{ value: "importantes", label: "Solo importantes" }, { value: "ninguno", label: "Ninguno" }], s.teamsBubble || "importantes", "Burbuja para avisos de Teams"), "Lo que no es importante queda plegado en Novedades: sin burbuja, sin punto en el ícono y sin gastar Claude.")}`;
+  },
+  sync() {
+    const st = S.status || {};
+    const jobRow = (k, label, when) => {
+      const j = (st.jobs && st.jobs[k]) || {}, r = j.lastResult;
+      const last = j.running ? "Sincronizando ahora" : r ? (r.ok ? `Bien ${relTime(r.at)}${r.count != null ? `, ${r.count} ${k === "calendar" ? (r.count === 1 ? "evento" : "eventos") : (r.count === 1 ? "mención" : "menciones")}` : ""}` : `Falló ${relTime(r.at)}: ${esc(r.error)}`) : "Nunca";
+      return `<div class="sync"><div><p class="strong">${label}</p><p class="help">${last}. ${when}</p></div>${btn(j.running ? "Sincronizando" : "Sincronizar", { variant: "glass", size: "sm", icon: "refresh", busy: j.running, attrs: `data-sync="${k}"` })}</div>`;
+    };
+    const w = (S.novedades && S.novedades.watcher) || {};
+    const watch = w.available ? `Vigilando desde ${esc(relTime(w.startedAt))}: ${w.checks} chequeos locales, ${w.found} avisos nuevos. Cero tokens mientras no llega nada.` : `No disponible${w.error ? ": " + esc(w.error) : ""}.`;
+    return `${ajHead("Sincronización", "Outlook y Teams, leídos por Claude Code con los MCP de Microsoft 365. Si algo no valida, se queda el archivo anterior.")}
+      <div class="col">
+        ${jobRow("calendar", "Calendario", "Una vez por día y cuando llega un aviso de una reunión.")}
+        ${jobRow("inbox", "Menciones en Teams", "Una vez por día, desde las 08:00.")}
+        <div class="sync"><div><p class="strong">Vigía de notificaciones</p><p class="help">${watch}</p></div>${w.available ? chip("success", "Activo", { live: true }) : chip("neutral", "Apagado")}</div>
+      </div>`;
+  },
+  apariencia(s) {
+    return `${ajHead("Apariencia")}${segField("Tema", segmented("theme", [{ value: "dark", label: "Noche" }, { value: "light", label: "Niebla" }], s.theme, "Tema"), "Noche es el principal. Niebla, para trabajar de día.")}`;
+  },
+  acerca() {
+    const st = S.status || {};
+    return `${ajHead("Acerca de")}<dl class="dl aj-dl">
+      <dt>Versión</dt><dd class="mono">${esc(st.version || "")}</dd>
+      <dt>Server</dt><dd class="mono">${esc(location.host)}</dd>
+      <dt>Encendido</dt><dd>${esc(relTime(st.startedAt))}</dd>
+      <dt>Claude Code</dt><dd>${st.claudeBin ? "encontrado" : "<strong>no encontrado</strong>"}</dd>
+      <dt>Datos</dt><dd class="mono">${esc(st.dataDir || "asistente/data")}</dd>
+    </dl>`;
+  },
+};
+
+function renderAjustes(main) {
+  document.body.dataset.fit = "1";
+  const prev = $("#aj-scroll"), top = prev ? prev.scrollTop : 0;
+  const f = main.contains(document.activeElement) ? document.activeElement : null;
+  const fk = f && (f.id ? { name: "id", value: f.id } : [...f.attributes].find((a) => a.name.startsWith("data-") && !["data-size", "data-icon-only", "data-variant"].includes(a.name)));
+  main.innerHTML = `<div class="aj-body">
+    <nav class="lg-glass set-nav" data-level="1" aria-label="Secciones de ajustes"><p class="eyebrow">Ajustes</p>
+      ${AJ_SECS.map((x) => `<button type="button" class="set-link" data-aj-sec="${x.id}" aria-current="${x.id === ajSec ? "page" : "false"}">${icon(x.icon, 18)}<span>${x.label}</span></button>`).join("")}
+      <span class="grow"></span><p class="xs muted set-foot">Los cambios se guardan solos.</p></nav>
+    <section class="lg-glass aj-panel" data-level="1" aria-labelledby="sec-h"><div class="aj-scroll" id="aj-scroll"></div></section></div>`;
   main.onclick = ajClick;
+  paintAj();
+  $("#aj-scroll").scrollTop = top;
+  if (fk) { const el = fk.name === "id" ? document.getElementById(fk.value) : $(`[${fk.name}="${CSS.escape(fk.value)}"]`, main); if (el) el.focus(); }
+}
+function paintAj() {
+  const sc = $("#aj-scroll");
+  if (!sc) return;
+  sc.innerHTML = `<div class="aj-form">${AJ_BODY[ajSec](S.settings)}</div>`;
+  requestAnimationFrame(() => placeThumbs(sc));
+  bindSegmented(sc, "prov", (v) => save({ provider: v }));
+  bindSegmented(sc, "teamsBubble", (v) => save({ teamsBubble: v }));
+  bindSegmented(sc, "coldPolicy", (v) => save({ coldPolicy: v }));
+  bindSegmented(sc, "theme", (v) => { applyTheme(v); renderSidebar(); save({ theme: v }); });
+  const on = (id, fn) => { const el = $("#" + id, sc); if (el) el.addEventListener("change", () => fn(el.value, el)); };
+  on("vac", (v) => save({ vacationUntil: v || null }, true));
+  on("close", (v) => v && save({ closeTime: v }));
+  for (const [id, fn] of Object.entries(AJ_TEXT)) on(id, (v) => save(fn(v)));
+  for (const [id, r] of Object.entries(AJ_NUM)) on(id, (v, el) => {
+    const p = H.parseIntIn(v, r.min, r.max, { empty: r.empty });
+    const err = $(`#${id}-e`, sc);
+    el.setAttribute("aria-invalid", String(!p.ok));
+    if (err) { err.hidden = p.ok; err.textContent = p.ok ? "" : p.error; }
+    if (p.ok) save({ [r.key]: p.value }, r.key === "dailyUsagePct" || r.key === "usageAlertPct");
+  });
+  const gf = $("#grp-form", sc);
+  if (gf) gf.addEventListener("submit", (e) => { e.preventDefault(); const v = $("#grp-new", sc).value.trim(); if (v) save({ importantGroups: [...(S.settings.importantGroups || []), { name: v, match: "exacta" }] }, true); });
+  const pf = $("#person-form", sc);
+  if (pf) pf.addEventListener("submit", (e) => { e.preventDefault(); const v = $("#person-new", sc).value.trim(); if (v) save({ importantPeople: [...(S.settings.importantPeople || []), v] }, true); });
 }
 async function save(patch, rerender = false) {
   try {
@@ -1335,49 +2121,136 @@ async function save(patch, rerender = false) {
   } catch (e) { toast(e.message, "danger"); render(); }
 }
 async function ajClick(e) {
+  const sec = e.target.closest("[data-aj-sec]");
+  if (sec) {
+    ajSec = sec.dataset.ajSec;
+    for (const l of $$("[data-aj-sec]")) l.setAttribute("aria-current", l === sec ? "page" : "false");
+    paintAj();
+    $("#aj-scroll").scrollTop = 0;
+    return;
+  }
   const sw = e.target.closest("[data-switch]");
-  if (sw) { const on = sw.getAttribute("aria-checked") !== "true"; sw.setAttribute("aria-checked", String(on)); return save({ [sw.dataset.switch]: on }, true); }
+  if (sw) { const on = sw.getAttribute("aria-checked") !== "true"; sw.setAttribute("aria-checked", String(on)); return save({ [sw.dataset.switch]: on }); }
   const wd = e.target.closest("[data-wd]");
   if (wd) {
     const n = +wd.dataset.wd, set = new Set(S.settings.workdays);
     if (set.has(n)) set.delete(n); else set.add(n);
-    return save({ workdays: [...set] }, true);
+    wd.setAttribute("aria-pressed", String(set.has(n)));
+    return save({ workdays: [...set] });
   }
   if (e.target.closest("[data-clear-vac]")) return save({ vacationUntil: null }, true);
+  if (e.target.closest("[data-daily-auto]")) return save({ dailyUsagePct: null }, true);
   const gd = e.target.closest("[data-group-del]");
   if (gd) return save({ importantGroups: (S.settings.importantGroups || []).filter((g) => g.name !== gd.dataset.groupDel) }, true);
   const gm = e.target.closest("[data-group-mode]");
   if (gm) return save({ importantGroups: (S.settings.importantGroups || []).map((g) => (g.name === gm.dataset.groupMode ? { ...g, match: g.match === "contiene" ? "exacta" : "contiene" } : g)) }, true);
   const pd = e.target.closest("[data-person-del]");
   if (pd) return save({ importantPeople: (S.settings.importantPeople || []).filter((p) => p !== pd.dataset.personDel) }, true);
-  if (e.target.closest("[data-person-add]")) { const pf = $("#person-form"); if (pf) pf.requestSubmit(); return; }
-  if (e.target.closest("[data-group-add]")) { const gf = $("#grp-form"); if (gf) gf.requestSubmit(); return; }
+  if (e.target.closest("[data-person-add]")) { e.preventDefault(); const pf = $("#person-form"); if (pf) pf.requestSubmit(); return; }
+  if (e.target.closest("[data-group-add]")) { e.preventDefault(); const gf = $("#grp-form"); if (gf) gf.requestSubmit(); return; }
   const sy = e.target.closest("[data-sync]");
   if (sy) return startSync(sy.dataset.sync);
   if (e.target.closest("[data-test-closing]")) { try { await api("POST", "/api/closing/test"); } catch (err) { toast(err.message, "danger"); } }
 }
 
 // ---------- cierre del día ----------
+// Diálogo en tres estados: review (resumen, pendientes con su decisión, costo, mejoras), back (después
+// de Hoy trabajo tarde o Seguir 30 min) y load/error mientras trae GET /api/closing/summary.
+// Cerrar todo manda una decisión por pendiente (move o discard) y el server se apaga. No hay Reabrir.
+function closingDlgHtml(st) {
+  if (st.mode === "back") {
+    return `<div class="col close-back" style="gap:var(--space-3)"><span class="lg-empty-orb">${icon("check")}</span><h2 id="dlg-t" class="lg-dialog-title" tabindex="-1">${esc(st.back.title)}</h2>
+      <p class="lg-dialog-text">${esc(st.back.text)}${st.test ? " Era una prueba: no cambié nada." : ""}</p>
+      <div class="lg-dialog-actions">${btn("Volver a Hoy", { variant: "glass", attrs: 'data-a="hoy"' })}${btn("Ver el cierre otra vez", { variant: "ghost", attrs: 'data-a="again"' })}</div></div>`;
+  }
+  const head = `<div class="close-head"><span class="lg-dialog-icon">${icon("clock")}</span><div class="grow"><h2 id="dlg-t" class="lg-dialog-title" tabindex="-1">Son las ${esc(T.localTime())}. ¿Cerramos todo?</h2>
+    <p class="lg-dialog-text">Repasá el día, decidí qué pasa a mañana y cerrá. Cerrar apaga lo automático y el server hasta mañana; no cierra otras sesiones de Claude ni otras apps.</p>
+    ${st.test ? `<p class="lg-dialog-text"><strong>Es una prueba.</strong> Hoy trabajo tarde y Seguir 30 min no cambian nada; el botón de cerrar cierra de verdad.</p>` : ""}</div></div>`;
+  if (st.mode === "load") return `${head}<div aria-busy="true">${skeleton(4)}</div>`;
+  if (st.mode === "error") return `${head}<p class="help" role="alert">No pude traer el resumen del día: ${esc(st.error)}</p><div class="lg-dialog-actions">${btn("Cancelar", { variant: "ghost", attrs: 'data-a="cancel"' })}${btn("Reintentar", { variant: "glass", icon: "refresh", attrs: 'data-a="retry"' })}</div>`;
+  const sum = st.summary || {};
+  const pending = H.closingPending(sum);
+  const dec = H.closingDecisions(pending, st.choices);
+  const ct = (S.status && S.status.costToday) || {};
+  const cost = H.closingCost({ usd: sum.costToday, wakes: sum.wakes && sum.wakes.count, fivePct: usageView(S.usage, new Date()).five_hour.pct, ...(ct.inputTokens || ct.outputTokens ? { inputTokens: ct.inputTokens, outputTokens: ct.outputTokens } : {}) });
+  const notes = H.notesLine(sum.notes);
+  const sessions = sum.sessions || [];
+  const done = sessions.length
+    ? sessions.map((x) => `<div class="done-row">${icon("check")}<span><span class="handle">${esc(x.name)}</span> ${esc(x.summary || "")}</span></div>`).join("")
+    : `<p class="sm muted">Hoy ninguna sesión le contó nada al asistente.</p>`;
+  const pend = pending.length
+    ? pending.map((p) => { const tg = H.pendingTag(dec[p.id]); return `<button type="button" class="tomorrow" aria-pressed="${tg.move}" data-cl-toggle="${esc(p.id)}"><span class="col"><span class="sm">${esc(p.text)}</span><span class="xs muted">${esc(p.from)}</span></span><span class="tg">${tg.label}</span></button>`; }).join("")
+    : `<p class="sm muted">No quedó nada pendiente.</p>`;
+  return `${head}
+    <div class="step"><p class="eyebrow">Lo que hicieron las sesiones hoy</p>${done}
+      <p class="xs muted">El asistente gastó hoy <span class="mono ink">${esc(cost.usd)}</span> ${esc(cost.wakes)}.${cost.usage ? ` ${esc(cost.usage)}` : ""}${cost.tokens ? ` Detalle: ${esc(cost.tokens)}.` : ""}</p></div>
+    <div class="step"><div class="row between"><p class="eyebrow">Quedó pendiente</p>${pending.length ? '<span class="xs muted">Tocá para cambiar</span>' : ""}</div>${pend}</div>
+    ${notes ? `<div class="step"><p class="eyebrow">Mejoras para proponer</p><p class="sm">${esc(notes.lead)} <span class="muted">${esc(notes.list)}</span></p></div>` : ""}
+    <hr class="divider">
+    <div class="lg-dialog-actions">${btn("Hoy trabajo tarde", { variant: "ghost", attrs: `data-a="late"${st.busy ? " disabled" : ""}` })}${btn("Seguir 30 min", { variant: "glass", attrs: `data-a="snooze"${st.busy ? " disabled" : ""}` })}${btn(H.closeLabel(dec), { variant: "primary", icon: "power", busy: st.busy, attrs: `data-a="close"${st.busy || !H.canClose(pending, dec) ? " disabled" : ""}` })}</div>`;
+}
 function openClosing(test = false) {
   if (S.closingOpen || S.off) return;
   S.closingOpen = true;
-  const t = (S.settings && S.settings.closeTime) || "18:00";
-  const d = openDialog({
-    title: `Son las ${t}. ¿Cerramos todo?`, icon: "clock", wide: true,
-    description: "<strong>Cerrar todo</strong> apaga el asistente por hoy: corta los trabajos automáticos y apaga el server. <strong>No cierra</strong> otras sesiones de Claude ni otras apps." + (test ? "<br><br>Esto es una prueba: elegí cualquier opción menos Cerrar todo si querés que siga andando." : ""),
-    actions: `${btn("Hoy trabajo tarde", { variant: "ghost", attrs: 'data-a="late"' })}${btn("Seguir 30 min", { variant: "glass", attrs: 'data-a="snooze"' })}${btn("Cerrar todo", { variant: "primary", icon: "power", attrs: 'data-a="close"' })}`,
-    onClose: () => { S.closingOpen = false; },
-  });
-  d.el.addEventListener("click", async (e) => {
-    const b = e.target.closest("[data-a]");
-    if (!b) return;
-    if (test && b.dataset.a !== "close") { d.close(); toast("Prueba hecha: no cambié nada.", "info"); return; }
+  const st = { test, mode: "load", summary: null, choices: {}, back: null, busy: false, error: null };
+  const d = openDialog({ title: "Cierre del día", icon: "clock", onClose: () => { S.closingOpen = false; } });
+  const box = $(".lg-dialog", d.el);
+  box.dataset.close = "";
+  const paint = (focus) => {
+    const top = box.scrollTop;
+    box.innerHTML = closingDlgHtml(st);
+    box.scrollTop = top;
+    const el = focus && $(focus, box);
+    if (el) el.focus();
+  };
+  const load = async () => {
+    st.mode = "load"; st.busy = false; paint();
     try {
-      await api("POST", "/api/closing", { answer: b.dataset.a });
-      d.close();
-      if (b.dataset.a === "close") showOff();
-      else toast(b.dataset.a === "snooze" ? "Te pregunto de nuevo en 30 min" : "Listo, hoy no te pregunto más", "info");
-    } catch (err) { toast(err.message, "danger"); }
+      const [summary, status] = await Promise.all([api("GET", "/api/closing/summary"), api("GET", "/api/status").catch(() => null)]);
+      if (status) S.status = status;
+      st.summary = summary; st.mode = "review";
+      paint("#dlg-t");
+    } catch (err) { st.error = err.message; st.mode = "error"; paint('[data-a="retry"]'); }
+  };
+  load();
+  box.addEventListener("click", async (e) => {
+    const tg = e.target.closest("[data-cl-toggle]");
+    if (tg) { st.choices = H.toggleDecision(st.choices, tg.dataset.clToggle); paint(`[data-cl-toggle="${CSS.escape(tg.dataset.clToggle)}"]`); return; }
+    const b = e.target.closest("[data-a]");
+    if (!b || b.disabled) return;
+    const a = b.dataset.a;
+    if (a === "cancel") { d.close(); return; }
+    if (a === "retry" || a === "again") { load(); return; }
+    if (a === "hoy") { d.close(); if (S.route !== "hoy") location.hash = "#/hoy"; return; }
+    if (a === "late" || a === "snooze") {
+      if (st.test) { st.back = H.closingBack(a, a === "snooze" ? T.localTime(new Date(Date.now() + 30 * 60000)) : null); st.mode = "back"; paint('[data-a="hoy"]'); return; }
+      st.busy = true; paint();
+      try {
+        const r = await api("POST", "/api/closing", { answer: a });
+        const until = r && r.closing && r.closing.snoozeUntil;
+        st.back = H.closingBack(a, until ? T.localTime(new Date(until)) : null);
+        st.mode = "back"; st.busy = false; paint('[data-a="hoy"]');
+      } catch (err) { st.busy = false; paint(); toast(err.message, "danger"); }
+      return;
+    }
+    if (a === "close") {
+      const pending = H.closingPending(st.summary);
+      const decisions = H.closingDecisions(pending, st.choices);
+      if (!H.canClose(pending, decisions)) return;
+      st.busy = true; paint();
+      // El evento shutdown del server suele llegar antes que la respuesta: showOff lee la cuenta de acá.
+      S.closeMoved = Object.values(decisions).filter((x) => x === "move").length;
+      try {
+        await api("POST", "/api/closing", { answer: "close", decisions });
+        d.close();
+        showOff();
+      } catch (err) {
+        S.closeMoved = 0;
+        // Lo más probable: apareció un pendiente nuevo después del resumen. Se vuelve a traer.
+        toast(err.message, "danger");
+        load();
+      }
+    }
   });
 }
 // Cerrar antes de la hora (por ejemplo, a mitad de un "Seguir 30 min"): misma respuesta que "Cerrar todo".
@@ -1394,24 +2267,20 @@ function confirmCloseToday() {
     try { await api("POST", "/api/closing", { answer: "close" }); d.close(); showOff(); } catch (err) { toast(err.message, "danger"); }
   });
 }
-// El mismo botón, con el día cerrado: lo reabre (vuelven el widget y lo automático).
-async function reopenToday() {
-  try {
-    await api("POST", "/api/closing", { answer: "reopen" });
-    S.status = await api("GET", "/api/status");
-    renderSidebar(); render();
-    toast("Asistente reabierto", "info");
-  } catch (err) { toast(err.message, "danger"); }
-}
-function showOff() {
+/** Pantalla de apagado. moved: cuántos pendientes pasaron a mañana (S.closeMoved si viene del Cierre). Sin Reabrir: el server ya no está. */
+function showOff(moved = S.closeMoved || 0) {
+  if (S.off) return;
   S.off = true;
+  const app = esc(S.profile.appName);
+  const lead = moved ? `${moved === 1 ? "1 pendiente pasó" : `${moved} pendientes pasaron`} a mañana. ` : "";
   const el = document.createElement("div");
   el.className = "off";
-  el.innerHTML = panel({ level: 3, body: empty("power", "Asistente apagado por hoy", `Corté los trabajos automáticos y apagué el server. Las otras sesiones de Claude y tus apps siguen como estaban. Para volver a abrirlo, usá el acceso directo ${esc(S.profile.appName)}.`) });
+  el.innerHTML = panel({ level: 3, body: empty("moon", `${S.profile.appName} cerró por hoy`, `${lead}Apagué lo automático y el server; tus otras sesiones de Claude y tus apps siguen como estaban. Con la tarea de arranque, el próximo día hábil a las 08:00 arranca solo. Para abrirlo antes, usá el acceso directo ${app}.`) });
   document.body.appendChild(el);
 }
 
 // ---------- eventos del server ----------
+const onHoy = () => S.route === "hoy" && Boolean($("#chat-host"));
 function connectEvents() {
   const es = new EventSource("/api/events");
   es.onmessage = async (m) => {
@@ -1419,109 +2288,158 @@ function connectEvents() {
     if (ev.type === "closing") openClosing(Boolean(ev.test));
     else if (ev.type === "shutdown") { es.close(); if (!S.off) showOff(); }
     else if (ev.type === "usage") { S.usage = ev.usage; refreshUsage(); }
-    else if (ev.type === "settings") { S.settings = ev.settings; applyTheme(ev.settings.theme); renderSidebar(); }
+    else if (ev.type === "settings") {
+      S.settings = ev.settings;
+      if (S.status) S.status.settings = ev.settings;
+      applyTheme(ev.settings.theme); renderTopbar();
+      if (onHoy()) paintDay();
+    }
     else if (ev.type === "work-today") {
       // Lo marcó otra pestaña o el acceso directo "trabajo hoy".
       try { S.status = await api("GET", "/api/status"); } catch { /* sin cambios */ }
-      renderSidebar();
-      if (S.route === "hoy") render();
+      renderTopbar();
+      if (onHoy()) paintLeft();
+    }
+    else if (ev.type === "queue") { await loadQueue(); renderTopbar(); if (onHoy()) paintLeft(); }
+    else if (ev.type === "sessions") {
+      if (S.route === "sesiones") await refreshSesiones();
+      else { await loadSessions(); if (onHoy()) paintLeft(); }
     }
     else if (ev.type === "novedad") {
       S.novedades = S.novedades || { items: [] };
       if (!S.novedades.items.some((n) => n.id === ev.item.id)) S.novedades.items.unshift(ev.item);
-      // Toast y badge solo para lo importante.
+      // Toast solo para lo importante.
       if (ev.item.important) toast(ev.item.kind === "calendar-change" ? ev.item.title : `${SRC_LABEL[ev.item.source] || "Aviso"}: ${ev.item.sender || ev.item.title}${ev.item.text || ev.item.body ? ": " + (ev.item.text || ev.item.body).slice(0, 80) : ""}`, "info");
-      renderSidebar();
-      if (S.route === "hoy") render();
+      renderTopbar();
+      if (onHoy()) paintLeft();
     }
-    else if (ev.type === "novedad-update") {
+    else if (ev.type === "novedad-update" || ev.type === "novedades-seen") {
       try { S.novedades = await api("GET", "/api/novedades"); } catch { /* sin cambios */ }
-      if (S.route === "hoy") render();
+      renderTopbar();
+      if (onHoy()) paintLeft();
     }
     else if (ev.type === "chat-updated") {
-      // Algo que se mandó desde el widget: se recarga la conversación que se está viendo.
+      // Algo que se mandó desde el widget o una sesión: se recarga la conversación que se está viendo.
       if ((ev.from === "widget" || ev.from === "agent") && !S.chat.streaming && S.chat.conv && S.chat.conv.id === ev.convId) {
         try { S.chat.conv = await api("GET", `/api/chat/${ev.convId}`); } catch { /* sin cambios */ }
-        if (S.route === "chat") render();
+        if (isChatShown()) rerenderChat();
       }
+      refreshConvMeta();
     }
     else if (ev.type === "teams") {
       if (S.novedades) S.novedades.teamsRunning = ev.running;
-      if (S.route === "hoy") render();
+      if (onHoy()) paintLeft();
     }
     else if (ev.type === "notes") {
       // Una nota de mejora nueva, cambiada o hecha (chat o deshacer, desde esta pestaña u otra).
       await loadNotes();
-      if (!S.chat.streaming && S.route === "hoy") render();
+      if (onHoy()) paintDay();
     }
     else if (ev.type === "personal" || ev.type === "data-changed") {
       await loadAll().catch(() => {});
-      renderSidebar();
-      if (!S.chat.streaming && ["hoy", "calendario"].includes(S.route)) render();
+      renderTopbar();
+      if (onHoy()) { paintLeft(); paintDay(); }
+      else if (S.route === "calendario" && !S.chat.streaming) render();
     }
     else if (ev.type === "sync" && (ev.phase === "done" || ev.phase === "error" || ev.phase === "start")) {
       if (ev.phase === "done") toast(ev.kind === "calendar" ? `Calendario sincronizado: ${ev.result.count} eventos` : `Menciones sincronizadas: ${ev.result.count}`);
       if (ev.phase === "error") toast(`${ev.kind === "calendar" ? "Calendario" : "Menciones"}: ${ev.result.error}`, "danger");
       await loadAll().catch(() => {});
-      if (!S.chat.streaming && ["hoy", "calendario", "ajustes"].includes(S.route)) render();
-      renderSidebar();
+      renderTopbar();
+      if (onHoy()) { paintLeft(); paintDay(); }
+      else if (!S.chat.streaming && ["calendario", "ajustes"].includes(S.route)) render();
     }
   };
 }
 
 // ---------- router ----------
-const VIEWS = { hoy: renderHoy, calendario: renderCal, chat: renderChat, agentes: renderAgentes, ajustes: renderAjustes };
+// Una pantalla nueva se suma acá y en TABS (barra). "chat" es la ruta vieja: ahora el chat vive en Hoy.
+// "agentes" es la vista vieja de mensajes entre sesiones: sigue andando, pero la pestaña ya lleva a "sesiones".
+const VIEWS = { hoy: renderHoy, sesiones: renderSesiones, calendario: renderCal, agentes: renderAgentes, ajustes: renderAjustes };
+const ALIASES = { chat: "hoy" };
 function render() {
+  // En Hoy ya armado, se repintan las partes sin tirar el chat (foco, borrador y scroll quedan).
+  if (onHoy()) {
+    paintLeft(); paintDay();
+    if (!S.chat.streaming) rerenderChat();
+    return;
+  }
   const old = $("#main");
   // El chat se mide antes de reemplazarlo: después ya no está en la página.
   const m = $("#msgs", old);
   chatPrev = m ? { top: m.scrollTop, near: isNearBottom(m), convId: m.dataset.convId, count: +m.dataset.count || 0 } : null;
+  // El pop de un evento se repinta igual: guardo qué control tenía el foco antes de tirar la vista.
+  popKeep = S.route === "calendario" ? popFocusKey($("#ev-pop-host", old)) : null;
   const main = old.cloneNode(false); // sin listeners viejos
   old.replaceWith(main);
-  document.title = `${NAV.find((n) => n.to === S.route).label} · ${S.profile.appName}`;
-  delete document.body.dataset.fit; // Chat y Calendario lo vuelven a poner: ocupan el alto de la ventana
+  document.title = `${TITLES[S.route] || "Hoy"} · ${S.profile.appName}`;
+  delete document.body.dataset.fit; // Hoy y Calendario lo vuelven a poner: ocupan el alto de la ventana
   VIEWS[S.route](main);
 }
 function route() {
-  const r = (location.hash.replace(/^#\/?/, "") || "chat").split("?")[0];
+  let r = (location.hash.replace(/^#\/?/, "") || "hoy").split("?")[0];
+  r = ALIASES[r] || r;
   const prev = S.route;
-  S.route = VIEWS[r] ? r : "chat";
-  renderSidebar();
+  S.route = VIEWS[r] ? r : "hoy";
+  popOpen = null;
+  if (prev !== S.route) S.cal.sel = null;
+  renderTopbar();
+  if (prev !== S.route) { const o = $("#main"); if (o) o.innerHTML = ""; } // fuerza el armado completo de la vista nueva
   render();
   if (prev !== S.route) { window.scrollTo({ top: 0 }); $("#main").focus({ preventScroll: true }); }
 }
 window.addEventListener("hashchange", route);
-// Atajos: Ctrl+B pliega o despliega el menú; Ctrl+K abre las conversaciones; Esc cierra el cajón.
+// Atajos: Ctrl+K abre las conversaciones; Esc cierra el popover, el cajón de conversaciones o el de Mi día.
 document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && k === "b") { e.preventDefault(); toggleSide(); return; }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && k === "k") {
     e.preventDefault();
-    if (S.route === "chat") toggleDrawer(true); else { S.chat.openDrawer = true; location.hash = "#/chat"; }
+    if (isChatShown()) toggleDrawer(true); else { S.chat.openDrawer = true; location.hash = "#/hoy"; }
     return;
   }
-  if (e.key === "Escape") { const d = document.getElementById("conv-drawer"); if (d && !d.hidden) { e.preventDefault(); toggleDrawer(false); } }
+  if (e.key !== "Escape" || $("#modal-root .lg-scrim")) return;
+  if (popOpen) { e.preventDefault(); closePop(true); return; }
+  if (S.route === "calendario" && S.cal.sel) { e.preventDefault(); closeEvPop(true); return; }
+  const d = document.getElementById("conv-drawer");
+  if (d && !d.hidden) { e.preventDefault(); toggleDrawer(false); return; }
+  if (S.route === "hoy" && S.hoy.dayOpen && !isWide()) { e.preventDefault(); toggleDay(false); }
 });
 // "actualizado hace X min" del medidor de uso.
 setInterval(() => { if (!document.hidden) refreshUsage(); }, 60000);
-window.addEventListener("resize", () => { movePill(); placeThumbs(); if (S.route === "calendario") fitCalendar(false); });
+let lastLayout = H.layoutFor(window.innerWidth);
+window.addEventListener("resize", () => {
+  renderTopbar(); placeThumbs();
+  if (S.route === "calendario") fitCalendar(false);
+  const l = H.layoutFor(window.innerWidth);
+  if (l !== lastLayout) {
+    lastLayout = l;
+    if (l === "wide") S.hoy.dayOpen = false;
+    if (onHoy()) paintDay();
+  }
+});
 
-// Reloj: la cuenta regresiva y la marca de ahora se refrescan solas.
-setInterval(() => {
-  if (S.off || S.chat.streaming || document.hidden) return;
-  if (S.route === "hoy") { const y = window.scrollY; render(); window.scrollTo({ top: y }); }
+// Reloj: la línea del día y las sesiones se refrescan solas.
+setInterval(async () => {
+  if (S.off || document.hidden || !onHoy()) return;
+  paintDay();
+  await loadSessions();
+  if (onHoy()) paintLeft();
 }, 60000);
 // La línea de la hora actual del calendario se mueve sola, como en Teams.
 setInterval(() => { if (S.route === "calendario" && !document.hidden) tickNowLine(); }, 30000);
 setInterval(async () => {
-  if (S.off || document.hidden) return;
-  if (S.route === "agentes" || S.route === "hoy") { await loadAgents(); if (S.route === "agentes") { const y = window.scrollY; render(); window.scrollTo({ top: y }); } }
+  if (S.off || document.hidden || !["agentes", "sesiones"].includes(S.route)) return;
+  if (S.route === "sesiones") { if (!S.ses.asking) await refreshSesiones(); return; }
+  await loadAgents();
+  if (S.route === "agentes") { const y = window.scrollY; render(); window.scrollTo({ top: y }); }
 }, 45000);
 
 (async function boot() {
+  $("#topbar").addEventListener("click", topClick);
   try {
     await loadAll();
   } catch (e) {
+    renderTopbar();
     $("#main").innerHTML = panel({ body: empty("alert", "No me pude conectar con el server", esc(e.message) + `. Abrí el acceso directo ${esc(S.profile.appName)} para levantarlo.`) });
     return;
   }
