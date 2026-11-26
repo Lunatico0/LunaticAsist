@@ -13,7 +13,7 @@ import { MAX_ATTACH_BYTES, saveAttachment, resolveAttachment, collectAttachments
 import { LiveChat, wakeAllowed, countWake, assistantName, liveDecision, applyWakeCost } from "./lib/livechat.mjs";
 import { extractSuggestions } from "./public/suggest.js";
 import { stripActionBlocks } from "./public/md.js";
-import { assistantStatus, dueJobs, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday } from "./lib/schedule.mjs";
+import { assistantStatus, dueJobs, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday, weeklyDue, WEEKLY_WEEKDAY } from "./lib/schedule.mjs";
 import { localDateKey, localTime, zonedParts, addDays } from "./lib/time.mjs";
 import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs";
 import { TranscriptScanner } from "./lib/transcripts.mjs";
@@ -34,12 +34,13 @@ import { classifyImportance, isTruncated, quotaAllows, teamsRunningFrom } from "
 import { diffCalendars } from "./lib/caldiff.mjs";
 import { runFullRead } from "./lib/fullread.mjs";
 import { UiaWatcher, logRaw } from "./lib/uiawatch.mjs";
-import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad, usageAlert, queueNotice, debriefNotice, debriefResultNotice, prepWithBrief } from "./lib/widget.mjs";
+import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad, usageAlert, queueNotice, debriefNotice, debriefResultNotice, prepWithBrief, weeklyNotice } from "./lib/widget.mjs";
 import { gateNotice, flushFocus, focusEvents } from "./lib/focus.mjs";
 import { focusTurn, proposeTurn } from "./lib/slots.mjs";
 import { readPeople } from "./lib/people.mjs";
 import { ensureBrief, getBrief, readBriefs, briefLines } from "./lib/brief.mjs";
 import { debriefDue, runDebrief, undoDebrief } from "./lib/debrief.mjs";
+import { buildWeeklyReview, fetchMergedPrs, runWeekly, readWeekly, latestWeekly, acceptWeekly, discardWeekly, undoWeekly, weekRange } from "./lib/weekly.mjs";
 import { summaryFields, summaryOf, updateDigest, digestFor } from "./lib/summary.mjs";
 import { routeMessage } from "./lib/router.mjs";
 import { launchTerminal } from "./lib/terminal.mjs";
@@ -712,6 +713,9 @@ async function tick() {
     if (importTicks++ % 4 === 0) importRepliesFromTranscripts().catch((e) => console.error("inbox:", e));
     ensureWidget().catch(() => {});
     ensureLive().catch(() => {});
+    // Repaso del viernes (5.4): a la hora del cierre, una vez por semana. Corre aparte (gh y la
+    // llamada del lunes): no frena el tick ni el aviso del cierre.
+    if (!weeklyRunning && weeklyDue(now, settings, state, { weekday: WEEKLY_DAY })) startWeekly(now, settings, sv);
     const d = closingDecision(now, settings, state.closing || {}, state);
     if (d === "prompt") {
       await updateState((s) => ({ ...s, closing: applyClosingAnswer(s.closing || {}, "prompted", now) }));
@@ -1139,6 +1143,59 @@ async function importRepliesFromTranscripts() {
   return n;
 }
 let importTicks = 0;
+
+// ---------- repaso del viernes (5.4, lib/weekly.mjs) ----------
+// ASISTENTE_WEEKLY_DAY cambia el día solo en un server de test (para probarlo cualquier día).
+const WEEKLY_DAY = isTestServer() && /^[0-6]$/.test(process.env.ASISTENTE_WEEKLY_DAY || "") ? Number(process.env.ASISTENTE_WEEKLY_DAY) : WEEKLY_WEEKDAY;
+let weeklyRunning = null;
+
+/** Lo que te mandaron las sesiones (buzón y transcripts de los últimos 7 días), como lo junta el cierre del día. */
+async function weeklyMessages() {
+  const [agentInbox, convs, index] = await Promise.all([readJson("agent-inbox.json"), allConversations(), readJson("sessions.json")]);
+  const reg = (index && index.sessions) || {};
+  const out = [];
+  const seen = new Set();
+  const push = (from, project, at, summary, text) => {
+    const key = replyKey(from, text);
+    if (!from || seen.has(key)) return;
+    seen.add(key);
+    const k = String(from).trim().toLowerCase();
+    out.push({ from, project: (reg[k] && reg[k].project) || project || null, at, summary: summary || null, text: clip(text, 400) });
+  };
+  for (const it of (agentInbox && agentInbox.items) || []) push(it.from, it.project, it.at, it.title, it.text);
+  try {
+    const tl = await scanner.scan();
+    const { names } = assistantSessions(tl, convs);
+    for (const msg of tl.messages) {
+      if (names.has(msg.to) && !names.has(msg.from)) push(msg.from, msg.fromProject, msg.ts, msg.summary, msg.body);
+    }
+  } catch (e) {
+    console.error("repaso semanal: no pude leer los transcripts:", e.message || e);
+  }
+  return out;
+}
+
+/**
+ * Arma el repaso: primero marca la semana (state.weekly) para no repetirlo, junta lo local, hace la
+ * llamada del lunes si el modo ahorro la deja (runWeekly) y avisa en el widget y en Hoy.
+ */
+function startWeekly(now, settings, sv) {
+  if (weeklyRunning) return weeklyRunning;
+  const date = localDateKey(now);
+  weeklyRunning = (async () => {
+    await updateState((s) => ({ ...s, weekly: { date, at: now.toISOString() } }));
+    const r = weekRange(date);
+    const [plan, cal, state, messages, gh] = await Promise.all([
+      readJson("plan.json"), readJson("calendar.json"), getState(), weeklyMessages(), fetchMergedPrs({ run: cmdRunner, since: r.start }),
+    ]);
+    const review = buildWeeklyReview({ date, events: cal && cal.events, plan, messages, gh, usage: state.usage, now });
+    const rec = await runWeekly({ review, settings, sv, now });
+    broadcast({ type: "data-changed" });
+    notifyWidget(weeklyNotice(rec));
+    console.log(`repaso semanal: ${date} (propuesta ${rec.proposal.status})`);
+  })().catch((e) => console.error("repaso semanal:", e)).finally(() => { weeklyRunning = null; });
+  return weeklyRunning;
+}
 
 // ---------- cierre del día ----------
 const TEAMS_OPEN = ["pendiente", "decidido"]; // inbox de Teams sin responder
@@ -1615,6 +1672,24 @@ const server = http.createServer(async (req, res) => {
       if (r.undone) broadcast({ type: "data-changed" });
       if (!r.ok) return json(res, r.status || 500, { error: r.error, undone: r.undone || 0 });
       return json(res, 200, { ok: true, undone: r.undone, summary: r.summary });
+    }
+    // Repaso del viernes (5.4): el último (o el de ?date=), aceptar lo editado, deshacer y descartar.
+    if (m === "GET" && pathname === "/api/weekly") {
+      const date = url.searchParams.get("date");
+      const rec = date ? await readWeekly(date) : await latestWeekly();
+      if (date && !rec) return json(res, 404, { error: "No encontré ese repaso." });
+      return json(res, 200, { weekly: rec });
+    }
+    const wk = /^\/api\/weekly\/(\d{4}-\d{2}-\d{2})\/(accept|discard|undo)$/.exec(pathname);
+    if (wk && m === "POST") {
+      const [, date, op] = wk;
+      let r;
+      if (op === "accept") r = await acceptWeekly(date, (await readBody(req, 64 * 1024)).items);
+      else if (op === "discard") r = await discardWeekly(date);
+      else r = await undoWeekly(date);
+      if (r.ok || r.undone) broadcast({ type: "data-changed" });
+      if (!r.ok) return json(res, r.status || 500, { error: r.error, undone: r.undone || 0 });
+      return json(res, 200, { ok: true, weekly: r.weekly, undone: r.undone, summary: r.summary });
     }
 
     // ----- inbox de respuestas de las sesiones -----

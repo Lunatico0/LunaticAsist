@@ -585,6 +585,14 @@ mark { background: var(--warning-soft); color: inherit; border-radius: 3px; padd
 .close-back .lg-dialog-actions { justify-content: center; }
 .close-card .lg-btn { align-self: flex-start; }
 .lg-dialog-actions .grow { flex: 1; }
+/* Repaso del viernes: tarjeta en Mi día y diálogo (mismo molde que el cierre). */
+.weekly-lines { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.weekly-lines a { color: var(--brand-ink); }
+.weekly-item { display: grid; grid-template-columns: 84px minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.weekly-item[data-removed] .lg-input { text-decoration: line-through; opacity: .6; }
+.weekly-item .lg-btn[aria-pressed="true"] { color: var(--brand-ink); }
+.done-row .col { gap: 2px; margin-top: 2px; }
+@media (max-width: 480px) { .weekly-item { grid-template-columns: 72px minmax(0, 1fr) auto; } }
 
 /* ---------- Pantallas que ocupan el alto de la ventana (Hoy y Calendario) ---------- */
 body[data-fit] { overflow: hidden; }

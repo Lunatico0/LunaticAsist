@@ -609,6 +609,77 @@ export function closingBack(answer, time = null) {
   return null;
 }
 
+// ---------- repaso del viernes ----------
+const weeklyPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+/** "2 h", "1 h 35 min", "40 min". */
+export function hoursText(minutes) {
+  const h = Math.floor(minutes / 60), m = minutes % 60;
+  if (!h) return `${m} min`;
+  return m ? `${h} h ${m} min` : `${h} h`;
+}
+
+/** Las líneas del resumen de la semana: para el widget, la tarjeta y el .md. */
+export function weeklyLines(review) {
+  if (!review) return [];
+  const out = [];
+  const m = review.meetings || { count: 0, minutes: 0 };
+  out.push(m.count ? `Reuniones: ${m.count}, ${hoursText(m.minutes)}.` : "Reuniones: ninguna.");
+  const pr = review.prs || {};
+  out.push(pr.status === "ok" ? `PRs mergeados: ${(pr.prs || []).length}.` : `PRs mergeados: no pude leer gh (${pr.status || "error"}).`);
+  const p = review.plan || {};
+  out.push(`Plan: ${weeklyPlural((p.done || []).length, "hecho", "hechos")}, ${weeklyPlural((p.pending || []).length, "pendiente", "pendientes")}.`);
+  const ss = review.sessions || [];
+  out.push(ss.length ? `Sesiones: ${ss.map((s) => `${s.name} (${s.count})`).join(", ")}.` : "Sesiones: ninguna te escribió esta semana.");
+  const u = review.usage || {};
+  out.push(Number.isFinite(u.weeklyPct) ? `Uso semanal: ${u.weeklyPct} % (total; no hay medición por sesión).` : "Uso semanal: sin dato.");
+  return out;
+}
+
+/** Una línea con el estado de la propuesta del lunes. */
+export function proposalLine(proposal) {
+  const pr = proposal || {};
+  if (pr.status === "ok") return (pr.items || []).length ? `Propuesta para el lunes: ${weeklyPlural(pr.items.length, "ítem", "ítems")}.` : "Propuesta para el lunes: nada nuevo.";
+  if (pr.status === "corte") return "No propuse el plan del lunes: modo ahorro, corte del 95 % semanal.";
+  if (pr.status === "error") return `No pude proponer el plan del lunes: ${pr.error || "error"}`;
+  return "Estoy armando la propuesta del lunes.";
+}
+
+/** La tarjeta del repaso se ve desde el viernes del repaso hasta el lunes que propone. today: YYYY-MM-DD. */
+export function weeklyCardVisible(rec, today) {
+  if (!rec || !rec.date || !rec.monday || !today) return false;
+  return today >= rec.date && today <= rec.monday;
+}
+
+/** ¿Hay algo aceptado que todavía se puede deshacer? */
+export function weeklyCanUndo(rec) {
+  const d = rec && rec.decision;
+  return Boolean(d && d.status === "accepted" && (d.actions || []).some((a) => a && a.ok && a.undo && !a.undone));
+}
+
+/** El estado de la propuesta del lunes en una línea, con la decisión si ya la hay. */
+export function weeklyStatus(rec) {
+  const d = rec && rec.decision;
+  if (d && d.status === "discarded") return "Descartaste la propuesta del lunes.";
+  if (d && d.status === "accepted") {
+    if (d.undoneAt) return "Deshiciste el plan del lunes.";
+    return `Aceptaste ${(d.actions || []).filter((a) => a && a.ok).length} para el lunes.`;
+  }
+  return proposalLine(rec && rec.proposal);
+}
+
+/** Los ítems editables de la propuesta (hora "" es sin hora). Ya decidida o sin propuesta: []. */
+export function weeklyEdits(rec) {
+  if (!rec || rec.decision || !rec.proposal || rec.proposal.status !== "ok") return [];
+  return (rec.proposal.items || []).map((i) => ({ id: i.id, time: i.time || "", text: i.text, removed: false }));
+}
+
+/** Lo que va a POST /api/weekly/:fecha/accept: sin los quitados ni los vacíos; hora vacía es null. */
+export function weeklyAcceptItems(edits) {
+  return (edits || []).filter((e) => e && !e.removed && String(e.text || "").trim())
+    .map((e) => ({ time: String(e.time || "").trim() || null, text: String(e.text).trim() }));
+}
+
 // ---------- ajustes ----------
 /** Presupuesto diario en % de la semanal. null es automático: 100 / días hábiles (mismo cálculo que lib/usage.mjs). */
 export function dailyPctView(settings) {

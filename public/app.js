@@ -38,6 +38,7 @@ const S = {
   // ({ at, text }), borradores por sesión y el popover "Abrir".
   ses: { sel: null, project: "all", q: "", pending: {}, drafts: {}, asking: null, open: false, openProject: "", openText: "" },
   off: false, closingOpen: false, closeMoved: 0,
+  weekly: null, weeklyOpen: false, // repaso del viernes más reciente (GET /api/weekly) y su diálogo
   // Lo que la UI necesita del perfil (GET /api/profile). Hasta que llega, valores genéricos.
   profile: { appName: "Lunatic", displayName: "", tzLabel: "hora local", rootProject: "", htmlLang: "es" },
 };
@@ -389,13 +390,17 @@ async function loadAll() {
   await loadProfile();
   const [status, plan, calendar, inbox, personal, novedades] = await Promise.all([api("GET", "/api/status"), api("GET", "/api/plan"), api("GET", "/api/calendar"), api("GET", "/api/inbox"), api("GET", "/api/personal"), api("GET", "/api/novedades")]);
   Object.assign(S, { status, plan, calendar, inbox, personal, novedades, settings: status.settings });
-  await Promise.all([loadNotes(), loadQueue(), loadSessions()]);
+  await Promise.all([loadNotes(), loadQueue(), loadSessions(), loadWeekly()]);
   try { const u = await api("GET", "/api/usage"); S.usage = u.usage; S.saving = u.saving || null; } catch { S.usage = null; S.saving = null; }
   applyTheme(status.settings.theme);
   if (status.closing && status.closing.pending) openClosing();
 }
 async function loadNotes() {
   try { S.notes = await api("GET", "/api/notes"); } catch { S.notes = null; }
+}
+// Repaso del viernes (el más reciente): sin repaso o con un server viejo queda null.
+async function loadWeekly() {
+  try { S.weekly = (await api("GET", "/api/weekly")).weekly || null; } catch { S.weekly = null; }
 }
 // Cola "Te necesitan" y registro de sesiones: con un server viejo (sin esos endpoints) quedan vacíos.
 async function loadQueue() {
@@ -620,6 +625,15 @@ function closingHtml() {
   if (!close) return "";
   return `<div class="lg-glass close-card" data-level="2"><p class="eyebrow brand">${esc(close)} · Cierre del día</p><p class="sm">A las ${esc(close)} te pregunto si cerramos todo: corto lo automático y apago el server hasta mañana.</p>${btn("Ver el cierre", { variant: "glass", size: "sm", icon: "power", attrs: "data-closing-open" })}</div>`;
 }
+/** Tarjeta del repaso del viernes: del viernes al lunes que propone, con su estado y el botón para verlo. */
+function weeklyHtml() {
+  const w = S.weekly;
+  if (!H.weeklyCardVisible(w, T.localDateKey())) return "";
+  const lines = H.weeklyLines(w.review);
+  return `<div class="lg-glass close-card weekly-card" data-level="2"><p class="eyebrow brand">${esc(T.shortDate(w.review.start))} al ${esc(T.shortDate(w.review.end))} · Repaso de la semana</p>
+    <ul class="weekly-lines sm">${lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
+    <p class="sm">${esc(H.weeklyStatus(w))}</p>${btn("Ver el repaso", { variant: "glass", size: "sm", icon: "calendar", attrs: "data-weekly-open" })}</div>`;
+}
 function paintDay() {
   const slot = $("#hoy-day"), body = $(".hoy-body");
   if (!slot || !body) return;
@@ -629,8 +643,8 @@ function paintDay() {
   const title = `${dname.charAt(0).toUpperCase()}${dname.slice(1)} ${+today.slice(8, 10)}`;
   const prev = $(".day-scroll", slot), top = prev ? prev.scrollTop : 0;
   const f = slot.contains(document.activeElement) ? document.activeElement : null;
-  const fk = f && [...f.attributes].find((a) => ["data-plan", "data-lead", "data-ev", "data-day-close", "data-closing-open"].includes(a.name));
-  const inner = `<div class="day-scroll">${timelineHtml()}${planHtml()}${notesHtml()}${closingHtml()}</div>`;
+  const fk = f && [...f.attributes].find((a) => ["data-plan", "data-lead", "data-ev", "data-day-close", "data-closing-open", "data-weekly-open"].includes(a.name));
+  const inner = `<div class="day-scroll">${timelineHtml()}${planHtml()}${notesHtml()}${weeklyHtml()}${closingHtml()}</div>`;
   if (wide) slot.innerHTML = `<aside class="lg-glass col-day" data-level="1" aria-labelledby="t-day"><div class="phead"><h2 class="ptitle" id="t-day">${esc(title)}</h2><span class="grow"></span><a class="lg-btn lg-btn-ghost" data-size="sm" href="#/calendario">Calendario</a></div>${inner}</aside>`;
   else if (S.hoy.dayOpen) slot.innerHTML = `<div class="day-scrim" data-day-close></div><aside class="lg-glass day-drawer" data-level="3" id="day-drawer" role="dialog" aria-modal="false" aria-labelledby="t-day"><div class="phead"><h2 class="ptitle" id="t-day">Mi día</h2><span class="xs muted">${esc(title)}</span><span class="grow"></span>${btn("Cerrar", { variant: "ghost", size: "sm", icon: "x", iconOnly: true, attrs: "data-day-close" })}</div>${inner}</aside>`;
   else slot.innerHTML = "";
@@ -871,6 +885,7 @@ async function hoyClick(e) {
   if (ss) { S.ses.sel = ss.dataset.sess; S.ses.project = "all"; S.ses.q = ""; location.hash = "#/sesiones"; return; }
   if (e.target.closest("[data-day-close]")) return toggleDay(false);
   if (e.target.closest("[data-closing-open]")) return openClosing(false);
+  if (e.target.closest("[data-weekly-open]")) return openWeekly();
   const c = e.target.closest("[data-plan]");
   if (c) {
     const [date, id] = c.dataset.plan.split("|");
@@ -2531,6 +2546,96 @@ function openClosing(test = false) {
         toast(err.message, "danger");
         load();
       }
+    }
+  });
+}
+// ---------- repaso del viernes ----------
+function weeklyDlgHtml(st) {
+  const w = st.rec, r = w.review;
+  const day = (k) => `${T.dayShort(k)} ${T.shortDate(k)}`;
+  const head = `<div class="close-head"><span class="lg-dialog-icon">${icon("calendar")}</span><div class="grow"><h2 id="dlg-t" class="lg-dialog-title" tabindex="-1">Repaso de la semana: ${esc(T.shortDate(r.start))} al ${esc(T.shortDate(r.end))}</h2>
+    <p class="lg-dialog-text">Lo armé con lo local: sesiones, PRs, reuniones y plan. Queda guardado en data/weekly/${esc(w.date)}.md.</p></div></div>`;
+  const resumen = `<div class="step"><p class="eyebrow">Resumen</p><ul class="weekly-lines sm">${H.weeklyLines(r).map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>`;
+  const sessions = r.sessions.length ? `<div class="step"><p class="eyebrow">Lo que hicieron las sesiones</p>${r.sessions.map((s) => `<div class="done-row">${icon("check")}<span><span class="handle">${esc(s.name)}</span> <span class="xs muted">${s.count === 1 ? "1 mensaje" : `${s.count} mensajes`}</span>${s.last.length ? `<span class="col xs muted">${s.last.map((t) => `<span>${esc(t)}</span>`).join("")}</span>` : ""}</span></div>`).join("")}</div>` : "";
+  const prs = r.prs.prs.length ? `<div class="step"><p class="eyebrow">PRs mergeados</p><ul class="weekly-lines sm">${r.prs.prs.map((p) => `<li><a href="${esc(p.url)}" target="_blank" rel="noopener">PR ${p.number}</a>: ${esc(p.title)}${p.repo ? ` <span class="muted">(${esc(p.repo)})</span>` : ""}</li>`).join("")}</ul></div>` : "";
+  const pend = r.plan.pending.length ? `<div class="step"><p class="eyebrow">Plan pendiente</p><ul class="weekly-lines sm">${r.plan.pending.map((i) => `<li><span class="muted">${esc(day(i.date))}${i.time ? ` ${esc(i.time)}` : ""}:</span> ${esc(i.text)}</li>`).join("")}</ul></div>` : "";
+  const dis = st.busy ? " disabled" : "";
+  let monday;
+  if (st.edits.length) {
+    monday = `<p class="xs muted">Cambiá la hora o el texto, o quitá lo que no va. Aceptar lo suma al plan del lunes ${esc(T.shortDate(w.monday))}.</p>${st.edits.map((e, i) => `<div class="weekly-item"${e.removed ? " data-removed" : ""}>
+      <input class="lg-input mono" type="text" inputmode="numeric" autocomplete="off" placeholder="HH:MM" aria-label="Hora del ítem ${i + 1}" data-w-time="${i}" value="${esc(e.time)}"${e.removed ? " disabled" : ""}>
+      <input class="lg-input" type="text" autocomplete="off" aria-label="Texto del ítem ${i + 1}" data-w-text="${i}" value="${esc(e.text)}"${e.removed ? " disabled" : ""}>
+      ${btn(e.removed ? "Volver a sumar" : "Quitar", { variant: "ghost", size: "sm", icon: e.removed ? "plus" : "trash", iconOnly: true, attrs: `data-w-remove="${i}" aria-pressed="${e.removed}"` })}</div>`).join("")}`;
+  } else {
+    const d = w.decision;
+    const acts = d && d.status === "accepted" ? `<ul class="weekly-lines sm">${(d.actions || []).map((a) => `<li${a.undone ? ' class="muted"' : ""}>${a.time ? `<span class="mono">${esc(a.time)}</span> ` : ""}${esc(a.text)}${a.ok ? "" : ` <span class="muted">(no pude: ${esc(a.error || "error")})</span>`}</li>`).join("")}</ul>` : "";
+    monday = `<p class="sm">${esc(H.weeklyStatus(w))}</p>${acts}`;
+  }
+  const summary = w.proposal && w.proposal.summary && st.edits.length ? `<p class="sm">${esc(w.proposal.summary)}</p>` : "";
+  const n = H.weeklyAcceptItems(st.edits).length;
+  const buttons = st.edits.length
+    ? `${btn("Descartar", { variant: "ghost", attrs: `data-a="discard"${dis}` })}<span class="grow"></span>${btn(n ? `Sumar ${n} al lunes` : "Nada para sumar", { variant: "primary", icon: "check", busy: st.busy, attrs: `data-a="accept"${st.busy || !n ? " disabled" : ""}` })}`
+    : `${H.weeklyCanUndo(w) ? btn("Deshacer", { variant: "ghost", icon: "refresh", attrs: `data-a="undo"${dis}` }) : ""}<span class="grow"></span>${btn("Cerrar", { variant: "glass", attrs: 'data-a="cancel"' })}`;
+  return `${head}${resumen}${sessions}${prs}${pend}
+    <div class="step"><p class="eyebrow">Plan del lunes ${esc(T.shortDate(w.monday))}</p>${summary}${monday}</div>
+    <hr class="divider"><div class="lg-dialog-actions">${buttons}</div>`;
+}
+function openWeekly() {
+  if (!S.weekly || S.weeklyOpen) return;
+  S.weeklyOpen = true;
+  const st = { rec: S.weekly, edits: H.weeklyEdits(S.weekly), busy: false };
+  const d = openDialog({ title: "Repaso de la semana", icon: "calendar", onClose: () => { S.weeklyOpen = false; } });
+  const box = $(".lg-dialog", d.el);
+  box.dataset.close = "";
+  const paint = (focus) => {
+    const top = box.scrollTop;
+    box.innerHTML = weeklyDlgHtml(st);
+    box.scrollTop = top;
+    const el = $(focus || "#dlg-t", box);
+    if (el) el.focus();
+  };
+  paint();
+  const done = (rec) => {
+    S.weekly = rec; st.rec = rec; st.edits = H.weeklyEdits(rec); st.busy = false;
+    paint('[data-a="undo"], [data-a="cancel"]');
+    paintDay();
+  };
+  box.addEventListener("input", (e) => {
+    const t = e.target.closest("[data-w-time], [data-w-text]");
+    if (!t) return;
+    const i = Number(t.dataset.wTime ?? t.dataset.wText);
+    if (!st.edits[i]) return;
+    st.edits[i][t.dataset.wTime !== undefined ? "time" : "text"] = t.value;
+    const acc = $('[data-a="accept"]', box);
+    if (acc) { const n = H.weeklyAcceptItems(st.edits).length; acc.disabled = !n; const l = $("span", acc) || acc; l.textContent = n ? `Sumar ${n} al lunes` : "Nada para sumar"; }
+  });
+  box.addEventListener("click", async (e) => {
+    const rm = e.target.closest("[data-w-remove]");
+    if (rm) { const i = Number(rm.dataset.wRemove); st.edits[i].removed = !st.edits[i].removed; paint(`[data-w-remove="${i}"]`); return; }
+    const b = e.target.closest("[data-a]");
+    if (!b || b.disabled) return;
+    const a = b.dataset.a;
+    if (a === "cancel") { d.close(); return; }
+    const date = encodeURIComponent(st.rec.date);
+    st.busy = true; paint(`[data-a="${a}"]`);
+    try {
+      if (a === "accept") {
+        const r = await api("POST", `/api/weekly/${date}/accept`, { items: H.weeklyAcceptItems(st.edits) });
+        done(r.weekly);
+        toast(H.weeklyStatus(r.weekly), "success");
+      } else if (a === "discard") {
+        const r = await api("POST", `/api/weekly/${date}/discard`);
+        done(r.weekly);
+        toast("Descarté la propuesta del lunes.");
+      } else if (a === "undo") {
+        const r = await api("POST", `/api/weekly/${date}/undo`);
+        done(r.weekly);
+        toast(`${r.summary}.`, "success");
+      }
+    } catch (err) {
+      st.busy = false; paint();
+      toast(err.message, "danger");
+      loadWeekly().then(() => { if (S.weekly && S.weekly.date === st.rec.date) { st.rec = S.weekly; st.edits = st.edits.length && !S.weekly.decision ? st.edits : H.weeklyEdits(S.weekly); paint(); } paintDay(); });
     }
   });
 }
