@@ -54,6 +54,13 @@ test("routeMessage: una despedida con un pedido NO es despedida", () => {
   }
 });
 
+test("routeMessage: reservar foco y proponer horarios son consulta rápida con lo que se entendió (4.3)", () => {
+  assert.deepEqual(routeMessage("Reservame foco a la tarde"), { kind: "quick", command: "foco", args: { personal: false, period: "tarde", dayOffset: 0, minutes: 60 } });
+  assert.deepEqual(routeMessage("  bloqueame foco personal mañana "), { kind: "quick", command: "foco", args: { personal: true, period: "dia", dayOffset: 1, minutes: 60 } });
+  assert.deepEqual(routeMessage("Proponele a Ana Gomez tres horarios"), { kind: "quick", command: "horarios", args: { name: "Ana Gomez", minutes: 30 } });
+  for (const t of ["qué es el modo foco", "contame del foco", "/foco", "tres horarios"]) assert.deepEqual(routeMessage(t), { kind: "chat" }, t);
+});
+
 test("normalizeFarewell: minúsculas, sin acentos, espacios colapsados, sin puntuación final", () => {
   assert.equal(normalizeFarewell("  ¡Hasta   MAÑANA!!  "), "hasta manana");
   assert.equal(normalizeFarewell("Buenas noches..."), "buenas noches");

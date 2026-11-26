@@ -34,7 +34,9 @@ import { diffCalendars } from "./lib/caldiff.mjs";
 import { runFullRead } from "./lib/fullread.mjs";
 import { UiaWatcher, logRaw } from "./lib/uiawatch.mjs";
 import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad, usageAlert, queueNotice, debriefNotice, debriefResultNotice, prepWithBrief } from "./lib/widget.mjs";
-import { gateNotice, flushFocus } from "./lib/focus.mjs";
+import { gateNotice, flushFocus, focusEvents } from "./lib/focus.mjs";
+import { focusTurn, proposeTurn } from "./lib/slots.mjs";
+import { readPeople } from "./lib/people.mjs";
 import { ensureBrief, getBrief, readBriefs, briefLines } from "./lib/brief.mjs";
 import { debriefDue, runDebrief, undoDebrief } from "./lib/debrief.mjs";
 import { summaryFields, summaryOf, updateDigest, digestFor } from "./lib/summary.mjs";
@@ -247,13 +249,14 @@ function sendWidget(notice) {
 /**
  * Modo foco (2.4, lib/focus.mjs): durante una reunión del calendario lo que no es urgente espera en
  * data/state.json y sale junto al terminar. En cadena para que los avisos salgan en el orden en que llegaron.
+ * Un bloque personal con focus: true (4.3) cuenta como reunión.
  */
 let widgetChain = Promise.resolve();
 function notifyWidget(notice) {
   if (!notice) return;
   widgetChain = widgetChain.then(async () => {
-    const [settings, cal] = await Promise.all([getSettings(), readJson("calendar.json")]);
-    for (const n of await gateNotice(notice, { settings, events: cal && cal.events, now: new Date() })) sendWidget(n);
+    const [settings, cal, personal] = await Promise.all([getSettings(), readJson("calendar.json"), readPersonal()]);
+    for (const n of await gateNotice(notice, { settings, events: focusEvents(cal && cal.events, personal), now: new Date() })) sendWidget(n);
   }).catch((e) => { console.error("modo foco:", e); sendWidget(notice); });
 }
 
@@ -263,9 +266,10 @@ function notifyWidget(notice) {
  */
 function focusTick(now, settings) {
   widgetChain = widgetChain.then(async () => {
-    const cal = await readJson("calendar.json");
+    const [cal, personal] = await Promise.all([readJson("calendar.json"), readPersonal()]);
     const events = (cal && cal.events) || [];
-    const sum = await flushFocus({ settings, events, now });
+    const sum = await flushFocus({ settings, events: focusEvents(events, personal), now });
+    // El "¿Cómo salió?" es solo de las reuniones de Outlook, no de los bloques de foco personales.
     const ask = await debriefCheck(now, settings, events);
     sendWidget(ask ? debriefNotice(ask, sum) : sum);
   }).catch((e) => console.error("modo foco:", e));
@@ -564,6 +568,16 @@ async function estadoData(now) {
   };
 }
 
+/** Reservar foco y proponer horarios (4.3, lib/slots.mjs): pedidos del usuario, en primer plano. */
+async function slotsAnswer(route, settings, now) {
+  if (route.command === "horarios") return proposeTurn({ args: route.args, now, settings, people: await readPeople() });
+  const [cal, personal] = await Promise.all([readJson("calendar.json"), readPersonal()]);
+  return focusTurn({
+    args: route.args, now, settings, events: (cal && cal.events) || [], personal,
+    apply: (a) => applyAction(a, { by: "asistente" }),
+  });
+}
+
 async function quickAnswer(command, settings, now) {
   if (command === "teams") {
     const data = teamsQuickPrompt(await readJson("novedades.json"), now);
@@ -592,6 +606,16 @@ async function localTurn(route, { convId, text, send }) {
     msg.local = true; msg.content = farewellText(now);
   } else if (route.command === "receta") {
     msg.local = true; msg.content = route.reply;
+  } else if (route.command === "foco" || route.command === "horarios") {
+    const r = await slotsAnswer(route, await getSettings(), now);
+    msg.quick = true; msg.cost = r.cost; msg.usage = r.usage;
+    if (r.ok) { msg.content = r.text; pending = quickPendingItem(route.command, r.text); }
+    else { msg.status = "error"; msg.error = r.text; }
+    // El bloque personal guardado va con Deshacer, como las acciones del chat.
+    if (r.actions && r.actions.length) {
+      msg.actions = r.actions.map((a) => ({ id: randomUUID().slice(0, 8), ...a }));
+      broadcast({ type: "personal" });
+    }
   } else {
     const r = await quickAnswer(route.command, await getSettings(), now);
     msg.quick = true; msg.cost = r.cost; msg.usage = r.usage;

@@ -22,6 +22,12 @@ test("debriefDue: pregunta por la que terminó recién, una sola vez", () => {
   assert.deepEqual(D.debriefDue([A, B], ["a", "b"], NOW), { event: null, ended: [] });
 });
 
+test("debriefDue: un bloque de foco no pregunta ¿Cómo salió?", () => {
+  const F = ev("f", "2026-11-18T14:30:00Z", "2026-11-18T15:30:00Z", { subject: "Foco" });
+  assert.deepEqual(D.debriefDue([F], [], NOW), { event: null, ended: [] });
+  assert.equal(D.debriefDue([A, F], [], NOW).event.id, "a", "la reunión real sí");
+});
+
 test("debriefDue: ni canceladas, ni de día completo, ni las viejas, ni durante otra reunión", () => {
   assert.equal(D.debriefDue([{ ...B, isCancelled: true }], [], NOW).event, null);
   assert.equal(D.debriefDue([{ ...B, isAllDay: true }], [], NOW).event, null);

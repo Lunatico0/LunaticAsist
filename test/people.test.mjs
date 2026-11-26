@@ -68,3 +68,14 @@ test("el sync de menciones guarda en people.json los mails que trajo", async () 
   const inbox = JSON.parse(readFileSync(path.join(DATA, "inbox.json"), "utf8"));
   assert.equal(inbox.items.find((i) => i.id === "teams-2").email, "beto@acme.example", "el conocido sale de people.json");
 });
+
+test("findPerson: clave exacta o un solo nombre que coincide por prefijos; varios, ambiguo; nada, null (nunca inventa un mail)", () => {
+  const doc = { version: 1, people: { "ana gomez": "ana@acme.example", "ana lopez": "al@acme.example", "bruno diaz": "bruno@acme.example" } };
+  assert.deepEqual(P.findPerson(doc, "Ána Gómez"), { key: "ana gomez", email: "ana@acme.example" });
+  assert.deepEqual(P.findPerson(doc, "Bruno"), { key: "bruno diaz", email: "bruno@acme.example" });
+  assert.deepEqual(P.findPerson(doc, "bru di"), { key: "bruno diaz", email: "bruno@acme.example" });
+  assert.deepEqual(P.findPerson(doc, "Ana"), { ambiguous: ["ana gomez", "ana lopez"] });
+  assert.equal(P.findPerson(doc, "Zoe Ruiz"), null);
+  assert.equal(P.findPerson(doc, ""), null);
+  assert.equal(P.findPerson(null, "Ana"), null);
+});

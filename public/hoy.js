@@ -136,6 +136,38 @@ export function outlookComposeLink(email, subject, body = "") {
   return `https://outlook.office.com/mail/deeplink/compose?to=${q(email.trim())}&subject=${q(replySubject(subject))}&body=${q(body)}`;
 }
 
+// ----- 4.3: reservar foco -----
+/** Asunto de los bloques de foco. Un evento de Outlook con este asunto también lleva el chip Foco. */
+export const FOCUS_SUBJECT = "Foco";
+
+/** ¿Es un bloque de foco? El personal con focus: true o el de Outlook que se reservó con el link (asunto Foco). */
+export function isFocusEvent(e) {
+  if (!e) return false;
+  return e.focus === true || oneLine(e.subject).toLowerCase() === FOCUS_SUBJECT.toLowerCase();
+}
+
+const utcSeconds = (v) => {
+  const t = Date.parse(String(v ?? ""));
+  return Number.isFinite(t) ? new Date(t).toISOString().replace(/\.\d{3}Z$/, "Z") : null;
+};
+
+/** Para usar un link dentro de [texto](url): encodea lo que encodeURIComponent deja y corta el markdown. */
+export function mdUrl(url) {
+  if (url == null) return null;
+  return String(url).replace(/[()*' ]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"));
+}
+
+/**
+ * Link de Outlook web que abre un evento nuevo con asunto, inicio, fin (UTC) y cuerpo cargados
+ * (no lo guarda: lo guarda el usuario). Con fechas inválidas o fin antes del inicio: null.
+ */
+export function outlookEventLink({ subject = FOCUS_SUBJECT, start, end, body = "" } = {}) {
+  const s = utcSeconds(start), e = utcSeconds(end);
+  if (!s || !e || Date.parse(e) <= Date.parse(s)) return null;
+  const q = (v) => encodeURIComponent(String(v ?? ""));
+  return mdUrl(`https://outlook.office.com/calendar/0/deeplink/compose?subject=${q(subject)}&startdt=${q(s)}&enddt=${q(e)}&body=${q(body)}`);
+}
+
 /**
  * Cómo se responde un mensaje del inbox. mode "chat": 1:1 con mail, abre el chat con el borrador.
  * mode "copy": grupo, canal, sin mail o sin saber el tipo (el link no acepta mensaje): copia el

@@ -351,6 +351,10 @@ button.tl:hover .tl-title { color: var(--brand-ink); }
 .cal-pill { display: block; font-size: 13px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
 .cal-pill .mono { color: var(--brand-ink); font-size: 12px; margin-right: 4px; }
 .cal-pill[data-kind="personal"] .mono { color: var(--info); }
+/* Bloque de foco (4.3): borde de marca a la izquierda; el chip Foco va en la línea de tiempo y el detalle. */
+.cal-ev[data-focus] { border-left: 3px solid var(--brand); }
+.cal-pill[data-focus] { box-shadow: inset 2px 0 0 var(--brand); padding-left: 4px; }
+.tl-title .lg-chip { vertical-align: middle; margin-left: 4px; }
 .cal-more { font-size: 13px; color: var(--ink-muted); }
 .dots { display: none; gap: 3px; flex-wrap: wrap; }
 .dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--brand-ink); }

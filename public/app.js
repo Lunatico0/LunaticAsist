@@ -427,7 +427,7 @@ async function loadAgents() {
 // y #hoy-day (Mi día: columna en ancho, panel en angosto). Así un aviso nuevo no tira el chat.
 const SRC_LABEL = { teams: "Teams", outlook: "Outlook", asistente: "Asistente" };
 function todayEvents() {
-  const own = ((S.personal && S.personal.events) || []).map((e) => ({ id: e.id, subject: e.title, start: e.start, end: e.end, isAllDay: false, kind: "personal", notes: e.notes || "" }));
+  const own = ((S.personal && S.personal.events) || []).map((e) => ({ id: e.id, subject: e.title, start: e.start, end: e.end, isAllDay: false, kind: "personal", notes: e.notes || "", focus: e.focus === true }));
   return T.groupEventsByDay([...((S.calendar && S.calendar.events) || []), ...own]).get(T.localDateKey()) || [];
 }
 function fullState(n) {
@@ -582,12 +582,12 @@ function timelineHtml() {
   const now = new Date();
   const evs = todayEvents().map((e) => {
     const own = e.kind === "personal";
-    return { id: e.id, kind: own ? "personal" : "outlook", allDay: Boolean(e.isAllDay), time: e.isAllDay ? "Día" : T.localTime(new Date(e.start)), startMs: Date.parse(e.start), endMs: Date.parse(e.end), title: e.subject, meta: own ? e.notes || "Calendario personal" : (e.organizer && e.organizer.name) || "" };
+    return { id: e.id, kind: own ? "personal" : "outlook", allDay: Boolean(e.isAllDay), time: e.isAllDay ? "Día" : T.localTime(new Date(e.start)), startMs: Date.parse(e.start), endMs: Date.parse(e.end), title: e.subject, focus: H.isFocusEvent(e), meta: own ? e.notes || "Calendario personal" : (e.organizer && e.organizer.name) || "" };
   });
   const rows = H.timelineRows(evs, { nowMs: now.getTime(), nowHHMM: T.localTime(now), closeTime: S.settings && S.settings.closeTime });
   const st = (r) => (r.current ? "current" : r.next ? "next" : r.past ? "past" : "later");
   const html = rows.map((r) => {
-    const inner = `<span class="mono xs tl-time">${esc(r.time)}</span><span class="tl-rail" aria-hidden="true"><span class="tl-dot"></span></span><span class="tl-main"><span class="sm tl-title">${esc(r.title)}${r.current ? ' <span class="sr-only">(ahora)</span>' : ""}</span>${r.meta ? `<span class="xs muted">${esc(r.meta)}</span>` : ""}</span>`;
+    const inner = `<span class="mono xs tl-time">${esc(r.time)}</span><span class="tl-rail" aria-hidden="true"><span class="tl-dot"></span></span><span class="tl-main"><span class="sm tl-title">${esc(r.title)}${r.focus ? ` ${chip("brand", "Foco", { icon: "moon" })}` : ""}${r.current ? ' <span class="sr-only">(ahora)</span>' : ""}</span>${r.meta ? `<span class="xs muted">${esc(r.meta)}</span>` : ""}</span>`;
     return r.kind === "closing" ? `<div class="tl" data-state="${st(r)}" data-kind="closing">${inner}</div>`
       : `<button type="button" class="tl" data-state="${st(r)}" data-kind="${r.kind}" data-ev="${esc(r.id)}">${inner}</button>`;
   }).join("");
@@ -934,7 +934,7 @@ function layers() {
 function allEvents() {
   const L = layers();
   const out = L.outlook ? ((S.calendar && S.calendar.events) || []) : [];
-  const own = L.personal ? ((S.personal && S.personal.events) || []).map((e) => ({ id: e.id, subject: e.title, start: e.start, end: e.end, isAllDay: false, kind: "personal", notes: e.notes || "" })) : [];
+  const own = L.personal ? ((S.personal && S.personal.events) || []).map((e) => ({ id: e.id, subject: e.title, start: e.start, end: e.end, isAllDay: false, kind: "personal", notes: e.notes || "", focus: e.focus === true })) : [];
   return [...out, ...own];
 }
 function layoutDay(evs) {
@@ -962,7 +962,7 @@ function weekGrid(days) {
       const eMin = T.localDateKey(new Date(e.end)) > k ? 24 * 60 : minsOf(e.end);
       const w = 100 / nc, dur = eMin - sMin;
       const kind = e.kind === "personal" ? "personal" : "outlook";
-      return `<button type="button" class="cal-ev" data-kind="${kind}" data-ev="${esc(e.id)}" aria-pressed="${e.id === S.cal.sel}" style="--s:${(sMin / 60).toFixed(4)};--d:${(dur / 60).toFixed(4)};left:calc(${col * w}% + 3px);width:calc(${w}% - 6px);--i:${n++}"${Date.parse(e.end) < now ? " data-past" : ""}${dur >= 50 ? " data-tall" : ""} title="${esc(e.subject)} (${esc(evRange(e))})${kind === "personal" ? " · personal" : ""}">
+      return `<button type="button" class="cal-ev" data-kind="${kind}" data-ev="${esc(e.id)}" aria-pressed="${e.id === S.cal.sel}" style="--s:${(sMin / 60).toFixed(4)};--d:${(dur / 60).toFixed(4)};left:calc(${col * w}% + 3px);width:calc(${w}% - 6px);--i:${n++}"${Date.parse(e.end) < now ? " data-past" : ""}${dur >= 50 ? " data-tall" : ""} ${H.isFocusEvent(e) ? " data-focus" : ""} title="${esc(e.subject)} (${esc(evRange(e))})${kind === "personal" ? " · personal" : ""}${H.isFocusEvent(e) ? " · foco" : ""}">
         <span class="t">${esc(dur >= 50 ? evRange(e) : T.localTime(new Date(e.start)))}</span><span class="s">${esc(e.subject)}</span></button>`;
     }).join("");
     const nowLine = k === today ? `<div class="cal-now" aria-hidden="true"><span class="cal-now-label">${T.localTime()}</span></div>` : "";
@@ -982,7 +982,7 @@ function monthGrid(anchor) {
     const evs = byDay.get(k) || [];
     return `<button type="button" class="cal-cell" data-day="${k}"${k.slice(0, 7) !== month ? " data-out" : ""}${k === today ? " data-today" : ""} aria-label="${esc(T.longDate(k))}, ${evs.length} eventos">
       <span class="num">${+k.slice(8, 10)}</span>
-      ${evs.slice(0, 3).map((e) => `<span class="cal-pill" data-kind="${e.kind === "personal" ? "personal" : "outlook"}"><span class="mono">${e.isAllDay ? "día" : esc(T.localTime(new Date(e.start)))}</span>${esc(e.subject)}</span>`).join("")}
+      ${evs.slice(0, 3).map((e) => `<span class="cal-pill" data-kind="${e.kind === "personal" ? "personal" : "outlook"}"${H.isFocusEvent(e) ? " data-focus" : ""}><span class="mono">${e.isAllDay ? "día" : esc(T.localTime(new Date(e.start)))}</span>${esc(e.subject)}</span>`).join("")}
       ${evs.length > 3 ? `<span class="cal-more">+${evs.length - 3} más</span>` : ""}
       <span class="dots">${evs.slice(0, 6).map((e) => `<i data-kind="${e.kind === "personal" ? "personal" : "outlook"}"></i>`).join("")}</span></button>`;
   }).join("")}</div>`;
@@ -1152,7 +1152,7 @@ function evPopHtml(e) {
     ? `${btn("Editar", { variant: "glass", size: "sm", attrs: "data-pop-edit" })}${btn("Eliminar", { variant: "danger", size: "sm", attrs: "data-pop-del" })}`
     : `${e.teamsUrl ? link(e.teamsUrl, "primary", "video", "Unirme en Teams") : ""}${e.webLink ? link(e.webLink, "glass", "external", "Abrir en Outlook") : ""}`;
   return `<div class="lg-glass ev-pop" data-level="3" role="dialog" aria-labelledby="ev-pop-t" tabindex="-1">
-    <div class="row ev-pop-head"><div class="col ev-pop-ttl">${personal ? `<span>${chip("info", "Personal", { icon: "user" })}</span>` : ""}${e.isCancelled ? `<span>${chip("danger", "Cancelada")}</span>` : ""}<p class="ev-pop-title" id="ev-pop-t">${esc(e.subject)}</p><p class="sm muted">${esc(when)}</p></div>${btn("Cerrar", { variant: "ghost", size: "sm", icon: "x", iconOnly: true, attrs: "data-pop-close" })}</div>
+    <div class="row ev-pop-head"><div class="col ev-pop-ttl">${personal ? `<span>${chip("info", "Personal", { icon: "user" })}</span>` : ""}${H.isFocusEvent(e) ? `<span>${chip("brand", "Foco", { icon: "moon" })}</span>` : ""}${e.isCancelled ? `<span>${chip("danger", "Cancelada")}</span>` : ""}<p class="ev-pop-title" id="ev-pop-t">${esc(e.subject)}</p><p class="sm muted">${esc(when)}</p></div>${btn("Cerrar", { variant: "ghost", size: "sm", icon: "x", iconOnly: true, attrs: "data-pop-close" })}</div>
     ${dl}${H.canPrep(e) ? prepBlock(e) : ""}${personal ? "" : briefBlock(e)}${personal && e.notes ? `<p class="sm ev-pop-notes">${esc(e.notes)}</p>` : ""}${personal ? '<p class="xs muted">Solo en tu calendario personal: nunca se sube a Outlook.</p>' : ""}
     <div class="actions">${actions}${btn("Preguntarle al asistente", { variant: "ghost", size: "sm", icon: "chat", attrs: "data-pop-ask" })}</div></div>`;
 }

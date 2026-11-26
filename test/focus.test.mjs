@@ -154,3 +154,27 @@ process.stdout.write(JSON.stringify(s));`;
 });
 
 test.after(() => { try { rmSync(process.env.ASISTENTE_DATA, { recursive: true, force: true }); } catch { /* en uso */ } });
+
+// ----- 4.3: un bloque personal de foco cuenta como reunión -----
+test("focusEvents: el calendario de Outlook más los bloques personales con focus: true, nada más", async () => {
+  const { focusEvents } = await import("../lib/focus.mjs");
+  const personal = { version: 1, events: [
+    { id: "pe-f", title: "Foco", start: "2026-11-26T15:00:00Z", end: "2026-11-26T16:00:00Z", notes: "", focus: true },
+    { id: "pe-g", title: "Gimnasio", start: "2026-11-26T15:00:00Z", end: "2026-11-26T16:00:00Z", notes: "" },
+  ] };
+  const evs = focusEvents([UX], personal);
+  assert.deepEqual(evs.map((e) => e.id), ["ev-ux", "pe-f"]);
+  assert.deepEqual(focusEvents(null, null), []);
+  assert.deepEqual(focusEvents(undefined, personal).map((e) => e.id), ["pe-f"]);
+});
+
+test("gateNotice y flushFocus: durante un bloque personal de foco el aviso espera y sale al terminar", async () => {
+  const { focusEvents } = await import("../lib/focus.mjs");
+  await resetState();
+  const personal = { version: 1, events: [{ id: "pe-f", title: "Foco", start: "2026-11-26T15:00:00Z", end: "2026-11-26T16:00:00Z", notes: "", focus: true }] };
+  const events = focusEvents([], personal);
+  assert.deepEqual(await gateNotice(groupMsg, { settings: S(), events, now: NOW }), [], "espera");
+  assert.equal((await getState()).focusHeld.eventId, "pe-f");
+  const sum = await flushFocus({ settings: S(), events, now: new Date("2026-11-26T16:01:00Z") });
+  assert.equal(sum.title, "Mientras estabas en Foco: 1 aviso");
+});

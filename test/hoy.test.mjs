@@ -294,3 +294,34 @@ test("buildQueue: un seguimiento vencido es una tarjeta propia", () => {
   assert.equal(c.icon, "clock");
   assert.equal(c.title, "Sin respuesta de Beto");
 });
+
+// ----- 4.3: reservar foco -----
+test("outlookEventLink: compose del calendario de Outlook web con asunto, inicio y fin en UTC y el cuerpo", () => {
+  const url = H.outlookEventLink({ subject: "Foco (tarde)", start: "2026-11-26T18:00:00.000Z", end: "2026-11-26T19:00:00Z", body: "Reservado por el asistente." });
+  const u = new URL(url);
+  assert.equal(u.origin + u.pathname, "https://outlook.office.com/calendar/0/deeplink/compose");
+  assert.equal(u.searchParams.get("subject"), "Foco (tarde)");
+  assert.equal(u.searchParams.get("startdt"), "2026-11-26T18:00:00Z");
+  assert.equal(u.searchParams.get("enddt"), "2026-11-26T19:00:00Z");
+  assert.equal(u.searchParams.get("body"), "Reservado por el asistente.");
+  assert.doesNotMatch(url, /[()*']/, "sin parentesis crudos: el link de markdown no se corta");
+  assert.equal(H.outlookEventLink({ subject: "Foco", start: "mañana", end: "2026-11-26T19:00:00Z" }), null);
+  assert.equal(H.outlookEventLink({ subject: "Foco", start: "2026-11-26T19:00:00Z", end: "2026-11-26T18:00:00Z" }), null);
+});
+
+test("mdUrl: deja un link apto para [texto](url) aunque traiga parentesis, asteriscos o comillas", () => {
+  const url = H.teamsChatLink("ana@acme.example", "Hola (hora Argentina) *ya* l'hora");
+  const safe = H.mdUrl(url);
+  assert.doesNotMatch(safe, /[()*' ]/);
+  assert.equal(new URL(safe).searchParams.get("message"), "Hola (hora Argentina) *ya* l'hora");
+  assert.equal(H.mdUrl(null), null);
+});
+
+test("isFocusEvent: el bloque personal con focus: true o el evento de Outlook con asunto Foco", () => {
+  assert.equal(H.isFocusEvent({ subject: "Gimnasio", focus: true }), true);
+  assert.equal(H.isFocusEvent({ subject: "Foco" }), true);
+  assert.equal(H.isFocusEvent({ subject: " foco " }), true);
+  assert.equal(H.isFocusEvent({ subject: "Foco del sprint" }), false);
+  assert.equal(H.isFocusEvent({ subject: "UX Meet" }), false);
+  assert.equal(H.isFocusEvent(null), false);
+});
