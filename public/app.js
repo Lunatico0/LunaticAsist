@@ -467,15 +467,16 @@ function cardBody(c, em) {
     const it = c.item, id = esc(it.id);
     const r = H.inboxReply(it);
     const orig = (label) => (r.link ? `<a class="lg-btn lg-btn-ghost" data-size="sm" href="${esc(r.link)}" target="_blank" rel="noopener noreferrer">${icon("external")}<span>${label}</span></a>` : "");
+    const app = it.source === "outlook" ? "Outlook" : "Teams";
     const follow = btn("Avisame si no contesta", { variant: "glass", size: "sm", icon: "clock", attrs: `data-inbox-follow="${id}"` });
-    if (r.mode === "none") return `${quote}<div class="actions">${p("Marcar respondido", `data-inbox="${id}"`, "check")}${follow}${orig("Abrir en Teams")}</div>`;
+    if (r.mode === "none") return `${quote}<div class="actions">${p("Marcar respondido", `data-inbox="${id}"`, "check")}${follow}${orig(`Abrir en ${app}`)}</div>`;
     const draft = `<span class="xs muted row draft-label">${icon("sparkle", 14)}Borrador del asistente</span><p class="reply">${esc(r.copy || c.draft)}</p>`;
     if (S.hoy.asked.has(it.id)) {
       return `${quote}${draft}<p class="sm strong" role="status">¿Lo mandaste?</p>
       <div class="actions">${p("Sí, lo mandé", `data-inbox="${id}"`, "check")}${follow}${btn("Todavía no", { variant: "ghost", size: "sm", attrs: `data-reply-undo="${id}"` })}</div>`;
     }
     return `${quote}${draft}
-      <div class="actions">${p(r.label, `data-reply="${id}"`, r.mode === "chat" ? "external" : "copy")}${btn("Marcar respondido", { variant: "glass", size: "sm", attrs: `data-inbox="${id}"` })}${r.mode === "chat" ? orig("Ver el mensaje original") : ""}</div>`;
+      <div class="actions">${p(r.label, `data-reply="${id}"`, r.mode === "chat" || r.mode === "mail" ? "external" : "copy")}${btn("Marcar respondido", { variant: "glass", size: "sm", attrs: `data-inbox="${id}"` })}${r.mode === "chat" ? orig("Ver el mensaje original") : r.mode === "mail" ? orig("Ver el mail original") : ""}</div>`;
   }
   if (c.src === "nov") {
     const n = c.item, isCal = n.source === "calendario";
@@ -740,15 +741,18 @@ async function hoyClick(e) {
   }
   const rp = e.target.closest("[data-reply]");
   if (rp) {
-    // 2.1: nada se manda solo. Abre Teams con el borrador (1:1 con mail) o lo copia y abre el original;
-    // después la tarjeta pregunta "¿Lo mandaste?".
+    // 2.1 y 2.2: nada se manda solo. Abre Teams (1:1 con mail) u Outlook (mail nuevo con el borrador,
+    // que además se copia) o copia el borrador y abre el original; después la tarjeta pregunta "¿Lo mandaste?".
     const id = rp.dataset.reply;
     const it = S.inbox.items.find((x) => x.id === id);
     if (!it) return;
     const r = H.inboxReply(it);
     if (r.copy) await copy(r.copy);
     if (r.url) window.open(r.url, "_blank", "noopener");
-    toast(r.mode === "chat" ? "Abrí Teams con el borrador: revisalo y mandalo vos" : r.url ? "Borrador copiado: pegalo en Teams" : "Borrador copiado");
+    const app = it.source === "outlook" ? "Outlook" : "Teams";
+    toast(r.mode === "chat" ? "Abrí Teams con el borrador: revisalo y mandalo vos"
+      : r.mode === "mail" ? "Abrí Outlook con el borrador (también lo copié): revisalo y mandalo vos"
+      : r.url ? `Borrador copiado: pegalo en ${app}` : "Borrador copiado");
     S.hoy.asked.add(id);
     paintLeft();
     return;
@@ -1016,7 +1020,8 @@ async function startSync(kind) {
   try {
     await api("POST", `/api/sync/${kind}`);
     if (S.status) S.status.jobs[kind].running = true;
-    toast(kind === "calendar" ? "Sincronizando el calendario. Tarda uno o dos minutos." : "Buscando menciones en Teams. Tarda unos minutos.", "info");
+    const msg = { calendar: "Sincronizando el calendario. Tarda uno o dos minutos.", inbox: "Buscando menciones en Teams. Tarda unos minutos.", mail: "Buscando mails de Outlook. Tarda unos minutos." };
+    toast(msg[kind] || "Sincronizando. Tarda unos minutos.", "info");
     render();
   } catch (err) { toast(err.message, "danger"); }
 }
@@ -2129,7 +2134,7 @@ const AJ_BODY = {
     const st = S.status || {};
     const jobRow = (k, label, when) => {
       const j = (st.jobs && st.jobs[k]) || {}, r = j.lastResult;
-      const last = j.running ? "Sincronizando ahora" : r ? (r.ok ? `Bien ${relTime(r.at)}${r.count != null ? `, ${r.count} ${k === "calendar" ? (r.count === 1 ? "evento" : "eventos") : (r.count === 1 ? "mención" : "menciones")}` : ""}` : `Falló ${relTime(r.at)}: ${esc(r.error)}`) : "Nunca";
+      const last = j.running ? "Sincronizando ahora" : r ? (r.ok ? `Bien ${relTime(r.at)}${r.count != null ? `, ${r.count} ${({ calendar: ["evento", "eventos"], mail: ["mail", "mails"] }[k] || ["mención", "menciones"])[r.count === 1 ? 0 : 1]}` : ""}` : `Falló ${relTime(r.at)}: ${esc(r.error)}`) : "Nunca";
       return `<div class="sync"><div><p class="strong">${label}</p><p class="help">${last}. ${when}</p></div>${btn(j.running ? "Sincronizando" : "Sincronizar", { variant: "glass", size: "sm", icon: "refresh", busy: j.running, attrs: `data-sync="${k}"` })}</div>`;
     };
     const w = (S.novedades && S.novedades.watcher) || {};
@@ -2138,6 +2143,7 @@ const AJ_BODY = {
       <div class="col">
         ${jobRow("calendar", "Calendario", "Una vez por día y cuando llega un aviso de una reunión.")}
         ${jobRow("inbox", "Menciones en Teams", "Una vez por día, desde las 08:00.")}
+        ${jobRow("mail", "Mails de Outlook", "A la mañana y cada 2 horas hasta el cierre (cada 4 en modo ahorro).")}
         <div class="sync"><div><p class="strong">Vigía de notificaciones</p><p class="help">${watch}</p></div>${w.available ? chip("success", "Activo", { live: true }) : chip("neutral", "Apagado")}</div>
       </div>`;
   },

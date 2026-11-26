@@ -20,7 +20,7 @@ test("normalizeQueueItem: kind info por default, campos ordenados y clave del in
     key: replyKey("acme-api", "¿Migro la tabla hoy?"), createdAt: now.toISOString(), updatedAt: now.toISOString(),
     resolvedAt: null, resolution: null, movedTo: null,
   });
-  assert.deepEqual(QUEUE_KINDS, ["question", "decision", "info", "teams", "cold", "followup"]);
+  assert.deepEqual(QUEUE_KINDS, ["question", "decision", "info", "teams", "cold", "followup", "planner"]);
   assert.deepEqual(QUEUE_STATUSES, ["open", "resolved", "moved", "discarded"]);
   assert.deepEqual(EMPTY_QUEUE, { version: 1, items: [] });
 });

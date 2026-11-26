@@ -13,7 +13,7 @@ import { MAX_ATTACH_BYTES, saveAttachment, resolveAttachment, collectAttachments
 import { LiveChat, wakeAllowed, countWake, assistantName, liveDecision, applyWakeCost } from "./lib/livechat.mjs";
 import { extractSuggestions } from "./public/suggest.js";
 import { stripActionBlocks } from "./public/md.js";
-import { assistantStatus, isJobDue, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday } from "./lib/schedule.mjs";
+import { assistantStatus, dueJobs, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday } from "./lib/schedule.mjs";
 import { localDateKey, localTime, zonedParts, addDays } from "./lib/time.mjs";
 import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs";
 import { TranscriptScanner } from "./lib/transcripts.mjs";
@@ -45,6 +45,7 @@ import { resolveClaudeBin, onRateLimitEvent, isTestServer } from "./lib/claude.m
 import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageView, dailyUsageSnapshot, dailyUsageView, dailyBudgetPct, savingState, backgroundSettings } from "./lib/usage.mjs";
 import { showToast } from "./lib/notify.mjs";
 import { readFollowups, writeFollowups, dueFollowups, markOverdue, followupCard, closeFollowupsFor, FOLLOWUP_ABOUT_MAX } from "./lib/followups.mjs";
+import { readPlanner, writePlanner, pendingPlanner, markQueued, plannerCard } from "./lib/planner.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 
 const PROFILE = getProfile();
@@ -576,6 +577,7 @@ async function startSync(kind, reason) {
     const r = await syncPlanTimes().catch(() => ({ changes: [] }));
     if (r.changes && r.changes.length) broadcast({ type: "data-changed" });
   }
+  if (kind === "mail" && result.ok) await plannerTick(new Date()).catch((e) => console.error("planner:", e));
   return summary;
 }
 
@@ -585,18 +587,18 @@ async function tick() {
     const now = new Date();
     const [settings, state] = await Promise.all([getSettings(), getState()]);
     // Modo ahorro: la decisión con datos frescos se guarda (con datos viejos manda la última). Desde el
-    // 95 % semanal los syncs del día no corren solos; los jobs son diarios, no hay frecuencia que bajar.
+    // 95 % semanal los syncs no corren solos; en ahorro el de mail repite cada 4 h en vez de 2 (dueJobs).
     const sv = savingNow(settings, state, now);
     if (!sv.stale && sv.decision.at && savingChanged(state.saving, sv.decision)) {
       await updateState((s) => ({ ...s, saving: sv.decision }));
       broadcast({ type: "saving", saving: sv });
     }
-    for (const job of Object.keys(JOBS)) {
-      if (sv.backgroundAllowed && isJobDue(job, { now, settings, state, startup: firstTick, running: isSyncRunning(job) })) {
-        startSync(job, firstTick ? "arranque" : "horario").catch(() => {});
-      }
+    for (const job of dueJobs({ now, settings, state, startup: firstTick, saving: sv, isRunning: isSyncRunning })) {
+      startSync(job, firstTick ? "arranque" : "horario").catch(() => {});
     }
     firstTick = false;
+    // Tareas de Planner sin tarjeta (2.5): solo archivos, cero tokens, corre también en el corte.
+    await plannerTick(now).catch((e) => console.error("planner:", e));
     await prepTick(now, settings).catch((e) => console.error("preparación:", e));
     // Seguimientos vencidos: solo reloj y archivos (cero tokens), corre también con modo ahorro.
     await followupTick(now).catch((e) => console.error("seguimientos:", e));
@@ -672,6 +674,30 @@ async function followupTick(now) {
       next = markOverdue(next, [f.id], r.item ? { queueId: r.item.id } : {});
     }
     await writeFollowups(next);
+    return queue;
+  }));
+  for (const c of cards) notifyWidget(queueNotice(c));
+}
+
+/**
+ * Las tareas de Planner que llegaron por mail y todavía no tienen tarjeta: una en Te necesitan cada
+ * una, con "Sumar al plan". Queda anotado el id de la tarjeta para no repetirla ("duplicado" si la
+ * cola ya tenía una igual). Mismo orden que followupTick: cola por fuera, acciones por dentro.
+ */
+async function plannerTick(now) {
+  const cards = [];
+  await updateQueue((q) => runSerialized(async () => {
+    const doc = await readPlanner();
+    const todo = pendingPlanner(doc);
+    if (!todo.length) return q;
+    let queue = q, next = doc;
+    for (const t of todo) {
+      const r = addQueueItem(queue, normalizeQueueItem(plannerCard(t, localDateKey(now)), { id: newQueueId(), now }), now);
+      queue = r.queue;
+      if (r.item) cards.push(r.item);
+      next = markQueued(next, t.key, r.item ? r.item.id : "duplicado");
+    }
+    await writePlanner(next);
     return queue;
   }));
   for (const c of cards) notifyWidget(queueNotice(c));
@@ -1159,7 +1185,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ----- syncs -----
-    const sm = /^\/api\/sync\/(calendar|inbox)$/.exec(pathname);
+    const sm = /^\/api\/sync\/(calendar|inbox|mail)$/.exec(pathname);
     if (m === "POST" && sm) {
       if (isSyncRunning(sm[1])) return json(res, 409, { error: "Ya se está sincronizando." });
       const p = startSync(sm[1], "manual");

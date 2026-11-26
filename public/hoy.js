@@ -25,6 +25,8 @@ const KINDS = {
   teams: { label: "Para responder en Teams", tone: "warning", icon: "chat" },
   info: { label: "Aviso de una sesión", tone: "info", icon: "info" },
   followup: { label: "Sin respuesta", tone: "warning", icon: "clock" },
+  mail: { label: "Mail para responder", tone: "warning", icon: "chat" },
+  planner: { label: "Tarea de Planner", tone: "info", icon: "list" },
 };
 /** Rótulo, tono (warning, info, brand) e ícono de una tarjeta. source: el de la novedad. */
 export function queueKindMeta(kind, source) {
@@ -63,7 +65,9 @@ function queueCard(it) {
 }
 
 function inboxCard(it) {
-  return { id: `in-${it.id}`, src: "inbox", ref: it.id, kind: "reply", ...queueKindMeta("reply"), at: it.date || null, title: `${it.from} te escribió`, where: it.where || "", quote: it.text || "", draft: it.draft || null, link: it.link || null, item: it };
+  // Los mails de Outlook (2.2) llevan su rótulo; el resto del flujo es el mismo que Teams.
+  const kind = it.source === "outlook" ? "mail" : "reply";
+  return { id: `in-${it.id}`, src: "inbox", ref: it.id, kind, ...queueKindMeta(kind), at: it.date || null, title: `${it.from} te escribió`, where: it.where || "", quote: it.text || "", draft: it.draft || null, link: it.link || null, item: it };
 }
 
 function novCard(n) {
@@ -113,16 +117,39 @@ const httpsOnly = (u) => {
   try { return new URL(String(u)).protocol === "https:" ? String(u) : null; } catch { return null; }
 };
 
+/** Asunto de la respuesta: "RE: " adelante, salvo que ya lo tenga. */
+export function replySubject(subject) {
+  const s = oneLine(subject);
+  if (!s) return "RE:";
+  return /^re:/i.test(s) ? s : `RE: ${s}`;
+}
+
+/**
+ * Link de Outlook web que abre un mail nuevo con para, asunto RE: y el borrador (no lo manda).
+ * Sin mail válido: null.
+ */
+export function outlookComposeLink(email, subject, body = "") {
+  if (!isMail(email)) return null;
+  const q = (v) => encodeURIComponent(String(v ?? ""));
+  return `https://outlook.office.com/mail/deeplink/compose?to=${q(email.trim())}&subject=${q(replySubject(subject))}&body=${q(body)}`;
+}
+
 /**
  * Cómo se responde un mensaje del inbox. mode "chat": 1:1 con mail, abre el chat con el borrador.
  * mode "copy": grupo, canal, sin mail o sin saber el tipo (el link no acepta mensaje): copia el
- * borrador y abre el mensaje original si hay link. mode "none": sin borrador.
+ * borrador y abre el mensaje original si hay link. mode "mail" (Outlook con mail): abre un mail nuevo
+ * con el borrador y además lo copia. mode "none": sin borrador.
  * Devuelve { mode, label, url, copy, link } (link: el mensaje original, solo https).
  */
 export function inboxReply(it) {
   const link = httpsOnly(it && it.link);
   const draft = String((it && it.draft) || "");
   if (!draft.trim()) return { mode: "none", label: null, url: null, copy: null, link };
+  if (it.source === "outlook") {
+    const url = outlookComposeLink(it.email, it.subject || it.where, draft);
+    if (url) return { mode: "mail", label: "Abrir en Outlook con el borrador", url, copy: draft, link };
+    return { mode: "copy", label: link ? "Copiar y abrir en Outlook" : "Copiar borrador", url: link, copy: draft, link };
+  }
   const chat = it.chatType === "oneOnOne" ? teamsChatLink(it.email, draft) : null;
   if (chat) return { mode: "chat", label: "Abrir en Teams con el borrador", url: chat, copy: null, link };
   return { mode: "copy", label: link ? "Copiar y abrir en Teams" : "Copiar borrador", url: link, copy: draft, link };
@@ -429,13 +456,13 @@ export function popPlace(ev, box, { w, h, gap = 8, margin = 12 }) {
 // ---------- cierre del día ----------
 const PLAN_FROM = "Plan de hoy";
 /**
- * Pendientes del cierre a partir de GET /api/closing/summary: cola abierta, Teams sin responder
+ * Pendientes del cierre a partir de GET /api/closing/summary: cola abierta, Teams y mails sin responder
  * y plan de hoy sin hacer. Cada uno { id, src, text, from }: from es el origen que se lee abajo.
  */
 export function closingPending(summary) {
   const p = (summary && summary.pending) || {};
   const queue = (p.queue || []).map((it) => ({ id: it.id, src: "queue", text: it.title || it.text, from: `${queueKindMeta(it.kind).label} · ${it.from}` }));
-  const inbox = (p.inbox || []).map((it) => ({ id: it.id, src: "inbox", text: it.text, from: `Para responder · Teams, ${it.from}` }));
+  const inbox = (p.inbox || []).map((it) => ({ id: it.id, src: "inbox", text: it.text, from: `Para responder · ${it.source === "outlook" ? "Outlook" : "Teams"}, ${it.from}` }));
   const plan = (p.plan || []).map((it) => ({ id: it.id, src: "plan", text: it.text, from: it.time ? `${PLAN_FROM} · ${it.time}` : PLAN_FROM }));
   return [...queue, ...inbox, ...plan];
 }
