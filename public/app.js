@@ -5,6 +5,7 @@ import { ghostFor, tabComplete, createDrafts } from "/suggest.js";
 import * as T from "/lib/time.mjs";
 import { computePrep, describePrep } from "/lib/prep.mjs";
 import { usageView, usageSummary, savingState, savingText, staleText } from "/lib/usage.mjs";
+import { MODEL_JOBS, RECOMMENDED_MODELS, modelFor } from "/lib/models.mjs";
 import * as H from "/hoy.js";
 import { paletteItems } from "/palette.js";
 import * as V from "/vista.js";
@@ -2492,10 +2493,15 @@ const AJ_NUM = {
   alertPct: { key: "usageAlertPct", min: 50, max: 100 },
   dailyPct: { key: "dailyUsagePct", min: 1, max: 100, empty: true },
 };
-const AJ_TEXT = { syncModel: (v) => ({ syncModel: v }), wakeModel: (v) => ({ wakeModel: v }), claudeModel: (v) => ({ claudeModel: v }), baseUrl: (v) => ({ openai: { baseUrl: v } }), model: (v) => ({ openai: { model: v } }), apiKeyEnv: (v) => ({ openai: { apiKeyEnv: v } }) };
+const AJ_TEXT = { baseUrl: (v) => ({ openai: { baseUrl: v } }), model: (v) => ({ openai: { model: v } }), apiKeyEnv: (v) => ({ openai: { apiKeyEnv: v } }) };
+
+/** Etiquetas en criollo para cada trabajo de lib/models.mjs MODEL_JOBS, en el orden de la tabla de Ajustes. */
+const MODEL_LABEL = { chat: "Chat", wake: "Despertar sesión", sync: "Lectura de Teams/Outlook", brief: "Brief de reunión", debrief: "¿Cómo salió?", weekly: "Repaso del viernes" };
+const MODEL_OPTIONS = ["opus", "sonnet", "haiku"];
 
 const ajSwitch = (key, on, label, help) => `<div class="setting"><div><span class="strong" id="l-${key}">${label}</span><p>${help}</p></div><button type="button" class="switch" role="switch" aria-checked="${Boolean(on)}" aria-labelledby="l-${key}" data-switch="${key}"></button></div>`;
 const ajInput = (id, value, { type = "text", mono = false, num = false, placeholder = "", attrs = "" } = {}) => `<input id="${id}" class="aj-in${mono ? " mono" : ""}${num ? " num" : ""}" type="${type}" value="${esc(value ?? "")}" placeholder="${esc(placeholder)}" aria-describedby="${id}-h ${id}-e" ${attrs}>`;
+const ajSelect = (id, value, options) => `<select id="${id}" class="aj-in mono">${options.map((o) => `<option value="${esc(o)}"${o === value ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
 const ajField = (id, label, control, help = "", cls = "") => `<div class="field${cls ? " " + cls : ""}"><label for="${id}">${label}</label>${control}${help ? `<p class="help" id="${id}-h">${help}</p>` : ""}<p class="field-err" id="${id}-e" role="alert" hidden></p></div>`;
 const ajNumber = (id, value, suffix, attrs = "", placeholder = "") => `<div class="row">${ajInput(id, value, { type: "number", mono: true, num: true, placeholder, attrs: `inputmode="numeric" ${attrs}` })}${suffix ? `<span class="sm muted">${suffix}</span>` : ""}</div>`;
 const ajHead = (title, help = "") => `<div><h1 class="sec-h" id="sec-h" tabindex="-1">${title}</h1>${help ? `<p class="help">${help}</p>` : ""}</div>`;
@@ -2518,7 +2524,6 @@ const AJ_BODY = {
     return `${ajHead("Chat", "Con qué IA hablás y qué pasa si se queda sin uso.")}
       ${segField("Proveedor", segmented("prov", PROVIDERS, s.provider, "Proveedor del chat"))}
       ${ajSwitch("autoFallback", s.autoFallback, "Fallback automático", "Si Claude Code se queda sin uso, repito la misma pregunta con el proveedor alternativo.")}
-      ${ajField("claudeModel", "Modelo de Claude Code", ajInput("claudeModel", s.claudeModel, { mono: true, placeholder: "por defecto" }), "Vacío usa el de tu configuración. Ejemplos: opus, sonnet.")}
       <div class="aj-card"><span class="strong">Proveedor alternativo</span>
         <p class="help">Cualquier API compatible con OpenAI: Ollama, LM Studio, OpenRouter. No tiene herramientas: le paso tu día en el prompt.</p>
         ${ajField("baseUrl", "Base URL", ajInput("baseUrl", s.openai.baseUrl, { mono: true, placeholder: "http://localhost:11434/v1" }))}
@@ -2553,9 +2558,11 @@ const AJ_BODY = {
         <p class="help">Después de 30 min sin hablar, la retomo en una sesión nueva con un resumen y los últimos mensajes, en vez de recargar todo el contexto. Preguntarme: te dejo en Te necesitan el costo estimado y vos decidís. Esperar siempre: la respuesta espera tu próximo mensaje, sin gastar.</p>
         <div>${segmented("coldPolicy", [{ value: "preguntar", label: "Preguntarme" }, { value: "esperar", label: "Esperar siempre" }], s.coldPolicy || "esperar", "Respuestas con la conversación fría")}</div>
       </div>
-      ${ajField("syncModel", "Modelo para los syncs", ajInput("syncModel", s.syncModel, { mono: true, placeholder: "sonnet" }), "Sonnet alcanza para leer Outlook y Teams, y gasta menos. Vacío usa el modelo por defecto de Claude Code.")}
-      ${ajField("wakeModel", "Modelo para los turnos de sesión", ajInput("wakeModel", s.wakeModel, { mono: true, placeholder: "sonnet" }), "Cuando una sesión te contesta y el turno arranca una sesión nueva (conversación fría), lo resume este modelo. Tu chat sigue con el modelo que elegiste. Vacío usa ese mismo.")}
-      ${ajField("fullMax", "Tope diario de lecturas completas", ajNumber("fullMax", s.fullReadDailyMax, `hoy van ${reads}`, 'min="0" max="200" step="1"'), "Cuando un aviso importante viene recortado, hago una lectura en Teams. 0 las apaga.")}`;
+      ${ajField("fullMax", "Tope diario de lecturas completas", ajNumber("fullMax", s.fullReadDailyMax, `hoy van ${reads}`, 'min="0" max="200" step="1"'), "Cuando un aviso importante viene recortado, hago una lectura en Teams. 0 las apaga.")}
+      <div class="aj-card"><div class="row between"><span class="strong">Modelo por tipo de trabajo</span>${btn("Volver a lo recomendado", { variant: "ghost", size: "sm", attrs: "data-models-reset" })}</div>
+        <p class="help">Qué modelo de Claude usa cada cosa. En modo ahorro, Lectura de Teams/Outlook, Despertar sesión y Brief de reunión bajan a Haiku; Chat, ¿Cómo salió? y Repaso del viernes no cambian.</p>
+        ${MODEL_JOBS.map((job) => `<div class="row between" data-model-row="${job}"><span class="sm">${esc(MODEL_LABEL[job])}</span>${ajSelect(`model-${job}`, modelFor(s, job), MODEL_OPTIONS)}</div>`).join("")}
+      </div>`;
   },
   avisos(s) {
     const people = s.importantPeople || [], groups = s.importantGroups || [];
@@ -2638,6 +2645,7 @@ function paintAj() {
   on("vac", (v) => save({ vacationUntil: v || null }, true));
   on("close", (v) => v && save({ closeTime: v }));
   for (const [id, fn] of Object.entries(AJ_TEXT)) on(id, (v) => save(fn(v)));
+  for (const job of MODEL_JOBS) on(`model-${job}`, (v) => save({ models: { [job]: v } }));
   for (const [id, r] of Object.entries(AJ_NUM)) on(id, (v, el) => {
     const p = H.parseIntIn(v, r.min, r.max, { empty: r.empty });
     const err = $(`#${id}-e`, sc);
@@ -2679,6 +2687,7 @@ async function ajClick(e) {
   }
   if (e.target.closest("[data-clear-vac]")) return save({ vacationUntil: null }, true);
   if (e.target.closest("[data-daily-auto]")) return save({ dailyUsagePct: null }, true);
+  if (e.target.closest("[data-models-reset]")) return save({ models: { ...RECOMMENDED_MODELS } }, true);
   const gd = e.target.closest("[data-group-del]");
   if (gd) return save({ importantGroups: (S.settings.importantGroups || []).filter((g) => g.name !== gd.dataset.groupDel) }, true);
   const gm = e.target.closest("[data-group-mode]");

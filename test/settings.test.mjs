@@ -128,13 +128,14 @@ test("dailyUsagePct: null (automático) por defecto; entero de 1 a 100 o vacío 
   assert.match((await saveSettings({ dailyUsagePct: 0 })).errors.join(" "), /uso diario/);
 });
 
-test("wakeModel: sonnet por defecto, se guarda y se valida igual que syncModel", async () => {
-  const { DEFAULT_SETTINGS } = await import("../lib/schedule.mjs");
-  assert.equal(DEFAULT_SETTINGS.wakeModel, "sonnet");
-  assert.equal((await saveSettings({ wakeModel: "haiku" })).ok, true);
-  assert.equal((await getSettings()).wakeModel, "haiku");
-  const bad = await saveSettings({ wakeModel: "sonnet; rm" });
+test("modelFor: wake por defecto es el recomendado (haiku); se guarda y se valida en settings.models", async () => {
+  const { modelFor, RECOMMENDED_MODELS } = await import("../lib/models.mjs");
+  assert.equal(RECOMMENDED_MODELS.wake, "haiku");
+  assert.equal(modelFor(await getSettings(), "wake"), "haiku");
+  assert.equal((await saveSettings({ models: { wake: "sonnet" } })).ok, true);
+  assert.equal(modelFor(await getSettings(), "wake"), "sonnet");
+  const bad = await saveSettings({ models: { wake: "sonnet; rm" } });
   assert.equal(bad.ok, false);
   assert.match(bad.errors.join(" "), /Modelo inválido/);
-  assert.equal((await getSettings()).wakeModel, "haiku");
+  assert.equal(modelFor(await getSettings(), "wake"), "sonnet");
 });

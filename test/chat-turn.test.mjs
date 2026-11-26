@@ -32,6 +32,15 @@ function fakeLive({ ok = true, during = null, text = null } = {}) {
 
 const agentMsgs = (c) => c.messages.filter((m) => m.role === "agent");
 
+test("ROLE y roleLive: la regla de respuesta corta manda sobre el resto del prompt", () => {
+  const RULE = "Regla estricta, manda sobre cualquier otra: respondé siempre resumido, lo más corto posible y explicado simple, como para un niño. Corto siempre gana.";
+  assert.ok(chat.ROLE.includes(RULE), "ROLE lleva la regla");
+  assert.equal(chat.ROLE.indexOf(RULE), 0, "va primero: manda sobre el resto");
+  const live = chat.roleLive("sesion-x");
+  assert.ok(live.includes(RULE), "roleLive lleva la regla");
+  assert.equal(live.indexOf(RULE), 0, "en roleLive también va primero");
+});
+
 test("una respuesta que entra durante el turno no se pisa y se entrega en el turno siguiente", async () => {
   const conv = await chat.newConversation();
   fakeLive({ during: () => chat.appendAgentReply(conv.id, { from: "kioskoone-d8", project: "Kiosko", text: "respuesta durante el turno" }) });

@@ -136,9 +136,9 @@ test("buildWeeklyReview y weeklyLines: todo lo local, con el uso total (no hay m
   assert.ok(noGh.includes("PRs mergeados: no pude leer gh (sin-gh)."), JSON.stringify(noGh));
 });
 
-test("weeklyCallPlan: corte del 95 % saltea la llamada; modo ahorro usa el modelo de fondo", () => {
+test("weeklyCallPlan: corte del 95 % saltea la llamada; el modelo de weekly no cambia en modo ahorro", () => {
   assert.deepEqual(W.weeklyCallPlan({ settings: { syncModel: "sonnet" }, sv: { backgroundAllowed: false } }), { call: false, model: null, reason: "corte" });
-  assert.deepEqual(W.weeklyCallPlan({ settings: { syncModel: "sonnet" }, sv: { backgroundAllowed: true, active: true, backgroundModel: "haiku" } }), { call: true, model: "haiku", reason: null });
+  assert.deepEqual(W.weeklyCallPlan({ settings: { syncModel: "sonnet" }, sv: { backgroundAllowed: true, active: true, backgroundModel: "haiku" } }), { call: true, model: "sonnet", reason: null });
   assert.deepEqual(W.weeklyCallPlan({ settings: { syncModel: "sonnet" }, sv: { backgroundAllowed: true, active: false } }), { call: true, model: "sonnet", reason: null });
 });
 

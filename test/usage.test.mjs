@@ -268,12 +268,12 @@ test("savingText y staleText: el aviso del chat y el chip del dato viejo", async
 
 test("backgroundSettings: en modo ahorro lo de fondo va con Haiku y a la mitad; con el corte, sin despertares ni lecturas", async () => {
   const { savingState, backgroundSettings } = await import("../lib/usage.mjs");
-  const base = { claudeModel: "opus", syncModel: "sonnet", wakeModel: "sonnet", autoWakeDailyMax: 15, fullReadDailyMax: 20 };
+  const base = { models: { chat: "opus", sync: "sonnet", wake: "sonnet" }, autoWakeDailyMax: 15, fullReadDailyMax: 20 };
   assert.deepEqual(backgroundSettings(base, savingState({ usage: usageAt(), now: NOW })), base, "apagado: igual");
   const on = backgroundSettings(base, savingState({ usage: usageAt({ weekly: 70 }), now: NOW }));
-  assert.deepEqual(on, { claudeModel: "opus", syncModel: "haiku", wakeModel: "haiku", autoWakeDailyMax: 7, fullReadDailyMax: 10 }, "el chat sigue con su modelo");
+  assert.deepEqual(on, { models: { chat: "opus", sync: "haiku", wake: "haiku", brief: "haiku" }, autoWakeDailyMax: 7, fullReadDailyMax: 10 }, "el chat sigue con su modelo");
   const cut = backgroundSettings(base, savingState({ usage: usageAt({ weekly: 96 }), now: NOW }));
   assert.equal(cut.autoWakeDailyMax, 0);
   assert.equal(cut.fullReadDailyMax, 0);
-  assert.equal(base.syncModel, "sonnet", "no muta los ajustes");
+  assert.deepEqual(base.models, { chat: "opus", sync: "sonnet", wake: "sonnet" }, "no muta los ajustes");
 });

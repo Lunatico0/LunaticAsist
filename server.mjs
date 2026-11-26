@@ -14,6 +14,7 @@ import { LiveChat, wakeAllowed, countWake, assistantName, liveDecision, applyWak
 import { extractSuggestions } from "./public/suggest.js";
 import { stripActionBlocks } from "./public/md.js";
 import { assistantStatus, dueJobs, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday, weeklyDue, WEEKLY_WEEKDAY } from "./lib/schedule.mjs";
+import { modelFor } from "./lib/models.mjs";
 import { localDateKey, localTime, zonedParts, addDays } from "./lib/time.mjs";
 import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs";
 import { TranscriptScanner } from "./lib/transcripts.mjs";
@@ -201,7 +202,7 @@ async function ensureLive(convId, { full = false } = {}) {
   // Fría: sesión nueva liviana en vez de --resume (o la original con "Retomar completo").
   conv = (await prepareResume(conv.id, { full })) || conv;
   if (here && live.sessionId === conv.claudeSessionId) return;
-  live.start({ convId: conv.id, sessionId: conv.claudeSessionId, resume: Boolean(conv.claudeStarted), systemPrompt: liveSystemPrompt(conv, roleLive(assistantName(conv.id))), primed: Boolean(conv.lightResume), model: settings.claudeModel || undefined, costBase: conv.claudeCostTotal });
+  live.start({ convId: conv.id, sessionId: conv.claudeSessionId, resume: Boolean(conv.claudeStarted), systemPrompt: liveSystemPrompt(conv, roleLive(assistantName(conv.id))), primed: Boolean(conv.lightResume), model: modelFor(settings, "chat"), costBase: conv.claudeCostTotal });
 }
 // El chat usa el proceso vivo si está en esa conversación; si está ocupado con un despertar, espera.
 setLiveRunner(async (conv) => {
@@ -481,7 +482,7 @@ async function fullReadFor(item, settings, { manual = false } = {}) {
   await updateNovedades((doc) => { const x = doc.items.find((i) => i.id === item.id); if (x) x.full = { status: "leyendo" }; return doc; });
   broadcast({ type: "novedad-update", id: item.id });
   const done = (async () => {
-    const r = await runFullRead(item, { model: settings.syncModel || undefined });
+    const r = await runFullRead(item, { model: modelFor(settings, "sync") });
     const full = r.ok
       ? { status: r.found && r.text ? "ok" : "no-encontrado", text: r.text || "", link: r.link || null, cost: r.cost ?? null, usage: r.usage || null, ms: r.ms }
       : { status: "error", error: r.error, cost: r.cost ?? null, ms: r.ms };
@@ -663,13 +664,13 @@ async function startSync(kind, reason) {
   if (isSyncRunning(kind)) return { ok: false, error: "Ya se está sincronizando." };
   const settings = await getSettings();
   // Modo ahorro: el sync va con Haiku, también el manual. Lo automático además lo frenan tick y onNovedad desde el 95 %.
-  const syncModel = backgroundSettings(settings, savingNow(settings, await getState())).syncModel;
+  const syncModel = modelFor(backgroundSettings(settings, savingNow(settings, await getState())), "sync");
   const prevCalendar = kind === "calendar" ? await readJson("calendar.json") : null;
   await updateState((s) => ({ ...s, lastRuns: { ...(s.lastRuns || {}), [kind]: new Date().toISOString() } }));
   broadcast({ type: "sync", kind, phase: "start", reason });
   jobLog.push({ at: new Date().toISOString(), kind, phase: "start", reason });
   const result = await runSync(kind, {
-    model: syncModel || undefined,
+    model: syncModel,
     onProgress: (p) => { if (p.phase === "tool") broadcast({ type: "sync", kind, phase: "tool", tool: p.tool }); },
   });
   const summary = { ok: result.ok, at: new Date().toISOString(), error: result.error || null, count: result.count ?? null, limited: Boolean(result.limited), ms: result.ms, cost: result.cost ?? null, usage: result.usage || null };
@@ -1531,6 +1532,10 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" });
       return res.end(await readFile(path.join(ROOT, "lib", "notes.mjs")));
     }
+    if (m === "GET" && pathname === "/lib/models.mjs") {
+      res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" });
+      return res.end(await readFile(path.join(ROOT, "lib", "models.mjs")));
+    }
     if (m === "GET" && pathname === "/lib/time.mjs") {
       res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" });
       // El navegador no lee el perfil: la zona va pegada al final del módulo.
@@ -1754,7 +1759,8 @@ const server = http.createServer(async (req, res) => {
       if (item.full && item.full.status === "ok") return json(res, 200, { ok: true, status: "ok" });
       // Manual: con el tope normal y nunca frenado, pero con Haiku si el modo ahorro está prendido.
       const frSettings = await getSettings();
-      const r = await fullReadFor(item, { ...frSettings, syncModel: backgroundSettings(frSettings, savingNow(frSettings, await getState())).syncModel }, { manual: true });
+      const frSyncModel = modelFor(backgroundSettings(frSettings, savingNow(frSettings, await getState())), "sync");
+      const r = await fullReadFor(item, { ...frSettings, models: { ...frSettings.models, sync: frSyncModel } }, { manual: true });
       r.done.catch((e) => console.error("leer completo:", e));
       if (r.status === "cupo") return json(res, 429, { error: "Llegué al tope de lecturas completas de hoy.", status: "cupo" });
       return json(res, 202, { ok: true, status: r.status });
@@ -1815,9 +1821,9 @@ const server = http.createServer(async (req, res) => {
       if (debriefBusy) return json(res, 409, { error: "Ya estoy repartiendo otra reunión: probá en un rato." });
       debriefBusy = true;
       try {
-        const [settings, state] = await Promise.all([getSettings(), getState()]);
-        // Es un pedido tuyo: corre también en el corte del 95 %, con el modelo de fondo (Haiku en ahorro).
-        const model = backgroundSettings(settings, savingNow(settings, state)).syncModel;
+        const settings = await getSettings();
+        // Es un pedido tuyo: corre también en el corte del 95 %. El modelo de debrief no cambia en modo ahorro.
+        const model = modelFor(settings, "debrief");
         const r = await runDebrief({ event, text, model });
         if (!r.ok) return json(res, r.status || 502, { error: `No pude repartirlo: ${r.error}` });
         broadcast({ type: "data-changed" });
