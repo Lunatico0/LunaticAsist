@@ -197,6 +197,7 @@ test("liveBlockReason: cada corte dice su razón en vez de 'no corresponde ahora
   assert.equal(liveBlockReason(at("2026-11-21T15:00:00Z"), S(), {}, ok), "día no hábil");
   assert.equal(liveBlockReason(tue, S(), {}, { wakeOk: false, convId: "c1" }), "tope de despertares del día");
   assert.equal(liveBlockReason(tue, S(), {}, { wakeOk: true, convId: null }), "sin conversación activa");
+  assert.equal(liveBlockReason(tue, S(), {}, { ...ok, backgroundOk: false }), "modo ahorro: semanal al 95 %");
   assert.equal(liveBlockReason(tue, S(), {}, ok), null);
 });
 

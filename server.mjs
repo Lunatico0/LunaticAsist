@@ -42,7 +42,7 @@ import { randomUUID } from "node:crypto";
 import { soundLevel, soundRepeat, applyMute } from "./lib/sound.mjs";
 import { execFile } from "node:child_process";
 import { resolveClaudeBin, onRateLimitEvent, isTestServer } from "./lib/claude.mjs";
-import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageView, dailyUsageSnapshot, dailyUsageView, dailyBudgetPct } from "./lib/usage.mjs";
+import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageView, dailyUsageSnapshot, dailyUsageView, dailyBudgetPct, savingState, backgroundSettings } from "./lib/usage.mjs";
 import { showToast } from "./lib/notify.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 
@@ -163,7 +163,11 @@ async function ensureLive(convId, { full = false } = {}) {
   const today = localDateKey();
   const id = convId || st.activeConv;
   // La hora de cierre no corta el vivo: solo "Cerrar" (cerrado por hoy). Cada corte loguea su razón.
-  const block = liveBlockReason(new Date(), settings, st, { wakeOk: wakeAllowed(st.liveWakes, today, settings.autoWakeDailyMax), convId: id });
+  // Modo ahorro: tope de despertares a la mitad, y desde el 95 % semanal el vivo no queda despierto.
+  // El modelo del vivo sigue siendo el del chat (cambiarlo pierde la cache de la conversación).
+  const sv = savingNow(settings, st);
+  const wakeMax = backgroundSettings(settings, sv).autoWakeDailyMax;
+  const block = liveBlockReason(new Date(), settings, st, { wakeOk: wakeAllowed(st.liveWakes, today, wakeMax), convId: id, backgroundOk: sv.backgroundAllowed });
   const ok = !block;
   let conv = ok ? await getConversation(id) : null;
   const d = liveDecision({ ok, conv, alive: live.alive, liveConvId: live.convId, busy: live.busy });
@@ -214,9 +218,10 @@ async function onLiveWake(w) {
     broadcast({ type: "chat-updated", convId: conv.id, from: "agent" });
     notifyWidget(noticeFromWake({ from: w.from, content, summary, suggestions, status: w.ok === false ? "error" : "ok" }, w.peerText));
   }
-  if (!wakeAllowed(counter, today, settings.autoWakeDailyMax)) {
+  const wakeMax = backgroundSettings(settings, savingNow(settings, await getState())).autoWakeDailyMax;
+  if (!wakeAllowed(counter, today, wakeMax)) {
     live.stop("tope de despertares del día");
-    console.log(`vivo: tope de ${settings.autoWakeDailyMax} despertares; las respuestas caen al buzón`);
+    console.log(`vivo: tope de ${wakeMax} despertares; las respuestas caen al buzón`);
   }
 }
 
@@ -246,9 +251,13 @@ async function sessionDecision(convId, { force = false } = {}) {
   const [settings, state, conv] = await Promise.all([getSettings(), getState(), getConversation(convId)]);
   const now = new Date();
   const warm = force || conversationWarm({ now, liveHere: live.alive && live.convId === convId, messages: conv ? conv.messages : [] });
-  const d = sessionTurnDecision({ now, today: localDateKey(), settings, state, warm });
+  // Modo ahorro: el turno de sesión es de fondo. Sesión nueva con Haiku y tope a la mitad (backgroundSettings);
+  // desde el 95 % semanal no corre solo. "Procesar ahora" (force) es manual: no lo frena.
+  const sv = savingNow(settings, state, now);
+  const bg = backgroundSettings(settings, sv);
+  const d = !force && !sv.backgroundAllowed ? { action: "inbox", reason: "modo ahorro" } : sessionTurnDecision({ now, today: localDateKey(), settings: bg, state, warm });
   // El server de test nunca corre claude; "ask" sí queda: solo arma un ítem de la cola.
-  return { settings, d: AUTO || d.action === "ask" ? d : { action: "inbox", reason: "server de test" } };
+  return { settings: bg, d: AUTO || d.action === "ask" ? d : { action: "inbox", reason: "server de test" } };
 }
 const replyNotice = (from, text) => ({ kind: "agent", title: `Respuesta de ${from}`, text: text.length > 240 ? text.slice(0, 240) + "…" : text, open: "#/chat" });
 /** Pasado el tope de despertares: UN aviso por día al widget. */
@@ -366,15 +375,18 @@ async function onNovedad(n) {
   broadcast({ type: "novedad", item });
   const fx = effectsForNovedad(item, settings);
   notifyWidget(fx.widget);
+  // Modo ahorro: la ventana del sync se duplica y la lectura completa usa Haiku con tope a la mitad.
+  // Desde el 95 % semanal ninguno de los dos corre solo (el botón de la novedad sí).
+  const sv = savingNow(settings, await getState());
   if (fx.calendarSync) {
     // UN sync por tanda de avisos de reunión: ventana de 10 min.
-    if (!isSyncRunning("calendar") && Date.now() - lastCalNotifSync > CAL_NOTIF_WINDOW_MS) {
+    if (sv.backgroundAllowed && !isSyncRunning("calendar") && Date.now() - lastCalNotifSync > CAL_NOTIF_WINDOW_MS * sv.intervalFactor) {
       lastCalNotifSync = Date.now();
       startSync("calendar", "notificación").catch(() => {});
     }
     return;
   }
-  if (fx.fullRead) fullReadFor(item, settings).then((r) => r.done).catch((e) => console.error("leer completo:", e));
+  if (fx.fullRead && sv.backgroundAllowed) fullReadFor(item, backgroundSettings(settings, sv)).then((r) => r.done).catch((e) => console.error("leer completo:", e));
 }
 
 /**
@@ -441,6 +453,13 @@ const jobLog = []; // últimos eventos de jobs, para la UI
 /** Opciones del uso del día para usageView y usageSummary: la base de hoy y el presupuesto de Ajustes. */
 const usageOpts = (state, settings) => ({ dailySnap: (state && state.usageDaily) || null, dailyBudgetPct: dailyBudgetPct(settings) });
 
+/** Modo ahorro de ahora (lib/usage.mjs savingState): con el dato de uso viejo sigue la última decisión guardada. */
+function savingNow(settings, state, now = new Date()) {
+  return savingState({ usage: (state && state.usage) || null, now, setting: settings && settings.savingMode, prev: (state && state.saving) || null });
+}
+/** ¿Cambió la decisión automática? Solo se guarda con datos frescos (savingState no decide con viejos). */
+const savingChanged = (prev, decision) => !prev || Boolean(prev.on) !== Boolean(decision.on) || (prev.reasons || []).join() !== (decision.reasons || []).join();
+
 /** Costo de hoy de todas las conversaciones: { usd, inputTokens, outputTokens } (usd null si no hubo costo). */
 async function costTodayDetail(now) {
   const today = localDateKey(now);
@@ -470,6 +489,7 @@ async function statusPayload() {
     wakes: { today: state.liveWakes && state.liveWakes.date === today ? state.liveWakes.count : 0, max: settings.autoWakeDailyMax },
     costToday: await costTodayDetail(now),
     usage: dailyUsageView(state.usageDaily, state.usage, dailyBudgetPct(settings), now),
+    saving: savingNow(settings, state, now),
     dataDir: DATA_DIR,
   };
 }
@@ -530,12 +550,14 @@ async function localTurn(route, { convId, text, send }) {
 async function startSync(kind, reason) {
   if (isSyncRunning(kind)) return { ok: false, error: "Ya se está sincronizando." };
   const settings = await getSettings();
+  // Modo ahorro: el sync va con Haiku, también el manual. Lo automático además lo frenan tick y onNovedad desde el 95 %.
+  const syncModel = backgroundSettings(settings, savingNow(settings, await getState())).syncModel;
   const prevCalendar = kind === "calendar" ? await readJson("calendar.json") : null;
   await updateState((s) => ({ ...s, lastRuns: { ...(s.lastRuns || {}), [kind]: new Date().toISOString() } }));
   broadcast({ type: "sync", kind, phase: "start", reason });
   jobLog.push({ at: new Date().toISOString(), kind, phase: "start", reason });
   const result = await runSync(kind, {
-    model: settings.syncModel || undefined,
+    model: syncModel || undefined,
     onProgress: (p) => { if (p.phase === "tool") broadcast({ type: "sync", kind, phase: "tool", tool: p.tool }); },
   });
   const summary = { ok: result.ok, at: new Date().toISOString(), error: result.error || null, count: result.count ?? null, limited: Boolean(result.limited), ms: result.ms, cost: result.cost ?? null, usage: result.usage || null };
@@ -557,8 +579,15 @@ async function tick() {
   try {
     const now = new Date();
     const [settings, state] = await Promise.all([getSettings(), getState()]);
+    // Modo ahorro: la decisión con datos frescos se guarda (con datos viejos manda la última). Desde el
+    // 95 % semanal los syncs del día no corren solos; los jobs son diarios, no hay frecuencia que bajar.
+    const sv = savingNow(settings, state, now);
+    if (!sv.stale && sv.decision.at && savingChanged(state.saving, sv.decision)) {
+      await updateState((s) => ({ ...s, saving: sv.decision }));
+      broadcast({ type: "saving", saving: sv });
+    }
     for (const job of Object.keys(JOBS)) {
-      if (isJobDue(job, { now, settings, state, startup: firstTick, running: isSyncRunning(job) })) {
+      if (sv.backgroundAllowed && isJobDue(job, { now, settings, state, startup: firstTick, running: isSyncRunning(job) })) {
         startSync(job, firstTick ? "arranque" : "horario").catch(() => {});
       }
     }
@@ -591,16 +620,18 @@ onRateLimitEvent((ev) => {
   (async () => {
     const settings = await getSettings();
     const now = new Date();
-    let usage = null, alertKey = null, st = null;
+    let usage = null, alertKey = null, st = null, sv = null;
     await updateState((s) => {
       usage = mergeUsage(s.usage, parsed, now);
       alertKey = weeklyAlertKey(usage, s.usageWeeklyAlerted || null, settings.usageAlertPct);
+      // Dato nuevo: el modo ahorro decide otra vez y la decisión queda guardada para cuando el dato envejezca.
+      sv = savingNow(settings, { ...s, usage }, now);
       // La base del uso de hoy: el primer dato semanal del día local (lib/usage.mjs).
-      st = { ...s, usage, usageDaily: dailyUsageSnapshot(s.usageDaily, usage, now), ...(alertKey ? { usageWeeklyAlerted: alertKey } : {}) };
+      st = { ...s, usage, usageDaily: dailyUsageSnapshot(s.usageDaily, usage, now), saving: sv.decision, ...(alertKey ? { usageWeeklyAlerted: alertKey } : {}) };
       return st;
     });
     const opts = usageOpts(st, settings);
-    broadcast({ type: "usage", usage, view: usageView(usage, now, opts), summary: usageSummary(usage, now, opts) });
+    broadcast({ type: "usage", usage, view: usageView(usage, now, opts), summary: usageSummary(usage, now, opts), saving: sv });
     if (alertKey) {
       const { item, notice } = usageAlert({ key: alertKey, pct: usage.windows.seven_day.pct, alertPct: settings.usageAlertPct, now });
       await updateNovedades((doc) => { doc.items.unshift(item); return doc; });
@@ -974,7 +1005,7 @@ const server = http.createServer(async (req, res) => {
     if (m === "GET" && pathname === "/api/usage") {
       const [st, settings] = await Promise.all([getState(), getSettings()]);
       const now = new Date(), opts = usageOpts(st, settings);
-      return json(res, 200, { usage: st.usage || null, view: usageView(st.usage, now, opts), summary: usageSummary(st.usage, now, opts) });
+      return json(res, 200, { usage: st.usage || null, view: usageView(st.usage, now, opts), summary: usageSummary(st.usage, now, opts), saving: savingNow(settings, st, now) });
     }
     if (m === "GET" && pathname === "/lib/notes.mjs") {
       res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" });
@@ -1143,7 +1174,9 @@ const server = http.createServer(async (req, res) => {
       if (item.source !== "teams" && item.source !== "outlook") return json(res, 400, { error: "Solo se lee completo un mensaje de Teams u Outlook." });
       if (item.full && item.full.status === "leyendo") return json(res, 409, { error: "Ya lo estoy leyendo." });
       if (item.full && item.full.status === "ok") return json(res, 200, { ok: true, status: "ok" });
-      const r = await fullReadFor(item, await getSettings(), { manual: true });
+      // Manual: con el tope normal y nunca frenado, pero con Haiku si el modo ahorro está prendido.
+      const frSettings = await getSettings();
+      const r = await fullReadFor(item, { ...frSettings, syncModel: backgroundSettings(frSettings, savingNow(frSettings, await getState())).syncModel }, { manual: true });
       r.done.catch((e) => console.error("leer completo:", e));
       if (r.status === "cupo") return json(res, 429, { error: "Llegué al tope de lecturas completas de hoy.", status: "cupo" });
       return json(res, 202, { ok: true, status: r.status });

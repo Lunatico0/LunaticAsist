@@ -183,6 +183,56 @@ test("LiveChat.start: misma conversación con otra sesión (reanudación liviana
   }
 });
 
+test("LiveChat.restartLater: sin ningún turno completo en esa sesión reinicia con --session-id; con uno, con --resume", async () => {
+  const { LiveChat } = await import("../lib/livechat.mjs");
+  const { mock } = await import("node:test");
+  const env = { ...process.env };
+  process.env.ASISTENTE_NO_DESKTOP = "1";
+  process.env.ASISTENTE_FAKE_CLAUDE = process.execPath;
+  const sp = await fakeSpawn();
+  const argsSeen = [];
+  const lc = new LiveChat({ cwd: process.cwd(), spawnFn: (bin, args, opts) => { argsSeen.push(args); return sp.fn(bin, args, opts); } });
+  const at = (a, f) => (a.includes(f) ? a[a.indexOf(f) + 1] : null);
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    // Sesión liviana recién rotada: arrancó con --session-id y muere antes de su primer turno.
+    lc.start({ convId: CONV, sessionId: "s2", resume: false, systemPrompt: "ROL\n\n[Retomo...]", primed: true, model: "opus" });
+    sp.spawned[0].exitCode = 1;
+    lc.restartLater();
+    mock.timers.tick(10 * 60000);
+    assert.equal(argsSeen.length, 2, "reinició");
+    let a = argsSeen[1];
+    assert.equal(at(a, "--session-id"), "s2", "la sesión todavía no existe: --resume fallaría");
+    assert.equal(at(a, "--resume"), null);
+    assert.equal(at(a, "--append-system-prompt"), "ROL\n\n[Retomo...]", "mismo systemPrompt");
+    assert.equal(at(a, "--model"), "opus");
+    assert.equal(lc.primed, true, "y sigue cebada con el contexto liviano");
+
+    // Completa un turno (un despertar): la sesión ya existe y el próximo reinicio la retoma.
+    lc.onEvent({ type: "assistant", message: { content: [{ type: "text", text: "ok" }] } });
+    lc.onEvent({ type: "result", is_error: false, result: "ok", total_cost_usd: 0.1 });
+    sp.spawned[1].exitCode = 1;
+    lc.restartLater();
+    mock.timers.tick(10 * 60000);
+    a = argsSeen[2];
+    assert.equal(at(a, "--resume"), "s2");
+    assert.equal(at(a, "--session-id"), null);
+
+    // Arrancó retomando una sesión que ya existía: sigue con --resume aunque no haya turno nuevo.
+    const lc2 = new LiveChat({ cwd: process.cwd(), spawnFn: (bin, args, opts) => { argsSeen.push(args); return sp.fn(bin, args, opts); } });
+    lc2.start({ convId: CONV, sessionId: "s1", resume: true, systemPrompt: "ROL" });
+    sp.spawned.at(-1).exitCode = 1;
+    lc2.restartLater();
+    mock.timers.tick(10 * 60000);
+    assert.equal(at(argsSeen.at(-1), "--resume"), "s1");
+    lc2.child = null;
+  } finally {
+    mock.timers.reset();
+    lc.child = null;
+    for (const k of ["ASISTENTE_NO_DESKTOP", "ASISTENTE_FAKE_CLAUDE"]) { if (k in env) process.env[k] = env[k]; else delete process.env[k]; }
+  }
+});
+
 test("applyWakeCost: el costo de un despertar suma al total de la conversación", async () => {
   const { applyWakeCost } = await import("../lib/livechat.mjs");
   const c = { claudeCostTotal: 11.61 };

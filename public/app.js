@@ -4,7 +4,7 @@ import { renderMarkdown, stripActionBlocks, codeBlocks, quoteBlocks, quoteClipbo
 import { ghostFor, tabComplete, createDrafts } from "/suggest.js";
 import * as T from "/lib/time.mjs";
 import { computePrep, describePrep } from "/lib/prep.mjs";
-import { usageView, usageSummary } from "/lib/usage.mjs";
+import { usageView, usageSummary, savingState, savingText, staleText } from "/lib/usage.mjs";
 import * as H from "/hoy.js";
 // Import tolerante: con un server viejo (sin /lib/notes.mjs) la app sigue andando, solo sin el bloque de mejoras.
 const NOTES = await import("/lib/notes.mjs").catch(() => null);
@@ -219,7 +219,20 @@ function usageMeter() {
       <div class="uhead"><span>${w.label}</span><span class="mono">${w.pct === null ? "sin dato" : w.pct + " %"}</span></div>
       <div class="ubar" role="meter" aria-label="${w.label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${w.pct ?? 0}"${w.pct === null ? ' aria-valuetext="sin dato"' : ""}><i style="width:${w.pct ?? 0}%"></i></div>
       <p class="umeta">${w.levelText ? `<strong>${w.levelText}.</strong> ` : ""}${esc(w.reset)}</p></div>`).join("")}
-    <p class="umeta">${esc(v.updated)}. Solo se actualiza cuando corre Claude.</p></div>`;
+    <p class="umeta">${esc(v.updated)}. Solo se actualiza cuando corre Claude.</p>${savingLine()}</div>`;
+}
+/**
+ * Modo ahorro (lib/usage.mjs savingState), recalculado en el momento: así "uso de hace N h" sigue
+ * la hora. prev es la última decisión que guardó el server (manda cuando el dato está viejo).
+ */
+function savingUI() {
+  return savingState({ usage: S.usage, now: new Date(), setting: S.settings && S.settings.savingMode, prev: (S.saving && S.saving.decision) || null });
+}
+/** Chips del modo ahorro y del dato viejo, junto al medidor de uso. */
+function savingChips() {
+  const sv = savingUI();
+  const st = staleText(sv);
+  return `${sv.on ? `<span title="${esc(savingText(sv))}">${chip(sv.backgroundAllowed ? "warning" : "danger", "Ahorro", { icon: "alert" })}</span>` : ""}${st ? `<span title="Claude manda el uso solo cuando corre: el modo ahorro sigue con la última lectura">${chip("neutral", st, { icon: "clock" })}</span>` : ""}`;
 }
 function refreshUsage() {
   for (const el of document.querySelectorAll("[data-usage-slot]")) el.innerHTML = usageMeter();
@@ -278,6 +291,12 @@ function liveState() {
   const meta = convMeta();
   return H.liveLine({ streaming: S.chat.streaming, hasConv: Boolean(S.chat.conv && S.chat.conv.messages.length), warmMin: meta ? meta.warmMin : undefined });
 }
+/** Línea del modo ahorro y del dato viejo para el popover y Ajustes; "" si no hay nada que decir. */
+function savingLine() {
+  const sv = savingUI();
+  const parts = [savingText(sv), sv.stale ? `Dato de uso de hace ${sv.staleHours} h: no prende ni apaga el modo ahorro.` : ""].filter(Boolean);
+  return parts.length ? `<p class="xs saving-line">${parts.map(esc).join(" ")}</p>` : "";
+}
 function usagePop() {
   const v = usageView(S.usage, new Date());
   const wk = H.wakesView(S.status && S.status.wakes);
@@ -290,6 +309,7 @@ function usagePop() {
   return `<div class="lg-glass pop" data-level="3" role="dialog" aria-label="Uso y estado" id="pop-usage" style="width:320px">
     <div class="row between"><span class="sm">Asistente</span>${assistantChip()}</div>
     ${["five_hour", "seven_day"].map((k) => { const w = v[k]; return urow(k === "five_hour" ? "Sesión de 5 h" : "Semanal", w.pct, w.level, `${w.levelText ? `<strong>${esc(w.levelText)}.</strong> ` : ""}${esc(w.reset)}`, w.pct === null ? "sin dato" : w.pct + " %"); }).join("")}
+    ${savingLine()}
     ${urow("Despertares automáticos hoy", wk.pct, wk.pct >= 100 ? "danger" : "ok", wk.off ? "Apagados en Ajustes: lo que contestan las sesiones espera tu próximo mensaje" : "Pasado el tope, lo que contestan las sesiones espera tu próximo mensaje", esc(wk.text))}
     <hr class="divider">
     <div class="col" style="gap:6px">
@@ -312,7 +332,7 @@ function renderTopbar() {
   bar.innerHTML = `<span class="lg-brand-mark" aria-hidden="true">${esc(brandMark())}</span>${wide ? `<span class="lg-brand-name brand-name">${esc(S.profile.appName)}</span>` : ""}
     <nav class="tabs" aria-label="Secciones">${TABS.map((t) => { const c = t.count ? t.count() : 0; return `<a href="#/${t.to}"${S.route === t.to ? ' aria-current="page"' : ""}>${esc(t.label)}${c ? `<span class="count" aria-label="${c} ${c === 1 ? "cosa te espera" : "cosas te esperan"}">${c}</span>` : ""}</a>`; }).join("")}</nav>
     <span class="grow"></span>
-    ${meetPill(wide)}${dayPill()}${usagePill()}
+    ${meetPill(wide)}${dayPill()}${savingChips()}${usagePill()}
     <a class="icon-link" href="#/ajustes" aria-label="Ajustes" title="Ajustes"${S.route === "ajustes" ? ' aria-current="page"' : ""}>${icon("sliders")}</a>
     ${popOpen === "meet" ? meetPop() : popOpen === "usage" ? usagePop() : ""}`;
   placePop();
@@ -369,7 +389,7 @@ async function loadAll() {
   const [status, plan, calendar, inbox, personal, novedades] = await Promise.all([api("GET", "/api/status"), api("GET", "/api/plan"), api("GET", "/api/calendar"), api("GET", "/api/inbox"), api("GET", "/api/personal"), api("GET", "/api/novedades")]);
   Object.assign(S, { status, plan, calendar, inbox, personal, novedades, settings: status.settings });
   await Promise.all([loadNotes(), loadQueue(), loadSessions()]);
-  try { S.usage = (await api("GET", "/api/usage")).usage; } catch { S.usage = null; }
+  try { const u = await api("GET", "/api/usage"); S.usage = u.usage; S.saving = u.saving || null; } catch { S.usage = null; S.saving = null; }
   applyTheme(status.settings.theme);
   if (status.closing && status.closing.pending) openClosing();
 }
@@ -1239,7 +1259,9 @@ function liveHtml() {
   const spent = H.formatUsd(H.costOn(S.chat.conv && S.chat.conv.messages, T.localDateKey(), (ts) => T.localDateKey(new Date(ts))));
   const fr = H.fullResumeOffer({ meta: convMeta(), streaming: S.chat.streaming, armed: Boolean(S.chat.conv) && S.chat.fullResume === S.chat.conv.id });
   const full = fr.show ? btn(fr.label, { variant: fr.pressed ? "primary" : "ghost", size: "sm", attrs: `data-full-resume aria-pressed="${fr.pressed}" title="El próximo mensaje retoma la sesión con todo el contexto (cuesta más)"` }) : "";
-  return `<span class="dot" data-tone="${ll.tone}" aria-hidden="true"></span><span class="grow">${esc(ll.text)}</span>${full}${spent ? `<span class="mono">${esc(spent)} hoy</span>` : ""}`;
+  const sv = savingUI();
+  const saving = sv.on ? `<span title="${esc(savingText(sv) + " El chat sigue con tu modelo; lo de fondo pasa a Haiku.")}">${chip(sv.backgroundAllowed ? "warning" : "danger", "Ahorro", { icon: "alert" })}</span>` : "";
+  return `<span class="dot" data-tone="${ll.tone}" aria-hidden="true"></span><span class="grow">${esc(ll.text)}</span>${saving}${full}${spent ? `<span class="mono">${esc(spent)} hoy</span>` : ""}`;
 }
 function paintLive() {
   const el = $("#live");
@@ -2043,6 +2065,10 @@ const AJ_BODY = {
       </div>
       ${ajSwitch("liveChat", s.liveChat !== false, "Proceso vivo del chat", "La conversación activa queda abierta en Claude: las sesiones le contestan por SendMessage y el asistente las procesa solo, aunque no le escribas.")}
       ${ajField("wakeMax", "Tope de despertares automáticos por día", ajNumber("wakeMax", s.autoWakeDailyMax ?? 15, `hoy van ${wakes}`, 'min="0" max="200" step="1"'), "Pasado el tope, lo que contestan las sesiones espera tu próximo mensaje, sin gastar. 0 lo apaga.")}
+      <div class="aj-card"><span class="strong">Modo ahorro</span>
+        <p class="help">Automático: se prende si vas más de 15 puntos adelantado en la semanal o la ventana de 5 h pasa el 80 %, y se apaga solo cuando volvés al ritmo. Prendido, lo de fondo (syncs, lecturas, turnos de sesión) usa Haiku y corre la mitad de veces; tu chat sigue con tu modelo. Con la semanal en 95 % no corro nada de fondo, lo manual sigue andando. Nunca: también saca ese corte.</p>
+        <div>${segmented("savingMode", [{ value: "auto", label: "Automático" }, { value: "always", label: "Siempre" }, { value: "never", label: "Nunca" }], s.savingMode || "auto", "Modo ahorro")}</div>
+      </div>
       <div class="aj-card" data-tone="warning"><span class="strong">Conversación fría: qué hago con las respuestas</span>
         <p class="help">Después de 30 min sin hablar, la retomo en una sesión nueva con un resumen y los últimos mensajes, en vez de recargar todo el contexto. Preguntarme: te dejo en Te necesitan el costo estimado y vos decidís. Esperar siempre: la respuesta espera tu próximo mensaje, sin gastar.</p>
         <div>${segmented("coldPolicy", [{ value: "preguntar", label: "Preguntarme" }, { value: "esperar", label: "Esperar siempre" }], s.coldPolicy || "esperar", "Respuestas con la conversación fría")}</div>
@@ -2122,6 +2148,7 @@ function paintAj() {
   bindSegmented(sc, "prov", (v) => save({ provider: v }));
   bindSegmented(sc, "teamsBubble", (v) => save({ teamsBubble: v }));
   bindSegmented(sc, "coldPolicy", (v) => save({ coldPolicy: v }));
+  bindSegmented(sc, "savingMode", (v) => save({ savingMode: v }, true));
   bindSegmented(sc, "theme", (v) => { applyTheme(v); renderSidebar(); save({ theme: v }); });
   const on = (id, fn) => { const el = $("#" + id, sc); if (el) el.addEventListener("change", () => fn(el.value, el)); };
   on("vac", (v) => save({ vacationUntil: v || null }, true));
@@ -2315,7 +2342,8 @@ function connectEvents() {
     const ev = JSON.parse(m.data);
     if (ev.type === "closing") openClosing(Boolean(ev.test));
     else if (ev.type === "shutdown") { es.close(); if (!S.off) showOff(); }
-    else if (ev.type === "usage") { S.usage = ev.usage; refreshUsage(); }
+    else if (ev.type === "usage") { S.usage = ev.usage; if (ev.saving) S.saving = ev.saving; refreshUsage(); paintLive(); }
+    else if (ev.type === "saving") { S.saving = ev.saving; refreshUsage(); paintLive(); }
     else if (ev.type === "settings") {
       S.settings = ev.settings;
       if (S.status) S.status.settings = ev.settings;

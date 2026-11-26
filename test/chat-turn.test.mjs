@@ -451,6 +451,22 @@ test("runSessionTurn: arranque liviano con wakeModel; caliente sigue con el mode
   chat.setClaudeRunner(null);
 });
 
+test("runSessionTurn en modo ahorro: el turno de fondo que arranca sesión va con Haiku; el chat con vos no cambia", async () => {
+  const { savingState, backgroundSettings } = await import("../lib/usage.mjs");
+  const s = { ...settings, claudeModel: "opus", wakeModel: "sonnet" };
+  const sv = savingState({ usage: null, now: new Date(), setting: "always" });
+  const cold = await startedConv(2);
+  await chat.appendAgentReply(cold.id, { from: "api", text: "deploy listo" });
+  let calls = fakeClaude();
+  await chat.runSessionTurn({ convId: cold.id, settings: backgroundSettings(s, sv) });
+  assert.equal(argAfter(calls[0].args, "--model"), "haiku");
+  const conv = await startedConv(2);
+  calls = fakeClaude();
+  await chat.sendChat({ convId: conv.id, text: "¿y mañana?", settings: s, send: noop });
+  assert.equal(argAfter(calls[0].args, "--model"), "opus", "el chat sigue con tu modelo");
+  chat.setClaudeRunner(null);
+});
+
 // ---------- vivo en sesión liviana: el contexto va en el arranque, así un despertar no responde a ciegas ----------
 
 test("liveSystemPrompt: la sesión liviana arranca el vivo con el digest y los últimos mensajes; si no, solo el rol", async () => {

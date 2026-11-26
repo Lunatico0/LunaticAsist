@@ -146,3 +146,134 @@ test("usageSummary: una línea para el tooltip del widget", async () => {
     "Uso de Claude\nSesión 5 h: 21 %, se reinicia a las 14:20\nSemanal: 3 %, se reinicia el mié 25 4:00\nactualizado hace 15 min");
   assert.equal(usageSummary(null, new Date()), "Uso de Claude: sin datos todavía");
 });
+
+// ---------- 1.4 modo ahorro ----------
+// Semana al 50 %: el reinicio semanal es en 3,5 días. Ventana de 5 h que se reinicia en 2 h.
+const NOW = new Date("2026-11-26T15:00:00Z");
+const HOUR = 3600000;
+const atMs = (ms) => new Date(NOW.getTime() + ms).toISOString();
+function usageAt({ weekly = 10, five = 10, ageMs = 0, weekResetIn = 3.5 * 24 * HOUR, fiveResetIn = 2 * HOUR } = {}) {
+  const at = atMs(-ageMs);
+  return { status: "allowed", at, windows: {
+    five_hour: { pct: five, resetsAt: atMs(fiveResetIn), at },
+    seven_day: { pct: weekly, resetsAt: atMs(weekResetIn), at },
+  } };
+}
+
+test("savingState: adelantado es el % semanal usado menos el % de semana transcurrida; prende con más de 15 puntos", async () => {
+  const { savingState } = await import("../lib/usage.mjs");
+  const off = savingState({ usage: usageAt({ weekly: 65 }), now: NOW, setting: "auto" });
+  assert.equal(off.aheadPts, 15);
+  assert.equal(off.weeklyPct, 65);
+  assert.equal(off.on, false, "15 justo no alcanza");
+  assert.equal(off.backgroundModel, null);
+  assert.equal(off.intervalFactor, 1);
+  const on = savingState({ usage: usageAt({ weekly: 66 }), now: NOW, setting: "auto" });
+  assert.equal(on.aheadPts, 16);
+  assert.equal(on.on, true);
+  assert.equal(on.reason, "adelantado");
+  assert.equal(on.backgroundModel, "haiku");
+  assert.equal(on.intervalFactor, 2);
+  assert.equal(on.backgroundAllowed, true);
+  assert.equal(on.stale, false);
+  assert.equal(on.staleHours, null);
+});
+
+test("savingState: la ventana de 5 h prende desde el 80 %", async () => {
+  const { savingState } = await import("../lib/usage.mjs");
+  assert.equal(savingState({ usage: usageAt({ five: 79 }), now: NOW }).on, false);
+  const sv = savingState({ usage: usageAt({ five: 80 }), now: NOW });
+  assert.equal(sv.on, true);
+  assert.equal(sv.reason, "ventana");
+  assert.equal(sv.windowPct, 80);
+  const both = savingState({ usage: usageAt({ five: 90, weekly: 70 }), now: NOW });
+  assert.deepEqual(both.reasons, ["adelantado", "ventana"]);
+});
+
+test("savingState: se apaga solo al volver al ritmo con la ventana bajo 80, o cuando la ventana se reinicia", async () => {
+  const { savingState } = await import("../lib/usage.mjs");
+  const prev = savingState({ usage: usageAt({ five: 85 }), now: NOW }).decision;
+  assert.equal(prev.on, true);
+  assert.equal(savingState({ usage: usageAt({ five: 40, weekly: 50 }), now: NOW, prev }).on, false, "dato nuevo, al ritmo y ventana baja");
+  assert.equal(savingState({ usage: usageAt({ five: 40, weekly: 70 }), now: NOW, prev }).on, true, "sigue adelantado");
+  // La ventana ya se reinició (su resetsAt pasó): cuenta como 0 aunque el dato sea de antes.
+  const reset = savingState({ usage: usageAt({ five: 85, fiveResetIn: -10 * 60000, ageMs: 30 * 60000 }), now: NOW, prev });
+  assert.equal(reset.windowPct, 0);
+  assert.equal(reset.on, false);
+});
+
+test("savingState: un dato de más de 2 h es viejo, avisa hace cuánto y no prende ni apaga el modo", async () => {
+  const { savingState } = await import("../lib/usage.mjs");
+  const fresh = savingState({ usage: usageAt({ weekly: 70, ageMs: 119 * 60000 }), now: NOW });
+  assert.equal(fresh.stale, false, "1 h 59 todavía sirve");
+  const onPrev = savingState({ usage: usageAt({ weekly: 70 }), now: NOW }).decision;
+  const offPrev = savingState({ usage: usageAt({ weekly: 10 }), now: NOW }).decision;
+  // Mismo dato viejo (3 h) que diría "apagado": manda el último estado decidido con datos frescos.
+  const old = usageAt({ weekly: 10, ageMs: 3 * HOUR });
+  const kept = savingState({ usage: old, now: NOW, prev: onPrev });
+  assert.equal(kept.stale, true);
+  assert.equal(kept.staleHours, 3);
+  assert.equal(kept.on, true, "no lo apaga");
+  assert.equal(kept.reason, "adelantado");
+  const oldHigh = usageAt({ weekly: 90, ageMs: 3 * HOUR });
+  assert.equal(savingState({ usage: oldHigh, now: NOW, prev: offPrev }).on, false, "no lo prende");
+  assert.equal(savingState({ usage: oldHigh, now: NOW, prev: null }).on, false, "sin estado previo queda apagado");
+  assert.deepEqual(savingState({ usage: old, now: NOW, prev: onPrev }).decision, onPrev, "la decisión guardada no cambia con datos viejos");
+  // Viejo pero la ventana que lo prendió ya se reinició: eso sí se sabe sin dato nuevo.
+  const winPrev = savingState({ usage: usageAt({ five: 85 }), now: NOW }).decision;
+  const oldWin = usageAt({ five: 85, ageMs: 3 * HOUR, fiveResetIn: -HOUR });
+  assert.equal(savingState({ usage: oldWin, now: NOW, prev: winPrev }).on, false);
+  const none = savingState({ usage: null, now: NOW });
+  assert.equal(none.on, false);
+  assert.equal(none.stale, false, "sin datos no es viejo: es sin datos");
+});
+
+test("savingState: desde el 95 % semanal no corre nada de fondo", async () => {
+  const { savingState } = await import("../lib/usage.mjs");
+  assert.equal(savingState({ usage: usageAt({ weekly: 94 }), now: NOW }).backgroundAllowed, true);
+  const cut = savingState({ usage: usageAt({ weekly: 95 }), now: NOW });
+  assert.equal(cut.backgroundAllowed, false);
+  assert.equal(cut.on, true);
+  assert.equal(savingState({ usage: usageAt({ weekly: 96, ageMs: 5 * HOUR }), now: NOW }).backgroundAllowed, false, "la semanal solo sube hasta el reinicio: el corte vale con dato viejo");
+  assert.equal(savingState({ usage: usageAt({ weekly: 96, weekResetIn: -HOUR, ageMs: 5 * HOUR }), now: NOW }).backgroundAllowed, true, "semana reiniciada");
+});
+
+test("savingState: siempre lo fuerza; nunca lo apaga y tampoco corta en 95 %", async () => {
+  const { savingState } = await import("../lib/usage.mjs");
+  const always = savingState({ usage: usageAt({ weekly: 10 }), now: NOW, setting: "always" });
+  assert.equal(always.on, true);
+  assert.equal(always.reason, "siempre");
+  assert.equal(always.backgroundModel, "haiku");
+  assert.equal(always.intervalFactor, 2);
+  assert.equal(savingState({ usage: null, now: NOW, setting: "always" }).on, true, "sin datos también");
+  const never = savingState({ usage: usageAt({ weekly: 99, five: 99 }), now: NOW, setting: "never" });
+  assert.equal(never.on, false);
+  assert.equal(never.backgroundAllowed, true);
+  assert.equal(never.backgroundModel, null);
+  assert.equal(never.intervalFactor, 1);
+  assert.equal(never.decision.on, true, "la decisión automática se sigue guardando para cuando vuelva a automático");
+});
+
+test("savingText y staleText: el aviso del chat y el chip del dato viejo", async () => {
+  const { savingState, savingText, staleText } = await import("../lib/usage.mjs");
+  assert.equal(savingText(savingState({ usage: usageAt({ weekly: 70 }), now: NOW })), "Modo ahorro: vas 20 puntos adelantado esta semana.");
+  assert.equal(savingText(savingState({ usage: usageAt({ five: 85 }), now: NOW })), "Modo ahorro: ventana de 5 h al 85 %.");
+  assert.equal(savingText(savingState({ usage: usageAt({ weekly: 96 }), now: NOW })), "Modo ahorro: semanal al 96 %, no corro nada de fondo hasta el reinicio. Lo manual sigue andando.");
+  assert.equal(savingText(savingState({ usage: null, now: NOW, setting: "always" })), "Modo ahorro: prendido a mano en Ajustes.");
+  assert.equal(savingText(savingState({ usage: usageAt(), now: NOW })), "");
+  assert.equal(staleText(savingState({ usage: usageAt({ ageMs: 3 * HOUR }), now: NOW })), "uso de hace 3 h");
+  assert.equal(staleText(savingState({ usage: usageAt(), now: NOW })), "");
+  assert.doesNotMatch(savingText(savingState({ usage: usageAt({ weekly: 90, five: 99 }), now: NOW })), /[\u2013\u2014]/);
+});
+
+test("backgroundSettings: en modo ahorro lo de fondo va con Haiku y a la mitad; con el corte, sin despertares ni lecturas", async () => {
+  const { savingState, backgroundSettings } = await import("../lib/usage.mjs");
+  const base = { claudeModel: "opus", syncModel: "sonnet", wakeModel: "sonnet", autoWakeDailyMax: 15, fullReadDailyMax: 20 };
+  assert.deepEqual(backgroundSettings(base, savingState({ usage: usageAt(), now: NOW })), base, "apagado: igual");
+  const on = backgroundSettings(base, savingState({ usage: usageAt({ weekly: 70 }), now: NOW }));
+  assert.deepEqual(on, { claudeModel: "opus", syncModel: "haiku", wakeModel: "haiku", autoWakeDailyMax: 7, fullReadDailyMax: 10 }, "el chat sigue con su modelo");
+  const cut = backgroundSettings(base, savingState({ usage: usageAt({ weekly: 96 }), now: NOW }));
+  assert.equal(cut.autoWakeDailyMax, 0);
+  assert.equal(cut.fullReadDailyMax, 0);
+  assert.equal(base.syncModel, "sonnet", "no muta los ajustes");
+});

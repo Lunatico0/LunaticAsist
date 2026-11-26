@@ -66,6 +66,21 @@ test("coldPolicy: esperar por defecto; solo esperar o preguntar", async () => {
   assert.match(bad.errors.join(" "), /conversación fría/);
 });
 
+test("savingMode: automático por defecto; solo auto, always o never", async () => {
+  const { DEFAULT_SETTINGS } = await import("../lib/schedule.mjs");
+  assert.equal(DEFAULT_SETTINGS.savingMode, "auto");
+  assert.equal((await getSettings()).savingMode, "auto");
+  for (const v of ["always", "never", "auto"]) {
+    assert.equal((await saveSettings({ savingMode: v })).ok, true, v);
+    assert.equal((await getSettings()).savingMode, v);
+  }
+  assert.equal((await saveSettings({ savingMode: "never" })).ok, true);
+  for (const v of ["siempre", "", null, 1]) assert.equal((await saveSettings({ savingMode: v })).ok, false, String(v));
+  assert.match((await saveSettings({ savingMode: "x" })).errors.join(" "), /ahorro/i);
+  assert.equal((await getSettings()).savingMode, "never", "un valor inválido no pisa el guardado");
+  await saveSettings({ savingMode: "auto" });
+});
+
 test("usageAlertPct: 80 por defecto; entero de 50 a 100", async () => {
   assert.equal((await getSettings()).usageAlertPct, 80);
   assert.equal((await saveSettings({ usageAlertPct: 90 })).ok, true);
