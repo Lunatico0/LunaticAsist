@@ -1,7 +1,7 @@
 import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resolveMeeting, computePrep, recomputePlanTimes, dueReminders, describePrep, setMeetingPrep, meetingPrepState, snoozePrep, prepRemindersDue } from "../lib/prep.mjs";
+import { resolveMeeting, computePrep, recomputePlanTimes, dueReminders, describePrep, setMeetingPrep, meetingPrepState, snoozePrep, prepRemindersDue, meetingItems } from "../lib/prep.mjs";
 import { applyPlan } from "../lib/actions.mjs";
 
 const UX = { id: "AAMk-ux", subject: "UX Meet Estudio", start: "2026-11-18T17:30:00Z", end: "2026-11-18T17:45:00Z", isAllDay: false, isCancelled: false };
@@ -205,4 +205,20 @@ test("prepRemindersDue: el pospuesto vuelve a su hora con dueReminders y se desc
   assert.deepEqual(late, { due: [], snoozes: [] }, "la reunión ya empezó: se descarta");
   const fresh = prepRemindersDue(plan, events, new Date("2026-11-18T15:30:30Z"), new Set(), [], 120);
   assert.deepEqual(fresh.due.map((d) => [d.key, d.snoozed]), [[key, false]], "los nuevos siguen saliendo");
+});
+
+test("dueReminders trae la reunión entera (el brief la necesita)", () => {
+  const plan = { version: 1, days: { "2026-11-18": [item()] } };
+  const [d] = dueReminders(plan, events, new Date("2026-11-18T16:00:00Z"), new Set(), 120);
+  assert.equal(d.event, UX);
+});
+
+test("meetingItems: los items del plan ligados a la reunión, con fecha y estado", () => {
+  const plan = { version: 1, days: { "2026-11-18": [item(), { id: "p18-1", time: "08:00", text: "Deploy", done: false }, item({ id: "p18-4", text: "Mandar la minuta", done: true, time: "12:00" })] } };
+  assert.deepEqual(meetingItems(plan, UX, events), [
+    { date: "2026-11-18", id: "p18-3", text: "Pretest de la demo de UX", time: null, done: false },
+    { date: "2026-11-18", id: "p18-4", text: "Mandar la minuta", time: "12:00", done: true },
+  ]);
+  assert.deepEqual(meetingItems(plan, DAILY, events), []);
+  assert.deepEqual(meetingItems(null, UX, events), []);
 });

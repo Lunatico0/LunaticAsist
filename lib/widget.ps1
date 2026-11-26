@@ -92,6 +92,9 @@ public class AsistenteWidget {
   double anchorX, anchorY; IntPtr hwnd, bhwnd;
   List<string> sugs = new List<string>(); bool sugOff = false;
   bool streaming = false, pendingSeen = false; string openHash = "#/chat";
+  // "¿Cómo salió?" (lib/debrief.mjs): un aviso "reply" con view.send manda lo que escribís a esa ruta del
+  // server (no al chat), con view.sendId; la respuesta es otra burbuja con el resultado.
+  string sendPath = null, sendId = null;
   DispatcherTimer closeTimer;
   // Sonido: el server manda el nivel en cada aviso ("fuerte", "suave" o nada) y acá solo se reproduce
   // sounds/<nivel>.wav. Si el aviso no se abre (badge visible) vuelve a sonar cada repeat.everyMs, hasta
@@ -446,6 +449,7 @@ public class AsistenteWidget {
     var tone = B(color != null && HEX.IsMatch(color) ? color : "#2DD4BF");
     dot.Fill = tone; titleTb.Foreground = tone; badge.Fill = tone;
     var notice = noticeLayout = S(view, "layout") == "notice";
+    sendPath = notice ? null : S(view, "send"); sendId = notice ? null : S(view, "sendId");
     titleTb.Text = notice ? (S(view, "label") ?? title) : title;
     headingTb.Text = notice ? title : ""; headingTb.Visibility = notice ? Visibility.Visible : Visibility.Collapsed;
     var quote = notice && Flag(view, "quote");
@@ -507,6 +511,15 @@ public class AsistenteWidget {
     var act = S(b, "act"); var id = S(b, "id"); var done = S(b, "done");
     pendingSeen = false; badge.Visibility = Visibility.Collapsed; repeatTimer.Stop();
     if (act == "dismiss") { HideBubble(false); return; }
+    // Borrador de seguimiento: copia y, si hay link de Teams, lo abre. Local: no va al server y los
+    // botones quedan para copiar otro borrador o Deshacer todo. Nunca escribe en Teams.
+    if (act == "copy") {
+      var ct = S(b, "copy"); var cu = S(b, "url");
+      if (ct != null) { try { Clipboard.SetText(ct); } catch (Exception ex) { Log("copiar: " + ex.Message); } }
+      if (cu != null) OpenUrl(cu);
+      statusTb.Text = done ?? "Copiado"; statusTb.Foreground = INK; statusTb.Visibility = Visibility.Visible;
+      RestartTimer(); return;
+    }
     if (act == "open") {
       var hash = S(b, "hash");
       if (hash != null && hash.StartsWith("#/")) { try { Process.Start(baseUrl + "/" + hash); } catch { } }
@@ -534,6 +547,10 @@ public class AsistenteWidget {
         } else if (act == "process" && id != null) {
           r = PostJson("/api/queue/" + Uri.EscapeDataString(id) + "/process", new Dictionary<string, object>(), out ok);
           if (ok && Flag(r, "empty")) msg = "Ya no había respuestas pendientes";
+        } else if (act == "undoall" && id != null) {
+          // Deshacer todo del "¿Cómo salió?": revierte todas las acciones del reparto de un clic.
+          r = PostJson("/api/debriefs/" + Uri.EscapeDataString(id) + "/undo", new Dictionary<string, object>(), out ok);
+          if (ok && S(r, "summary") != null) msg = S(r, "summary");
         } else r = new Dictionary<string, object> { { "error", "Ese botón no hace nada en esta versión del widget." } };
       } catch (Exception ex) { r = new Dictionary<string, object> { { "error", ex.Message } }; }
       // Ítem de la cola que ya estaba cerrado (409 con closed): cuenta como hecho, con el texto del server
@@ -577,10 +594,38 @@ public class AsistenteWidget {
     }
   }
 
+  // "¿Cómo salió?": lo que escribiste va a la ruta del aviso y vuelve la burbuja del resultado (con
+  // Deshacer todo). Sale aunque haya llegado otro aviso mientras repartía: es lo que pediste y ahí está
+  // el único Deshacer todo. Con error, el texto vuelve al input para reintentar.
+  void SendTo(string path, string id, string text) {
+    streaming = true; sendBtn.IsEnabled = false; input.Text = ""; SetSuggestions(new List<string>());
+    bodyTb.Text = "Repartiendo en el plan, seguimientos y notas…"; copyRow.Children.Clear();
+    RestartTimer();
+    var myGen = gen;
+    ThreadPool.QueueUserWorkItem(_ => {
+      bool ok = false; Dictionary<string, object> r = null;
+      try { r = PostJson(path, new Dictionary<string, object> { { "text", text }, { "eventId", id } }, out ok); }
+      catch (Exception ex) { r = new Dictionary<string, object> { { "error", ex.Message } }; }
+      object raw = null;
+      var result = ok && r != null && r.TryGetValue("notice", out raw) ? raw as Dictionary<string, object> : null;
+      var err = result != null ? null : (S(r, "error") ?? "No se pudo.");
+      win.Dispatcher.BeginInvoke(new Action(() => {
+        streaming = false; sendBtn.IsEnabled = true;
+        if (err != null) {
+          Log("reparto: " + err);
+          if (myGen != gen) return;
+          bodyTb.Text = err; input.Text = text; input.CaretIndex = text.Length; RestartTimer(); return;
+        }
+        ShowNotice(result);
+      }));
+    });
+  }
+
   // ---------- Responderle al asistente desde la burbuja ----------
   void Send() {
     var text = input.Text.Trim();
     if (text.Length == 0 || streaming) return;
+    if (sendPath != null && sendPath.StartsWith("/api/")) { SendTo(sendPath, sendId, text); return; }
     ToReply(); // si quedaba un aviso "notice", la respuesta va en el layout de respuesta
     streaming = true; sendBtn.IsEnabled = false; input.Text = ""; SetSuggestions(new List<string>());
     titleTb.Text = "Vos: " + (text.Length > 40 ? text.Substring(0, 40) + "…" : text);

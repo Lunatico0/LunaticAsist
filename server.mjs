@@ -33,8 +33,10 @@ import { classifyImportance, isTruncated, quotaAllows, teamsRunningFrom } from "
 import { diffCalendars } from "./lib/caldiff.mjs";
 import { runFullRead } from "./lib/fullread.mjs";
 import { UiaWatcher, logRaw } from "./lib/uiawatch.mjs";
-import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad, usageAlert, queueNotice } from "./lib/widget.mjs";
+import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad, usageAlert, queueNotice, debriefNotice, debriefResultNotice, prepWithBrief } from "./lib/widget.mjs";
 import { gateNotice, flushFocus } from "./lib/focus.mjs";
+import { ensureBrief, getBrief, readBriefs, briefLines } from "./lib/brief.mjs";
+import { debriefDue, runDebrief, undoDebrief } from "./lib/debrief.mjs";
 import { summaryFields, summaryOf, updateDigest, digestFor } from "./lib/summary.mjs";
 import { routeMessage } from "./lib/router.mjs";
 import { launchTerminal } from "./lib/terminal.mjs";
@@ -255,14 +257,33 @@ function notifyWidget(notice) {
   }).catch((e) => { console.error("modo foco:", e); sendWidget(notice); });
 }
 
-/** Al terminar la reunión, el resumen de lo que esperó (también sin avisos nuevos: lo llama tick). */
+/**
+ * Al terminar la reunión, el resumen de lo que esperó (también sin avisos nuevos: lo llama tick) y el
+ * "¿Cómo salió?" (4.2, lib/debrief.mjs). Si tocan los dos juntos van en una sola burbuja, nunca dos.
+ */
 function focusTick(now, settings) {
   widgetChain = widgetChain.then(async () => {
     const cal = await readJson("calendar.json");
-    sendWidget(await flushFocus({ settings, events: cal && cal.events, now }));
+    const events = (cal && cal.events) || [];
+    const sum = await flushFocus({ settings, events, now });
+    const ask = await debriefCheck(now, settings, events);
+    sendWidget(ask ? debriefNotice(ask, sum) : sum);
   }).catch((e) => console.error("modo foco:", e));
   return widgetChain;
 }
+
+/** La reunión de Outlook que terminó recién y no se preguntó (la marca como preguntada), o null. */
+async function debriefCheck(now, settings, events) {
+  if (!settings || settings.debriefPrompt === false) return null;
+  const st = await getState();
+  if (!assistantStatus(now, settings, st).on) return null;
+  const r = debriefDue(events, st.debriefAsked || [], now);
+  if (!r.ended.length) return null;
+  await updateState((s) => ({ ...s, debriefAsked: [...(s.debriefAsked || []), ...r.ended].slice(-200) }));
+  return r.event;
+}
+// Un reparto por vez: el segundo "¿Cómo salió?" mientras corre el primero recibe 409.
+let debriefBusy = false;
 
 // ---------- turno de sesión: lo que llega al buzón se resume al instante ----------
 // Uno por vez, después de un turno en curso (chat o vivo), y lo que llega junto va en uno solo.
@@ -860,15 +881,35 @@ async function prepTick(now, settings) {
     prepSent: [...(s.prepSent || []), ...fresh.map((d) => d.key)].slice(-200),
     prepSnoozed: (s.prepSnoozed || []).filter((x) => !ripe.some((o) => o.key === x.key && o.until === x.until)),
   }));
+  const ctx = { plan, events: (cal && cal.events) || [], settings, sv: savingNow(settings, st, now), now };
   for (const d of r.due) {
     const item = { id: `prep-${d.key}`, source: "asistente", kind: "prep", title: `Preparación: ${d.meeting}`, body: d.text, at: now.toISOString(), important: true, reason: "preparación", seen: false };
     if (!d.snoozed) {
       await updateNovedades((doc) => { doc.items.unshift(item); return doc; });
       broadcast({ type: "novedad", item });
     }
-    // El id va en la burbuja para que el widget pueda posponerla (POST /api/widget/snooze).
-    notifyWidget({ ...noticeFromNovedad(item), id: item.id });
+    // El id va en la burbuja para que el widget pueda posponerla (POST /api/widget/snooze). El brief
+    // (4.1) se arma en segundo plano: la burbuja sale cuando está (o sin él si falla).
+    const notice = { ...noticeFromNovedad(item), id: item.id };
+    meetingBrief(d, ctx)
+      .then((b) => notifyWidget(prepWithBrief(notice, briefLines(b))))
+      .catch((e) => { console.error("brief:", e); notifyWidget(notice); });
   }
+}
+
+/**
+ * Brief de la reunión de un recordatorio de preparación (lib/brief.mjs): lo local más, como mucho, una
+ * llamada corta a Teams. Uno pospuesto que vuelve usa el guardado, sin llamar de nuevo.
+ */
+async function meetingBrief(d, ctx) {
+  if (!d.event || !d.event.id) return null;
+  if (d.snoozed) return getBrief(d.event.id);
+  const b = await ensureBrief({
+    ...ctx, event: d.event, sessions: await sessionsWithGit(), projectNames: PROFILE.projects.names,
+    userNames: [PROFILE.user.name, PROFILE.user.displayName, PROFILE.user.fullName],
+  });
+  broadcast({ type: "data-changed" });
+  return b;
 }
 
 // ---------- inbox durable de respuestas de las sesiones ----------
@@ -1267,11 +1308,13 @@ const server = http.createServer(async (req, res) => {
 
     // ----- calendario e inbox -----
     if (m === "GET" && pathname === "/api/calendar") {
-      const [cal, plan, settings] = await Promise.all([readJson("calendar.json"), readJson("plan.json"), getSettings()]);
+      const [cal, plan, settings, briefs] = await Promise.all([readJson("calendar.json"), readJson("plan.json"), getSettings(), readBriefs()]);
       const doc = cal || { version: 1, events: [] };
       const events = doc.events || [];
-      // Cada reunión trae su preparación (si hay un item del plan ligado, con su anticipación).
-      return json(res, 200, { ...doc, events: events.map((e) => ({ ...e, prep: meetingPrepState(plan, e, settings.prepLeadMinutes, events) })) });
+      // Cada reunión trae su preparación (si hay un item del plan ligado, con su anticipación) y su brief
+      // (4.1) si ya se armó: { ...brief, lines } con las líneas listas para mostrar.
+      const briefOf = (e) => { const b = e.id && briefs[e.id]; return b ? { ...b, lines: briefLines(b) } : null; };
+      return json(res, 200, { ...doc, events: events.map((e) => ({ ...e, prep: meetingPrepState(plan, e, settings.prepLeadMinutes, events), brief: briefOf(e) })) });
     }
     // Preparación por reunión desde el Calendario: prende, ajusta o apaga el item del plan ligado.
     const cpm = /^\/api\/calendar\/([^/]+)\/prep$/.exec(pathname);
@@ -1439,6 +1482,36 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       notifyWidget({ kind: "test", title: body.title || APP_NAME, text: body.text || "Así te aviso desde el escritorio.", open: "#/hoy", suggestions: body.suggestions || [] });
       return json(res, 200, { ok: true, process: widget.stats });
+    }
+    // "¿Cómo salió?" (4.2): lo que contaste de la reunión va en UN turno que lo reparte en el plan,
+    // seguimientos, notas y borradores. Devuelve la burbuja del resultado (con Deshacer todo).
+    if (m === "POST" && pathname === "/api/debriefs") {
+      const { eventId, text } = await readBody(req, 64 * 1024);
+      if (typeof text !== "string" || !text.trim()) return json(res, 400, { error: "Contame algo de la reunión para repartirlo." });
+      if (text.length > 4000) return json(res, 400, { error: "Es demasiado largo: resumilo en unas líneas." });
+      const cal = await readJson("calendar.json");
+      const event = typeof eventId === "string" && ((cal && cal.events) || []).find((e) => e.id === eventId);
+      if (!event) return json(res, 404, { error: "No encontré esa reunión en el calendario." });
+      if (debriefBusy) return json(res, 409, { error: "Ya estoy repartiendo otra reunión: probá en un rato." });
+      debriefBusy = true;
+      try {
+        const [settings, state] = await Promise.all([getSettings(), getState()]);
+        // Es un pedido tuyo: corre también en el corte del 95 %, con el modelo de fondo (Haiku en ahorro).
+        const model = backgroundSettings(settings, savingNow(settings, state)).syncModel;
+        const r = await runDebrief({ event, text, model });
+        if (!r.ok) return json(res, r.status || 502, { error: `No pude repartirlo: ${r.error}` });
+        broadcast({ type: "data-changed" });
+        return json(res, 200, { ok: true, debrief: r.debrief, notice: debriefResultNotice(r.debrief) });
+      } finally {
+        debriefBusy = false;
+      }
+    }
+    const dbu = /^\/api\/debriefs\/([^/]+)\/undo$/.exec(pathname);
+    if (dbu && m === "POST") {
+      const r = await undoDebrief(decodeParam(dbu[1]));
+      if (r.undone) broadcast({ type: "data-changed" });
+      if (!r.ok) return json(res, r.status || 500, { error: r.error, undone: r.undone || 0 });
+      return json(res, 200, { ok: true, undone: r.undone, summary: r.summary });
     }
 
     // ----- inbox de respuestas de las sesiones -----

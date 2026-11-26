@@ -1135,6 +1135,12 @@ function prepBlock(e) {
   } else if (!v.done) edit = btn("Cambiar la anticipación", { variant: "ghost", size: "sm", icon: "clock", attrs: "data-lead-edit" });
   return `<div class="note prep-note">${head}<span class="ctime">${esc(v.line)}</span>${v.text ? `<span class="sm">${esc(v.text)}</span>` : ""}${v.done ? `<span>${chip("success", "Hecha", { icon: "check" })}</span>` : ""}${edit}</div>`;
 }
+/** El brief de la reunión (4.1, lib/brief.mjs): las líneas que arma el server, una por dato. */
+function briefBlock(e) {
+  const lines = (e.brief && e.brief.lines) || [];
+  if (!lines.length) return "";
+  return `<div class="note brief-note"><span class="strong">Brief</span><ul class="brief-lines">${lines.map((l) => `<li class="sm">${esc(l)}</li>`).join("")}</ul></div>`;
+}
 function evPopHtml(e) {
   const personal = e.kind === "personal";
   const when = `${T.longDate(evDayKey(e))} · ${evRange(e)}`;
@@ -1147,7 +1153,7 @@ function evPopHtml(e) {
     : `${e.teamsUrl ? link(e.teamsUrl, "primary", "video", "Unirme en Teams") : ""}${e.webLink ? link(e.webLink, "glass", "external", "Abrir en Outlook") : ""}`;
   return `<div class="lg-glass ev-pop" data-level="3" role="dialog" aria-labelledby="ev-pop-t" tabindex="-1">
     <div class="row ev-pop-head"><div class="col ev-pop-ttl">${personal ? `<span>${chip("info", "Personal", { icon: "user" })}</span>` : ""}${e.isCancelled ? `<span>${chip("danger", "Cancelada")}</span>` : ""}<p class="ev-pop-title" id="ev-pop-t">${esc(e.subject)}</p><p class="sm muted">${esc(when)}</p></div>${btn("Cerrar", { variant: "ghost", size: "sm", icon: "x", iconOnly: true, attrs: "data-pop-close" })}</div>
-    ${dl}${H.canPrep(e) ? prepBlock(e) : ""}${personal && e.notes ? `<p class="sm ev-pop-notes">${esc(e.notes)}</p>` : ""}${personal ? '<p class="xs muted">Solo en tu calendario personal: nunca se sube a Outlook.</p>' : ""}
+    ${dl}${H.canPrep(e) ? prepBlock(e) : ""}${personal ? "" : briefBlock(e)}${personal && e.notes ? `<p class="sm ev-pop-notes">${esc(e.notes)}</p>` : ""}${personal ? '<p class="xs muted">Solo en tu calendario personal: nunca se sube a Outlook.</p>' : ""}
     <div class="actions">${actions}${btn("Preguntarle al asistente", { variant: "ghost", size: "sm", icon: "chat", attrs: "data-pop-ask" })}</div></div>`;
 }
 const evAnchor = (id) => { const sec = $(".cal"); return (sec && $$("[data-ev]", sec).find((b) => b.dataset.ev === id)) || null; };
@@ -2163,6 +2169,7 @@ let ajSec = "asistente";
 // Campos numéricos: rango que valida el server (lib/store.mjs) y la clave que guardan.
 const AJ_NUM = {
   prep: { key: "prepLeadMinutes", min: 0, max: 1440 },
+  briefMax: { key: "briefDailyMax", min: 0, max: 50 },
   wakeMax: { key: "autoWakeDailyMax", min: 0, max: 200 },
   fullMax: { key: "fullReadDailyMax", min: 0, max: 200 },
   alertPct: { key: "usageAlertPct", min: 50, max: 100 },
@@ -2249,6 +2256,8 @@ const AJ_BODY = {
       ${ajSwitch("widget", s.widget, "Widget de escritorio", "Ícono siempre al frente que te avisa y te deja responderle al asistente sin abrir la app.")}
       ${ajSwitch("widgetSound", s.widgetSound !== false, "Sonido del widget", "Fuerte para el agente, Teams importante y el cierre; suave para reuniones. Si no lo abrís, se repite a los 5 min (máximo 2 veces). Clic derecho en el ícono: \"Silenciar 1 h\".")}
       ${ajSwitch("focusMode", s.focusMode !== false, "Modo foco", "Durante una reunión del calendario te junto los avisos que no son urgentes y te los muestro todos al terminar. Pasan igual un directo de una persona importante, la preparación de la próxima reunión y el cierre del día.")}
+      ${ajSwitch("debriefPrompt", s.debriefPrompt !== false, "¿Cómo salió?", "Al terminar una reunión de Outlook te pregunto cómo salió y reparto lo que me cuentes en el plan, seguimientos, notas y borradores para Teams. Deshacer todo lo revierte de un clic.")}
+      ${ajField("briefMax", "Tope diario de briefs con Teams", ajNumber("briefMax", s.briefDailyMax ?? 6, "por día", 'min="0" max="50" step="1"'), "Con la preparación de cada reunión te armo un brief: quiénes van, lo último que hablaron en Teams, cómo vienen las sesiones y el plan. Leer Teams es una llamada corta por reunión; pasado el tope (o en el corte del 95 %) el brief sale solo con lo local. 0 nunca lee Teams.")}
       ${segField("Burbuja para avisos de Teams", segmented("teamsBubble", [{ value: "importantes", label: "Solo importantes" }, { value: "ninguno", label: "Ninguno" }], s.teamsBubble || "importantes", "Burbuja para avisos de Teams"), "Lo que no es importante queda plegado en Novedades: sin burbuja, sin punto en el ícono y sin gastar Claude.")}`;
   },
   sync() {

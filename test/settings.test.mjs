@@ -65,6 +65,27 @@ test("focusMode: prendido por defecto y se guarda como switch", async () => {
   assert.equal((await getSettings()).focusMode, true);
 });
 
+test("briefDailyMax: 6 por defecto; entero de 0 a 50", async () => {
+  const { DEFAULT_SETTINGS } = await import("../lib/schedule.mjs");
+  assert.equal(DEFAULT_SETTINGS.briefDailyMax, 6);
+  assert.equal((await getSettings()).briefDailyMax, 6);
+  assert.equal((await saveSettings({ briefDailyMax: 3 })).ok, true);
+  assert.equal((await getSettings()).briefDailyMax, 3);
+  assert.equal((await saveSettings({ briefDailyMax: 0 })).ok, true, "0 apaga la llamada a Teams");
+  for (const v of [-1, 51, 2.5, "x", null]) assert.equal((await saveSettings({ briefDailyMax: v })).ok, false, String(v));
+  assert.match((await saveSettings({ briefDailyMax: 99 })).errors.join(" "), /brief/i);
+  assert.equal((await getSettings()).briefDailyMax, 0, "un valor inválido no pisa el guardado");
+  await saveSettings({ briefDailyMax: 6 });
+});
+
+test("debriefPrompt: prendido por defecto y se guarda como switch", async () => {
+  assert.equal((await getSettings()).debriefPrompt, true);
+  assert.equal((await saveSettings({ debriefPrompt: false })).ok, true);
+  assert.equal((await getSettings()).debriefPrompt, false);
+  assert.equal((await saveSettings({ debriefPrompt: true })).ok, true);
+  assert.equal((await getSettings()).debriefPrompt, true);
+});
+
 test("coldPolicy: esperar por defecto; solo esperar o preguntar", async () => {
   assert.equal((await getSettings()).coldPolicy, "esperar");
   assert.equal((await saveSettings({ coldPolicy: "preguntar" })).ok, true);
