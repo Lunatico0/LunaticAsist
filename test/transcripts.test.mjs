@@ -206,3 +206,65 @@ test("TranscriptScanner ignora archivos de más de N días", async () => {
   assert.equal(tl.messages.length, 0);
   assert.equal(sc.stats.filesRead, 0);
 });
+
+// ---------- 3.3: herramienta pendiente (permiso), nombre de la sesión y actividad ----------
+const toolUse = (id, name, ts, sid = "S-A") => JSON.stringify({
+  type: "assistant", timestamp: ts, sessionId: sid, cwd: "C:\\ws\\acme",
+  message: { role: "assistant", content: [{ type: "text", text: "voy" }, { type: "tool_use", id, name, input: { command: "npm test" } }] },
+});
+const toolResult = (id, ts, sid = "S-A", text = "salida larga") => JSON.stringify({
+  type: "user", timestamp: ts, sessionId: sid,
+  message: { role: "user", content: [{ tool_use_id: id, type: "tool_result", content: [{ type: "text", text }] }] },
+});
+const agentName = (name, sid = "S-A") => JSON.stringify({ type: "agent-name", agentName: name, sessionId: sid });
+
+test("Extractor: un tool_use sin su tool_result queda pendiente (3.3)", () => {
+  const ex = new Extractor();
+  assert.equal(ex.pendingTool(), null);
+  ex.feed(JSON.parse(toolUse("tb1", "Bash", "2026-11-26T14:00:00Z")));
+  assert.deepEqual(ex.pendingTool(), { id: "tb1", name: "Bash", ts: "2026-11-26T14:00:00Z" });
+  ex.feed(JSON.parse(toolResult("tb1", "2026-11-26T14:00:05Z")));
+  assert.equal(ex.pendingTool(), null, "con su resultado ya no está pendiente");
+  ex.feed(JSON.parse(sendLine("ts1", "kiosko-minipos-e5", "hola", "", "2026-11-26T14:01:00Z")));
+  assert.equal(ex.pendingTool().name, "SendMessage");
+  assert.deepEqual(ex.records.map((r) => r.kind), ["out"], "los registros de mensajes no cambian");
+});
+
+test("Extractor: el nombre de claude --name (registro agent-name) (3.3)", () => {
+  const ex = new Extractor();
+  ex.feed(JSON.parse(agentName("acme-54")));
+  assert.equal(ex.agentName, "acme-54");
+  assert.deepEqual(ex.records, [], "no suma registros: la línea de tiempo no cambia");
+});
+
+test("buildTimeline: sessionActivity por nombre (en minúsculas) con el mtime y la herramienta pendiente (3.3)", () => {
+  const files = [
+    { file: "A.jsonl", sessionId: "S-A", project: { key: "acme", name: "Acme" }, records: [{ kind: "self", name: "Acme-54" }], mtimeMs: 1000, pendingTool: { id: "t", name: "Bash", ts: null } },
+    { file: "B.jsonl", sessionId: "S-B", project: { key: "acme", name: "Acme" }, records: [], agentName: "demo-1", mtimeMs: 2000, pendingTool: null },
+    { file: "C.jsonl", sessionId: "S-C", project: { key: "acme", name: "Acme" }, records: [], agentName: "demo-1", mtimeMs: 500, pendingTool: { id: "x", name: "Bash", ts: null } },
+  ];
+  const act = buildTimeline(files).sessionActivity;
+  assert.deepEqual(act["acme-54"], { mtimeMs: 1000, pendingTool: { id: "t", name: "Bash", ts: null } });
+  assert.deepEqual(act["demo-1"], { mtimeMs: 2000, pendingTool: null }, "gana el transcript más nuevo");
+});
+
+test("TranscriptScanner: sessionActivity desde los archivos reales, sin parsear los tool_result largos (3.3)", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "asis-tr-"));
+  const dir = path.join(root, "C--ws-acme");
+  mkdirSync(dir);
+  const f = path.join(dir, "S-A.jsonl");
+  const recent = new Date().toISOString();
+  writeFileSync(f, [agentName("demo-api-1"), toolUse("tb1", "Read", recent), toolResult("tb1", recent), toolUse("tb2", "Bash", recent)].join("\n") + "\n");
+  const when = new Date(Date.now() - 50 * 60000);
+  utimesSync(f, when, when);
+  const sc = new TranscriptScanner({ root, days: 7 });
+  const tl = await sc.scan();
+  const a = tl.sessionActivity["demo-api-1"];
+  assert.ok(a, JSON.stringify(tl.sessionActivity));
+  assert.equal(Math.round(a.mtimeMs / 1000), Math.round(when.getTime() / 1000));
+  assert.equal(a.pendingTool.name, "Bash");
+  assert.equal(sc.stats.linesParsed, 3, "el tool_result se cierra sin JSON.parse");
+  appendFileSync(f, toolResult("tb2", recent) + "\n");
+  const tl2 = await sc.scan();
+  assert.equal(tl2.sessionActivity["demo-api-1"].pendingTool, null);
+});

@@ -191,6 +191,12 @@ test("queueNotice: pregunta, decisión e info (sin diseño propio) van neutras: 
   assert.ok(queueNotice(QI({ text: "z".repeat(400) })).text.length <= 241);
 });
 
+test("queueNotice: la sesión trabada va en advertencia, Sesión trabada, con Ver en Te necesitan", () => {
+  const n = queueNotice(QI({ kind: "stuck", title: "api espera que apruebes un permiso", text: "Le pediste algo a las 10:00 y no contestó." }));
+  assert.deepEqual([n.title, n.view.tone, n.view.label], ["api espera que apruebes un permiso", "warning", "Sesión trabada"]);
+  assert.deepEqual(n.view.buttons.map((b) => [b.label, b.act, b.primary]), [["Ver en Te necesitan", "open", true]]);
+});
+
 test("queueNotice: el seguimiento vencido va en advertencia, Sin respuesta, con Ver en Te necesitan", () => {
   const n = queueNotice(QI({ kind: "followup", from: "Beto", title: "Sin respuesta de Beto", detail: "Esperabas respuesta desde las 12:00.", text: "El presupuesto" }));
   assert.deepEqual([n.title, n.text, n.view.tone, n.view.label, n.view.quote], ["Sin respuesta de Beto", "Esperabas respuesta desde las 12:00.", "warning", "Sin respuesta", false]);

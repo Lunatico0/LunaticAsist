@@ -483,6 +483,8 @@ mark { background: var(--warning-soft); color: inherit; border-radius: 3px; padd
 .ses-chips { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
 .ses-chips.wrap { flex-wrap: wrap; overflow: visible; }
 .ses-chips .chip-btn { height: 30px; font-size: 13px; padding: 0 12px; }
+/* Receta (3.4): los nombres largos bajan de línea dentro del diálogo en vez de desbordarlo. */
+.lg-dialog .ses-chips .chip-btn { height: auto; min-height: 30px; padding-block: 4px; white-space: normal; text-align: left; }
 .ses-rows { flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 10px; scrollbar-width: thin; scrollbar-color: var(--control-edge) transparent; }
 .ses-rows .lg-empty { padding: 24px 8px; }
 .proj { margin: 12px 12px 4px; font-size: 12px; line-height: 16px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--brand-ink); }

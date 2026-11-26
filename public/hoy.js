@@ -28,6 +28,7 @@ const KINDS = {
   mail: { label: "Mail para responder", tone: "warning", icon: "chat" },
   planner: { label: "Tarea de Planner", tone: "info", icon: "list" },
   github: { label: "GitHub", tone: "info", icon: "external" },
+  stuck: { label: "Sesión trabada", tone: "warning", icon: "clock" },
 };
 /** Rótulo, tono (warning, info, brand) e ícono de una tarjeta. source: el de la novedad. */
 export function queueKindMeta(kind, source) {

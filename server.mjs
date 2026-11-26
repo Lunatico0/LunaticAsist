@@ -50,6 +50,8 @@ import { readPlanner, writePlanner, pendingPlanner, markQueued, plannerCard } fr
 import { makeRunner, createGitWatch } from "./lib/gitwatch.mjs";
 import { ghFetch, ghChanges, nextGhDoc, ghForSession, readGh, writeGh } from "./lib/ghwatch.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
+import { stuckCandidate, stuckCheck, stuckCard, needsStuckCard, folderActivityMs, focusTerminal, remindStuck } from "./lib/stuck.mjs";
+import { createRecipeStore, recipeCommand, buildRecipeMessage, recipeChatText, findRecipe, fillRecipe, recipeForPalette, recipesFor, holeDefaults, RECIPES_FILE } from "./lib/recipes.mjs";
 
 const PROFILE = getProfile();
 const APP_NAME = PROFILE.app.name;
@@ -478,7 +480,8 @@ function checkTeams() {
 }
 
 // ---------- estado y scheduler ----------
-const scanner = new TranscriptScanner({ days: 7 });
+// ASISTENTE_TRANSCRIPTS: otra carpeta de transcripts, solo en un server de test (3.3).
+const scanner = new TranscriptScanner({ days: 7, root: (isTestServer() && process.env.ASISTENTE_TRANSCRIPTS) || undefined });
 const jobLog = []; // últimos eventos de jobs, para la UI
 
 /** Opciones del uso del día para usageView y usageSummary: la base de hoy y el presupuesto de Ajustes. */
@@ -566,6 +569,8 @@ async function localTurn(route, { convId, text, send }) {
     msg.local = true; msg.content = estadoText(await estadoData(now));
   } else if (route.command === "farewell") {
     msg.local = true; msg.content = farewellText(now);
+  } else if (route.command === "receta") {
+    msg.local = true; msg.content = route.reply;
   } else {
     const r = await quickAnswer(route.command, await getSettings(), now);
     msg.quick = true; msg.cost = r.cost; msg.usage = r.usage;
@@ -748,6 +753,7 @@ function watchTick() {
     if (!active.length) return;
     await gitWatch.refresh(active);
     await ghTick(active, new Date());
+    await stuckTick(active, new Date()).catch((e) => console.error("trabadas:", e.message || e));
     broadcast({ type: "sessions" });
   })().catch((e) => console.error("vigías:", e)).finally(() => { watchRunning = null; });
   return watchRunning;
@@ -785,6 +791,59 @@ async function ghTick(sessions, now) {
     return queue;
   });
   for (const c of cards) notifyWidget(queueNotice(c));
+}
+
+/**
+ * 3.3: sesiones trabadas, con el reloj local y cero tokens (lib/stuck.mjs). Solo lee transcripts
+ * si alguna espera respuesta hace más de 40 minutos. Una tarjeta por pedido: Ignorar la deja
+ * callada hasta el próximo pedido a esa sesión.
+ */
+async function stuckTick(sessions, now) {
+  const candidates = sessions.filter((s) => stuckCandidate(s, now));
+  if (!candidates.length) return;
+  const tl = await scanner.scan();
+  const activity = (tl && tl.sessionActivity) || {};
+  const cards = [];
+  for (const s of candidates) {
+    const act = activity[sessionKey(s.name)] || null;
+    const folderMs = await folderActivityMs(s.cwd, gitWatch.get(s.cwd));
+    const r = stuckCheck(s, { now, transcriptMs: act ? act.mtimeMs : null, folderMs, pendingTool: act ? act.pendingTool : null });
+    if (!r.stuck) continue;
+    await updateQueue(async (q) => {
+      if (!needsStuckCard(q, s.name, r.askedAt)) return null;
+      const added = addQueueItem(q, normalizeQueueItem(stuckCard(r, s, now), { id: newQueueId(), now }), now);
+      if (added.item) cards.push(added.item);
+      return added.queue;
+    });
+  }
+  for (const c of cards) notifyWidget(queueNotice(c));
+}
+
+// ---------- recetas (3.4, data/recipes.json) ----------
+// Se lee cada vez: para sumar, cambiar o borrar una receta se edita el archivo. Uno roto no se pisa.
+const recipeStore = createRecipeStore({
+  read: async () => {
+    const p = path.join(DATA_DIR, RECIPES_FILE);
+    if (!existsSync(p)) return null;
+    const raw = (await readFile(p, "utf8")).replace(/^\uFEFF/, "");
+    if (!raw.trim()) return null;
+    try { return JSON.parse(raw); } catch { throw new Error(`data/${RECIPES_FILE} no es JSON válido: arreglalo o borralo para volver a las iniciales.`); }
+  },
+  write: (doc) => writeJsonAtomic(RECIPES_FILE, doc),
+});
+/** Las sesiones del registro con su git y el PR de su rama, como en GET /api/sessions. */
+async function sessionsWithGit() {
+  const [index, queue, gh] = await Promise.all([readJson("sessions.json"), readJson("queue.json"), readGh()]);
+  return listSessions(index, queue, new Date()).map((s) => { const git = gitWatch.get(s.cwd); return { ...s, git, gh: ghForSession(gh, git) }; });
+}
+/** /receta en el chat: con todo listo devuelve { text } para el vivo; si no, { reply } que se contesta local. */
+async function recipeTurn(args, convId) {
+  let doc;
+  try { doc = await recipeStore.load(); } catch (e) { return { reply: e.message }; }
+  const r = recipeCommand(args, { recipes: doc.recipes, sessions: await sessionsWithGit() });
+  if (r.kind !== "send") return { reply: r.text };
+  const built = buildRecipeMessage(r.recipe, r.values, { convId, liveName: assistantName(convId) });
+  return { text: recipeChatText(r.session, built.text) };
 }
 
 async function prepTick(now, settings) {
@@ -1437,6 +1496,33 @@ const server = http.createServer(async (req, res) => {
 
     // ----- cola "Te necesitan": los botones corren acciones locales o devuelven una de UI; nada vuelve a la sesión -----
     if (m === "GET" && pathname === "/api/queue") return json(res, 200, { items: openItems(await readJson("queue.json"), localDateKey()) });
+    // 3.3, sesión trabada: Mandarle un recordatorio (por "Pedile a"; cierra la tarjeta) y Traer su terminal (no la cierra).
+    const sqm = /^\/api\/queue\/([A-Za-z0-9_-]+)\/(remind|focus)$/.exec(pathname);
+    if (sqm && m === "POST") {
+      const [, id, op] = sqm;
+      const now = new Date();
+      if (op === "focus") {
+        const item = ((await readJson("queue.json")) || EMPTY_QUEUE).items.find((i) => i.id === id);
+        if (!item) return json(res, 404, { error: "No existe ese ítem." });
+        return json(res, 200, await focusTerminal(item.from));
+      }
+      if (chatBusy()) return json(res, 409, { error: "Ya hay una respuesta en curso." });
+      let item = null;
+      try {
+        await updateQueue((q) => {
+          const closed = closedError(q, id, now);
+          if (closed) throw closed;
+          item = ((q && q.items) || []).find((i) => i.id === id) || null;
+          if (item && item.kind !== "stuck") throw Object.assign(new Error("Solo se le recuerda a una sesión trabada."), { status: 400 });
+          const next = resolveQueueItem(q, id, null, now).queue;
+          return { ...next, items: next.items.map((x) => (x.id === id ? { ...x, resolution: { option: null, label: "Recordatorio" } } : x)) };
+        });
+      } catch (e) {
+        return json(res, e.status || (/No existe/.test(e.message) ? 404 : 400), e.closed ? { error: e.message, closed: true } : { error: e.message });
+      }
+      const convId = await resolveConv(null);
+      return remindStuck(item, { ask: (name, text) => chatSend(res, convId, { text: `Pedile a ${name}: ${text}`, from: "app" }) });
+    }
     const qm = /^\/api\/queue\/([A-Za-z0-9_-]+)\/(resolve|discard|process)$/.exec(pathname);
     if (qm && m === "POST") {
       const [, id, op] = qm;
@@ -1497,6 +1583,33 @@ const server = http.createServer(async (req, res) => {
       // Sin conversación activa: la más reciente, y si no hay ninguna, una nueva.
       const convId = await resolveConv(null);
       return chatSend(res, convId, { text: `Pedile a ${name}: ${String(text).trim()}`, from: "app" });
+    }
+    // ----- recetas (3.4): pedidos guardados con huecos; se mandan por "Pedile a", como el pedido de arriba -----
+    if (m === "GET" && pathname === "/api/recipes") {
+      let doc;
+      try { doc = await recipeStore.load(); } catch (e) { return json(res, 500, { error: e.message }); }
+      const name = String(url.searchParams.get("session") || "").trim();
+      const session = name ? (await sessionsWithGit()).find((s) => sessionKey(s.name) === sessionKey(name)) || null : null;
+      return json(res, 200, { recipes: recipeForPalette(doc.recipes, { project: session ? session.project : null }), defaults: holeDefaults(session) });
+    }
+    const srm = /^\/api\/sessions\/([^/]+)\/recipe$/.exec(pathname);
+    if (srm && m === "POST") {
+      const name = decodeParam(srm[1]).trim();
+      const { id, values } = await readBody(req);
+      if (!name || name.length > 100) return json(res, 400, { error: "Nombre de sesión inválido." });
+      let doc;
+      try { doc = await recipeStore.load(); } catch (e) { return json(res, 500, { error: e.message }); }
+      const recipe = findRecipe(doc.recipes, id);
+      if (!recipe) return json(res, 404, { error: "No encontré esa receta." });
+      const session = (await sessionsWithGit()).find((s) => sessionKey(s.name) === sessionKey(name));
+      if (!session) return json(res, 404, { error: `No encontré la sesión ${name}.` });
+      if (!recipesFor([recipe], session.project).length) return json(res, 400, { error: `La receta "${recipe.name}" no es para ${session.project || session.name}.` });
+      const filled = { ...holeDefaults(session), ...(values && typeof values === "object" ? values : {}) };
+      const { missing } = fillRecipe(recipe, filled);
+      if (missing.length) return json(res, 400, { error: `Falta completar: ${missing.join(", ")}.`, missing });
+      const convId = await resolveConv(null);
+      const built = buildRecipeMessage(recipe, filled, { convId, liveName: assistantName(convId) });
+      return chatSend(res, convId, { text: recipeChatText(session.name, built.text), from: "app" });
     }
 
     // ----- cierre -----
@@ -1675,13 +1788,19 @@ async function chatSend(res, convId, { text, provider, from, attachments, full }
     await sessionTurns.settle(cm[1], { runPending: !fullResume });
     if (chatBusy()) return json(res, 409, { error: "Ya hay una respuesta en curso." });
     // Sin adjuntos, el router decide si va al vivo o se contesta acá (lib/router.mjs).
-    const route = att.items.length ? { kind: "chat" } : routeMessage(text);
+    let route = att.items.length ? { kind: "chat" } : routeMessage(text);
+    let chatText = String(text || "");
+    // /receta (3.4): lista, pregunta lo que falta o, con todo listo, le pasa el pedido al vivo.
+    if (route.command === "receta") {
+      const r = await recipeTurn(route.args, cm[1]);
+      if (r.text) { chatText = r.text; route = { kind: "chat" }; } else route = { ...route, reply: r.reply };
+    }
     if (route.kind === "chat") await ensureLive(cm[1], { full: fullResume }).catch(() => {});
     res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive" });
     const send = (ev) => { try { res.write(`data: ${JSON.stringify(ev)}\n\n`); } catch { /* el navegador se fue */ } };
     try {
       const msg = route.kind === "chat"
-        ? await sendChat({ convId: cm[1], text: String(text || ""), attachments: att.items, provider, settings: await getSettings(), send, startSync: (k, r) => startSync(k, r).catch(() => {}), full: fullResume })
+        ? await sendChat({ convId: cm[1], text: chatText, attachments: att.items, provider, settings: await getSettings(), send, startSync: (k, r) => startSync(k, r).catch(() => {}), full: fullResume })
         : await localTurn(route, { convId: cm[1], text: String(text || "").trim(), send });
       // La fría se cierra solo si el turno leyó las respuestas: si falló o se cortó, sigue abierta.
       if (route.kind === "chat" && msg.status === "ok") await resolveColdFor(cm[1]).catch((e) => console.error("cola:", e.message || e));

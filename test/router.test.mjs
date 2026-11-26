@@ -36,6 +36,12 @@ test("routeMessage: /estado es local; /teams y /hoy son consulta rápida, solo p
   assert.equal(routeMessage("/estado del vivo").kind, "chat");
 });
 
+test("routeMessage: /receta es local, pelada o con argumentos (3.4)", () => {
+  assert.deepEqual(routeMessage("/receta"), { kind: "local", command: "receta", args: "" });
+  assert.deepEqual(routeMessage("/Receta  revisar-pr demo-api-1 pr=12 "), { kind: "local", command: "receta", args: "revisar-pr demo-api-1 pr=12" });
+  assert.equal(routeMessage("/recetas").kind, "chat");
+});
+
 test("routeMessage: despedida exacta, normalizada (mayúsculas, espacios, puntuación final, acentos)", () => {
   for (const t of ["hasta mañana", "Hasta mañana!", "  HASTA   MAÑANA.  ", "hasta manana", "chau", "Chau!!", "chau.", "nos vemos mañana", "Nos vemos manana...", "buenas noches", "Buenas noches!", "¡Buenas noches!"]) {
     assert.deepEqual(routeMessage(t), { kind: "local", command: "farewell" }, JSON.stringify(t));

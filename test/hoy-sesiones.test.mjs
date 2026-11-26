@@ -195,6 +195,10 @@ test("queueKindMeta: las tarjetas del vigía de GitHub tienen su rótulo", () =>
   assert.deepEqual(H.queueKindMeta("github"), { label: "GitHub", tone: "info", icon: "external" });
 });
 
+test("queueKindMeta: la tarjeta de sesión trabada tiene su rótulo", () => {
+  assert.deepEqual(H.queueKindMeta("stuck"), { label: "Sesión trabada", tone: "warning", icon: "clock" });
+});
+
 test("gitBar: rama, commits de hoy, sin commitear, PR con checks y CI", () => {
   const s = { git: { repo: true, branch: "feat/x", commitsToday: 3, uncommitted: 2 }, gh: { pr: { number: 12, checks: "green" }, ci: { status: "completed", conclusion: "failure" } } };
   assert.deepEqual(H.gitBar(s), [

@@ -503,6 +503,11 @@ function cardBody(c, em) {
     return `${quote}${cut}${fullState(n)}<div class="actions">${canRead ? p("Leer completo", `data-nov-full="${esc(n.id)}"`, "eye") : ""}${ask}${btn("Vista", { variant: "ghost", size: "sm", attrs: `data-nov-one="${esc(n.id)}"` })}</div>`;
   }
   const it = c.item;
+  // 3.3: sesión trabada. El recordatorio va por "Pedile a" (cierra la tarjeta); traer la terminal no la cierra.
+  if (c.kind === "stuck") {
+    const id = esc(it.id);
+    return `${quote}<div class="actions">${p("Mandarle un recordatorio", `data-q-remind="${id}"`, "send")}${btn("Traer su terminal", { variant: "glass", size: "sm", icon: "external", attrs: `data-q-focus="${id}"` })}${btn("Ignorar", { variant: "ghost", size: "sm", attrs: `data-q-discard="${id}"` })}</div>`;
+  }
   if (c.kind === "cold") {
     const est = H.formatUsd(c.estimateUsd);
     return `${quote}${c.note ? `<p class="xs muted">${esc(c.note)}</p>` : ""}<div class="note note-warning"><span class="xs strong">La conversación está fría</span><span class="xs">Procesarla ahora arranca una sesión nueva con un resumen${est ? ` (unos ${esc(est)})` : ""}. Si esperás, la leo junto con tu próximo mensaje, sin costo extra.</span></div>
@@ -739,6 +744,35 @@ async function hoyClick(e) {
       toast("Descartado", "info");
       dropQueued(ref);
     } catch (err) { dis.disabled = false; toast(err.message, "danger"); }
+    return;
+  }
+  const rem = e.target.closest("[data-q-remind]");
+  if (rem) {
+    const ref = rem.dataset.qRemind;
+    rem.disabled = true;
+    try {
+      const res = await fetch(`/api/queue/${encodeURIComponent(ref)}/remind`, { method: "POST" });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        if (closedDone({ status: res.status, body }, ref)) return;
+        throw new Error(body.error || `Error ${res.status}`);
+      }
+      dropQueued(ref);
+      await drainChatStream(res, () => toast("El asistente le manda el recordatorio", "success"));
+    } catch (err) { rem.disabled = false; toast(err.message, "danger"); }
+    await afterChatAsk();
+    return;
+  }
+  const foc = e.target.closest("[data-q-focus]");
+  if (foc) {
+    foc.disabled = true;
+    try {
+      const r = await api("POST", `/api/queue/${encodeURIComponent(foc.dataset.qFocus)}/focus`);
+      if (r.skipped) toast("En el server de prueba no se abre nada.", "info");
+      else if (!r.ok) toast(r.error || "No pude traer la terminal.", "danger");
+      else toast(r.found === "session" ? "Te traje su terminal" : "Te traje Windows Terminal: buscá su pestaña", r.found === "session" ? "success" : "info");
+    } catch (err) { toast(err.message, "danger"); }
+    foc.disabled = false;
     return;
   }
   const pr = e.target.closest("[data-q-process]");
@@ -1928,7 +1962,7 @@ function paintSesThread(full) {
     const asking = S.ses.asking === cur.name;
     host.innerHTML = `<div id="ses-head">${head}</div><ol class="msgs ses-msgs" id="ses-msgs" aria-label="Mensajes con ${esc(cur.name)}">${msgs}${wait}${none}</ol>
       <div class="ses-foot"><div class="composer ses-composer"><div class="ta-wrap"><label for="ses-ask" class="sr-only">Pedirle algo a esta sesión</label><input id="ses-ask" data-name="${esc(cur.name)}" type="text" autocomplete="off" placeholder="Pedile algo a ${esc(cur.name)} (lo manda el asistente)" value="${esc(S.ses.drafts[cur.name] || "")}"${asking ? " disabled" : ""}></div>
-      ${btn(asking ? "Pidiendo" : "Pedir", { variant: "primary", icon: "send", busy: asking, attrs: `data-ses-ask${asking ? " disabled" : ""}` })}</div>
+      ${btn("Receta", { variant: "glass", icon: "list", attrs: `data-ses-recipe="${esc(cur.name)}"${asking ? " disabled" : ""}` })}${btn(asking ? "Pidiendo" : "Pedir", { variant: "primary", icon: "send", busy: asking, attrs: `data-ses-ask${asking ? " disabled" : ""}` })}</div>
       <p class="xs muted ses-note">Se lee de los transcripts de Claude Code y del buzón del asistente. Mandar un pedido no gasta del asistente; procesar la respuesta, sí.</p></div>`;
     host.dataset.name = cur.name;
   } else {
@@ -1989,47 +2023,108 @@ async function sesOpenGo(button) {
  * "Pedir": POST /api/sessions/:name/ask deja "Pedile a <sesión>: ..." en el chat del asistente
  * (conversación activa) y devuelve su respuesta en streaming, que se consume hasta el final.
  */
+/** Consume hasta el final el streaming de un pedido al chat (SSE). onStart con el primer start; un error tira. */
+async function drainChatStream(res, onStart) {
+  if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || `Error ${res.status}`); }
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let buf = "", started = false;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
+      const line = chunk.split("\n").find((l) => l.startsWith("data:"));
+      if (!line) continue;
+      const ev = JSON.parse(line.slice(5));
+      if (ev.type === "start" && !started) { started = true; if (onStart) onStart(); }
+      else if (ev.type === "error") throw new Error(ev.error);
+    }
+  }
+}
+/** El chat del asistente cambió (el pedido y su respuesta): se vuelve a leer, y las sesiones también. */
+async function afterChatAsk() {
+  if (S.chat.conv && !S.chat.streaming) {
+    try { S.chat.conv = await api("GET", `/api/chat/${S.chat.conv.id}`); } catch { /* sin cambios */ }
+    if (isChatShown()) rerenderChat();
+  }
+  refreshConvMeta();
+  await Promise.all([loadAgents(), loadSessions()]);
+}
+/** Pedir y Receta: lo manda el asistente por "Pedile a"; mientras, el hilo muestra el pedido como pendiente. */
+async function sesSend(name, url, body, text, { draft = false } = {}) {
+  S.ses.asking = name;
+  S.ses.pending[name] = { at: new Date().toISOString(), text };
+  if (draft) S.ses.drafts[name] = "";
+  paintSes(true);
+  let failed = null;
+  try {
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    await drainChatStream(res, () => toast(`El asistente se lo pide a ${name}`, "success"));
+  } catch (err) { failed = err; }
+  S.ses.asking = null;
+  if (failed) {
+    delete S.ses.pending[name];
+    if (draft) S.ses.drafts[name] = text; // el pedido no salió: vuelve al campo
+    toast(failed.message, "danger");
+  }
+  await afterChatAsk();
+  if (S.route === "sesiones") { paintSes(true); const f = $("#ses-ask"); if (f) f.focus(); }
+}
 async function sesAsk() {
   const inp = $("#ses-ask");
   if (!inp || S.ses.asking) return;
   const name = inp.dataset.name, text = inp.value.trim();
   if (!text) { inp.focus(); return; }
-  S.ses.asking = name;
-  S.ses.pending[name] = { at: new Date().toISOString(), text };
-  S.ses.drafts[name] = "";
-  paintSes(true);
-  let failed = null;
-  try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(name)}/ask`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
-    if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || `Error ${res.status}`); }
-    const reader = res.body.getReader(), dec = new TextDecoder();
-    let buf = "", started = false;
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i;
-      while ((i = buf.indexOf("\n\n")) >= 0) {
-        const chunk = buf.slice(0, i); buf = buf.slice(i + 2);
-        const line = chunk.split("\n").find((l) => l.startsWith("data:"));
-        if (!line) continue;
-        const ev = JSON.parse(line.slice(5));
-        if (ev.type === "start" && !started) { started = true; toast(`El asistente se lo pide a ${name}`, "success"); }
-        else if (ev.type === "error") throw new Error(ev.error);
-      }
-    }
-  } catch (err) { failed = err; }
-  S.ses.asking = null;
-  if (failed) {
-    delete S.ses.pending[name];
-    S.ses.drafts[name] = text; // el pedido no salió: vuelve al campo
-    toast(failed.message, "danger");
-  }
-  // El chat del asistente cambió (el pedido y su respuesta): Hoy lo vuelve a leer.
-  if (S.chat.conv && !S.chat.streaming) { try { S.chat.conv = await api("GET", `/api/chat/${S.chat.conv.id}`); } catch { /* sin cambios */ } }
-  refreshConvMeta();
-  await Promise.all([loadAgents(), loadSessions()]);
-  if (S.route === "sesiones") { paintSes(true); const f = $("#ses-ask"); if (f) f.focus(); }
+  return sesSend(name, `/api/sessions/${encodeURIComponent(name)}/ask`, { text }, text, { draft: true });
+}
+const HOLE_LABEL = { pr: "Número de PR", rama: "Rama" };
+/**
+ * 3.4, Receta: elegís una de data/recipes.json, completás sus huecos (la rama y el PR vienen de la
+ * sesión) y la manda el asistente, igual que Pedir. Las recetas se suman o cambian editando ese archivo.
+ */
+async function openRecipeDialog(name) {
+  if (S.ses.asking) return;
+  let data;
+  try { data = await api("GET", `/api/recipes?session=${encodeURIComponent(name)}`); } catch (err) { toast(err.message, "danger"); return; }
+  const list = data.recipes || [];
+  if (!list.length) { toast("No hay recetas para esta sesión. Se suman editando data/recipes.json.", "info"); return; }
+  const vals = { ...(data.defaults || {}) };
+  let cur = list[0];
+  const d = openDialog({
+    title: `Receta para ${name}`, icon: "list",
+    description: "Un pedido guardado. Lo manda el asistente, igual que Pedir. Para sumar o cambiar recetas, editá data/recipes.json.",
+    body: `<div class="lg-field"><span class="lg-field-label" id="rec-l">Receta</span><div class="ses-chips wrap" role="group" aria-labelledby="rec-l">${list.map((r) => `<button type="button" class="chip-btn" data-rec="${esc(r.id)}" aria-pressed="${r.id === cur.id}">${esc(r.name)}</button>`).join("")}</div></div><div id="rec-holes"></div>`,
+    actions: `${btn("Cancelar", { variant: "ghost", attrs: "data-close" })}${btn("Mandar", { variant: "primary", icon: "send", attrs: "data-save" })}`,
+  });
+  const keep = () => $$("[data-hole]", d.el).forEach((i) => { vals[i.dataset.hole] = i.value; });
+  const label = (h) => HOLE_LABEL[h] || h;
+  const paint = () => {
+    $("#rec-holes", d.el).innerHTML = cur.holes.length
+      ? cur.holes.map((h) => `<div class="lg-field"><label class="lg-field-label" for="rec-h-${esc(h)}">${esc(label(h))}</label><input id="rec-h-${esc(h)}" class="lg-input" type="text" autocomplete="off" data-hole="${esc(h)}" value="${esc(vals[h] || "")}"></div>`).join("")
+      : `<p class="xs muted">No tiene nada para completar.</p>`;
+  };
+  paint();
+  $("[data-close]", d.el).addEventListener("click", d.close);
+  d.el.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-rec]");
+    if (!b) return;
+    keep();
+    cur = list.find((r) => r.id === b.dataset.rec) || cur;
+    $$("[data-rec]", d.el).forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
+    paint();
+  });
+  $("[data-save]", d.el).addEventListener("click", async () => {
+    keep();
+    const values = Object.fromEntries(cur.holes.map((h) => [h, String(vals[h] || "").trim()]));
+    const miss = cur.holes.filter((h) => !values[h]);
+    if (miss.length) { toast(`Completá: ${miss.map(label).join(", ")}.`, "danger"); const f = $(`[data-hole="${miss[0]}"]`, d.el); if (f) f.focus(); return; }
+    d.close();
+    await sesSend(name, `/api/sessions/${encodeURIComponent(name)}/recipe`, { id: cur.id, values }, `Receta: ${cur.name}`);
+  });
+  const first = $("[data-hole]", d.el) || $("[data-rec]", d.el);
+  if (first) first.focus();
 }
 function sesClick(e) {
   const sel = e.target.closest("[data-ses-sel]");
@@ -2037,6 +2132,8 @@ function sesClick(e) {
   const pr = e.target.closest("[data-ses-proj]");
   if (pr) { S.ses.project = pr.dataset.sesProj; paintSesList(); return; }
   if (e.target.closest("[data-ses-ask]")) return sesAsk();
+  const rc = e.target.closest("[data-ses-recipe]");
+  if (rc) return openRecipeDialog(rc.dataset.sesRecipe);
   if (e.target.closest("[data-ses-open]")) return toggleOpenPop(!S.ses.open);
   if (e.target.closest("[data-op-cancel]")) return toggleOpenPop(false);
   const op = e.target.closest("[data-op-proj]");
