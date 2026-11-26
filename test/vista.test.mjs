@@ -2,7 +2,7 @@
 // las URLs de código y del vigía, el texto del pedido). El DOM lo arma app.js.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { frameFor, isNew, vistaCounts, rawUrl, watchUrl, canShowCode, askPlaceholder, sentToast, VIEW_HALF_WIDTH, VIEW_SIZES } from "../public/vista.js";
+import { frameFor, isNew, vistaCounts, rawUrl, watchUrl, canShowCode, askPlaceholder, sentToast, artifactChip, autoHeldText, VIEW_HALF_WIDTH, VIEW_SIZES } from "../public/vista.js";
 
 test("frameFor: HTML con scripts en sandbox, SVG y Markdown sin scripts, PDF sin sandbox; nunca allow-same-origin", () => {
   assert.deepEqual(frameFor("html"), { tag: "iframe", sandbox: "allow-scripts" });
@@ -46,4 +46,29 @@ test("textos del pedido de cambio y tamaños del visor", () => {
   assert.equal(VIEW_HALF_WIDTH, "62%");
   assert.deepEqual(VIEW_SIZES.map((s) => s.id), ["escritorio", "media"]);
   assert.doesNotMatch(askPlaceholder("x") + sentToast("x"), /[\u2013\u2014]/);
+});
+
+test("artifactChip (6.2): el estado del enlace en un chip; lo en curso gana, después conflicto, sin sesión, error y cambios", () => {
+  const base = { url: "https://claude.ai/artifact/x", status: "published", dirty: false, pending: false, detail: null };
+  assert.deepEqual(artifactChip(null), { tone: "neutral", label: "Solo local", detail: null });
+  assert.deepEqual(artifactChip(base), { tone: "success", label: "Publicado", detail: null });
+  assert.equal(artifactChip({ ...base, dirty: true }).label, "Cambios sin publicar");
+  assert.equal(artifactChip({ ...base, dirty: true, pending: true }).label, "Publicando");
+  assert.equal(artifactChip({ ...base, status: "conflict", detail: "Lo cambiaron en claude.ai" }).label, "Conflicto");
+  assert.equal(artifactChip({ ...base, status: "conflict", detail: "Lo cambiaron en claude.ai" }).detail, "Lo cambiaron en claude.ai");
+  assert.equal(artifactChip({ ...base, url: null, status: "no-session" }).label, "Sin sesión");
+  const err = artifactChip({ ...base, status: "error", detail: "Falló la subida" });
+  assert.deepEqual(err, { tone: "danger", label: "Error", detail: "Falló la subida" });
+  // Un error sin url ni detalle no queda mudo.
+  assert.ok(artifactChip({ ...base, url: null, status: "error", detail: null }).detail);
+  for (const l of [null, base, { ...base, dirty: true }, { ...base, status: "conflict" }, { ...base, status: "no-session" }]) {
+    assert.doesNotMatch(JSON.stringify(artifactChip(l)), /[\u2013\u2014]/);
+  }
+});
+
+test("autoHeldText (6.2): el modo ahorro frena el automático y Vista lo dice; en manual no hay nada que decir", () => {
+  assert.match(autoHeldText("saving", "auto"), /ahorro/i);
+  assert.match(autoHeldText("saving", "auto"), /Sincronizar ahora/);
+  assert.equal(autoHeldText("saving", "manual"), null);
+  assert.equal(autoHeldText(null, "auto"), null);
 });

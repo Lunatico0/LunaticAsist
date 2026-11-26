@@ -57,7 +57,8 @@ import { makeRunner, createGitWatch } from "./lib/gitwatch.mjs";
 import { ghFetch, ghChanges, nextGhDoc, ghForSession, readGh, writeGh } from "./lib/ghwatch.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 import { stuckCandidate, stuckCheck, stuckCard, needsStuckCard, folderActivityMs, focusTerminal, remindStuck } from "./lib/stuck.mjs";
-import { resolveView, resolveAbsolute, contentTypeOf, cspFor, parseRange, isRawable, vistaToday, scanViewable, markdownPage, changeRequestText, createWatchHub, VIEW_PREFIX, VIEW_WATCH_PREFIX } from "./lib/view.mjs";
+import { resolveView, resolveAbsolute, contentTypeOf, cspFor, parseRange, isRawable, vistaToday, scanViewable, markdownPage, changeRequestText, createWatchHub, viewKind, VIEW_PREFIX, VIEW_WATCH_PREFIX } from "./lib/view.mjs";
+import { createArtifactSync, artifactHash, artifactRequestText, ARTIFACTS_FILE, ARTIFACT_TICK_MS } from "./lib/artifacts.mjs";
 import { createRecipeStore, recipeCommand, buildRecipeMessage, recipeChatText, findRecipe, fillRecipe, recipeForPalette, recipesFor, holeDefaults, RECIPES_FILE } from "./lib/recipes.mjs";
 
 const PROFILE = getProfile();
@@ -993,6 +994,91 @@ function serveViewWatch(req, res, rawPath) {
   req.on("close", () => { clearInterval(ping); off(); });
 }
 
+// ---------- Vista a artifact (6.2, data/artifacts.json) ----------
+// claude -p no tiene la herramienta Artifact: publica la sesión que hizo el archivo. El asistente le
+// manda el pedido como una receta (chatSend + recipeChatText) y ella contesta por el inbox con el
+// campo "artifact". Un archivo roto no se pisa: Vista lo dice y el tick no hace nada.
+async function readArtifactsDoc() {
+  const p = path.join(DATA_DIR, ARTIFACTS_FILE);
+  if (!existsSync(p)) return null;
+  const raw = (await readFile(p, "utf8")).replace(/^\uFEFF/, "");
+  if (!raw.trim()) return null;
+  try { return JSON.parse(raw); } catch { throw new Error(`data/${ARTIFACTS_FILE} no es JSON válido: arreglalo o borralo.`); }
+}
+/** chatSend sin navegador: { ok } si el turno salió, { ok: false, busy } con el chat ocupado, { ok: false, error } si falló. */
+async function headlessChatSend(convId, text) {
+  let status = 200, body = "";
+  const res = { writeHead(code) { status = code; return res; }, write(c) { body += String(c); return true; }, end(c) { if (c) body += String(c); } };
+  await chatSend(res, convId, { text, from: "app" });
+  if (status >= 400) {
+    let error = null;
+    try { error = JSON.parse(body).error; } catch { error = null; }
+    return { ok: false, busy: status === 409, error: error || `Error ${status}` };
+  }
+  let error = null;
+  for (const m of body.matchAll(/^data: (.*)$/gm)) {
+    let ev;
+    try { ev = JSON.parse(m[1]); } catch { continue; }
+    if (ev.type === "error") error = ev.error || "Falló el turno del asistente.";
+    if (ev.type === "done" && ev.message && ev.message.status === "error") error = ev.message.error || "Falló el turno del asistente.";
+  }
+  return error ? { ok: false, error } : { ok: true };
+}
+/** Activa: está en el registro de sesiones y no pasó a inactiva. No hay una señal de proceso vivo. */
+async function artifactOwnerAlive(session) {
+  const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
+  const s = listSessions(index, queue, new Date()).find((x) => sessionKey(x.name) === sessionKey(session));
+  return Boolean(s && s.state !== "inactiva");
+}
+const artifactSync = createArtifactSync({
+  load: readArtifactsDoc,
+  save: (doc) => writeJsonAtomic(ARTIFACTS_FILE, doc),
+  computeHash: (p) => artifactHash(p),
+  ownerAlive: artifactOwnerAlive,
+  requestText: async (link, resources) => artifactRequestText({ file: link.path, resources, url: link.url, convId: await resolveConv(null) }),
+  send: async ({ link, text }) => headlessChatSend(await resolveConv(null), recipeChatText(link.session, text)),
+  watch: (file, cb) => viewHub.subscribe(file, cb),
+  onChange: () => broadcast({ type: "artifacts" }),
+});
+// null si cargó; el error si data/artifacts.json está roto.
+const artifactReady = artifactSync.init().then(() => null, (e) => { console.error("artifacts:", e.message || e); return e; });
+/** Por qué el automático no publica ahora: "saving" si el modo ahorro cortó lo de fondo, si no null. */
+async function artifactAutoHeld(now = new Date()) {
+  const [settings, state] = await Promise.all([getSettings(), getState()]);
+  return savingNow(settings, state, now).backgroundAllowed === false ? "saving" : null;
+}
+async function artifactTick() {
+  if (await artifactReady) return;
+  try { await artifactSync.tick({ backgroundAllowed: !(await artifactAutoHeld()) }); } catch (e) { console.error("artifacts:", e.message || e); }
+}
+/** Una respuesta del inbox: cierra el pedido de publicar o marca cambios. Repetida, solo si cierra un pedido en curso. */
+async function artifactReplied(reply, onlyPending) {
+  if (!reply || (!reply.artifact && !(Array.isArray(reply.files) && reply.files.length))) return;
+  if (await artifactReady) return;
+  await artifactSync.onReply(reply, { onlyPending }).catch((e) => console.error("artifacts:", e.message || e));
+}
+/** Lo que ve la UI de cada enlace. */
+const artifactView = (l) => ({
+  path: l.path, session: l.session, url: l.url, mode: l.mode, dirty: l.dirty, status: l.status, detail: l.detail,
+  pending: Boolean(l.pending), lastChange: l.lastChange, lastPublishedAt: l.lastPublishedAt,
+});
+const ARTIFACT_ERRORS = {
+  "no-session": [409, "La sesión dueña no está activa: no se publicó nada."],
+  pending: [409, "Ya hay un pedido de publicación en curso."],
+  "not-linked": [404, "Ese archivo no está publicado como artifact."],
+  missing: [404, "El archivo ya no existe o no se puede leer."],
+  invalid: [400, "Ruta o sesión inválida."],
+};
+/** Publicar o sincronizar: contesta apenas queda el pedido en curso; el envío sigue en segundo plano. */
+function artifactResult(res, r) {
+  if (r.ok) {
+    r.sending.catch((e) => console.error("artifacts:", e.message || e));
+    return json(res, 200, { ok: true, link: artifactView(r.link) });
+  }
+  const [code, error] = ARTIFACT_ERRORS[r.reason] || [500, (r.link && r.link.detail) || "No se pudo publicar."];
+  return json(res, code, { error, reason: r.reason, link: r.link ? artifactView(r.link) : null });
+}
+
 async function prepTick(now, settings) {
   if (!assistantStatus(now, settings, await getState()).on) return;
   const [plan, cal, st] = await Promise.all([readJson("plan.json"), readJson("calendar.json"), getState()]);
@@ -1171,7 +1257,8 @@ async function receiveReply(reply, source, preferredConv) {
     doc.items.push(item);
     return doc;
   });
-  if (dup) return { duplicate: true };
+  if (dup) { await artifactReplied(reply, true); return { duplicate: true }; }
+  await artifactReplied(item, false);
   const sdoc = await recordSessions([{ type: "in", name: item.from, project: item.project, at: item.at, summary: item.title || null, text: item.text }]).catch((e) => console.error("sesiones:", e));
   // La sesión contestó: git en su carpeta (3.2), sin esperar. gh queda para la vuelta de 5 minutos.
   const sent = sdoc && sdoc.sessions && sdoc.sessions[sessionKey(item.from)];
@@ -1951,6 +2038,29 @@ const server = http.createServer(async (req, res) => {
       const msg = changeRequestText({ file: r.file, text, convId, liveName: assistantName(convId) });
       return chatSend(res, convId, { text: recipeChatText(name, msg), from: "app" });
     }
+    // ----- Vista a artifact (6.2) -----
+    if (m === "GET" && pathname === "/api/vista/artifacts") {
+      const err = await artifactReady;
+      return json(res, 200, { links: err ? [] : artifactSync.list().map(artifactView), autoHeld: await artifactAutoHeld(), error: err ? String(err.message || err) : null });
+    }
+    if (m === "POST" && ["/api/vista/artifact", "/api/vista/artifact/sync", "/api/vista/artifact/mode"].includes(pathname)) {
+      const err = await artifactReady;
+      if (err) return json(res, 500, { error: String(err.message || err) });
+      const body = (await readBody(req)) || {};
+      if (pathname === "/api/vista/artifact/mode") {
+        const r = await artifactSync.setMode(String(body.path || ""), body.mode);
+        if (r.ok) return json(res, 200, { ok: true, link: artifactView(r.link) });
+        return r.reason === "not-linked" ? json(res, 404, { error: ARTIFACT_ERRORS["not-linked"][1] }) : json(res, 400, { error: "Modo inválido (auto o manual)." });
+      }
+      if (pathname === "/api/vista/artifact/sync") return artifactResult(res, await artifactSync.syncNow(String(body.path || "")));
+      // "Publicar como artifact": solo un HTML de las raíces, a la sesión que lo hizo.
+      const name = String(body.session || "").trim();
+      if (!name || name.length > 100) return json(res, 400, { error: "Nombre de sesión inválido." });
+      const r = resolveAbsolute(body.path);
+      if (r.status !== 200) return json(res, r.status, { error: r.error });
+      if (viewKind(r.file) !== "html") return json(res, 400, { error: "Solo un HTML se publica como artifact." });
+      return artifactResult(res, await artifactSync.publish(r.file, name));
+    }
 
     // ----- cierre -----
     if (m === "GET" && pathname === "/api/closing/summary") return json(res, 200, await closingSummary(new Date()));
@@ -2191,6 +2301,8 @@ server.listen(PORT, HOST, () => {
   if (AUTO) setInterval(tick, 30 * 1000);
   // Vigías de git y GitHub (3.1 y 3.2): su propio reloj, cada 5 minutos.
   if (AUTO) { setTimeout(watchTick, 1500); setInterval(watchTick, WATCH_MS); }
+  // Vista a artifact (6.2): publica solo lo sucio, quieto 2 minutos, en modo auto.
+  if (AUTO) setInterval(artifactTick, ARTIFACT_TICK_MS);
 });
 
 process.on("SIGINT", () => shutdown("sigint"));

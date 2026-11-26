@@ -565,8 +565,11 @@ mark { background: var(--warning-soft); color: inherit; border-radius: 3px; padd
 .vbar-title { gap: 2px; min-width: 0; }
 .vbar-title h2 { margin: 0; font-size: 15px; }
 .vbar-actions { gap: var(--space-2); flex-wrap: wrap; }
-.vsync { flex: none; gap: var(--space-2); padding: 0 16px 8px; }
-.vslot:empty { display: none; }
+/* 6.2: fila de publicación como artifact (chip, detalle, link, auto o manual, sincronizar). */
+.vsync { flex: none; flex-wrap: wrap; gap: var(--space-2); padding: 0 16px 8px; }
+.vsync:empty { display: none; }
+.vsync-actions { flex-wrap: wrap; gap: var(--space-2); }
+.vsync-detail { min-width: 0; overflow-wrap: anywhere; }
 /* Escenario: damero para ver transparencias, el marco centrado al ancho elegido (Escritorio o Media). */
 .vstage { flex: 1; min-height: 0; overflow: auto; margin: 0 12px; border-radius: var(--radius-sm); border: 1px solid var(--glass-edge);
   background-color: var(--glass-2);

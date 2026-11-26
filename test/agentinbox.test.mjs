@@ -204,3 +204,29 @@ test("la instrucción documenta files para Vista", () => {
   assert.match(t, /Vista/);
   assert.doesNotMatch(t, /[\u2013\u2014]/);
 });
+
+test("validateReply: artifact opcional (6.2) con path absoluto, url https, status y detail", () => {
+  const base = { from: "demo-web", text: "Publicado" };
+  assert.equal("artifact" in validateReply(base).reply, false, "sin artifact, reply no cambia");
+  const ok = validateReply({ ...base, artifact: { path: " C:\\ws\\web\\landing.html ", url: "https://claude.ai/artifact/abc", status: "published", detail: "" } });
+  assert.equal(ok.ok, true, ok.errors.join(" "));
+  assert.deepEqual(ok.reply.artifact, { path: "C:\\ws\\web\\landing.html", url: "https://claude.ai/artifact/abc", status: "published", detail: null });
+  const conflict = validateReply({ ...base, artifact: { path: "C:\\ws\\web\\landing.html", status: "conflict", detail: "Alguien lo cambió en claude.ai" } });
+  assert.equal(conflict.ok, true, conflict.errors.join(" "));
+  assert.equal(conflict.reply.artifact.url, null);
+  assert.equal(conflict.reply.artifact.detail, "Alguien lo cambió en claude.ai");
+  const err = (artifact) => { const v = validateReply({ ...base, artifact }); assert.equal(v.ok, false, JSON.stringify(artifact)); return v.errors.join(" "); };
+  assert.match(err("x"), /artifact/);
+  assert.match(err({ path: "web/landing.html", url: "https://claude.ai/artifact/abc", status: "published" }), /artifact\.path/);
+  assert.match(err({ path: "C:\\a.html", url: "http://claude.ai/artifact/abc", status: "published" }), /artifact\.url/);
+  assert.match(err({ path: "C:\\a.html", status: "published" }), /artifact\.url/);
+  assert.match(err({ path: "C:\\a.html", url: "https://claude.ai/artifact/abc", status: "listo" }), /artifact\.status/);
+  assert.match(err({ path: "C:\\a.html", status: "error", detail: "x".repeat(DETAIL_MAX + 1) }), /artifact\.detail/);
+});
+
+test("la instrucción pide sumar a files el archivo enlazado a un artifact cuando lo cambia", () => {
+  const t = replyInstruction("c1");
+  assert.match(t, /artifact/);
+  assert.match(t, /enlazado/);
+  assert.doesNotMatch(t, /[\u2013\u2014]/);
+});

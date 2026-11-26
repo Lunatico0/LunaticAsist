@@ -40,7 +40,7 @@ const S = {
   ses: { sel: null, project: "all", q: "", pending: {}, drafts: {}, asking: null, open: false, openProject: "", openText: "", tab: "mensajes" },
   // Vista (6.1): lista de hoy (dataFor: la sesión con la que se pidió, null = todas), archivo elegido
   // (ruta), tamaño del visor, código o diseño, y el pedido de cambio.
-  vista: { data: null, dataFor: undefined, session: null, sel: null, size: "escritorio", code: false, asking: false, draft: "", err: null, es: null },
+  vista: { data: null, dataFor: undefined, session: null, sel: null, size: "escritorio", code: false, asking: false, draft: "", err: null, es: null, art: { links: [], autoHeld: null, error: null }, publishing: false },
   off: false, closingOpen: false, closeMoved: 0,
   weekly: null, weeklyOpen: false, // repaso del viernes más reciente (GET /api/weekly) y su diálogo
   // Lo que la UI necesita del perfil (GET /api/profile). Hasta que llega, valores genéricos.
@@ -2264,6 +2264,11 @@ async function loadVista() {
     S.vista.data = data; S.vista.dataFor = session; S.vista.err = null;
   } catch (err) { S.vista.err = err.message; S.vista.data = S.vista.data || { groups: [], count: 0 }; S.vista.dataFor = session; }
 }
+/** Los enlaces a artifacts (6.2) y si el modo ahorro frena el automático. Leerlos no usa Claude. */
+async function loadArtifacts() {
+  try { S.vista.art = await api("GET", "/api/vista/artifacts"); } catch (err) { S.vista.art = { ...S.vista.art, error: err.message }; }
+}
+const vistaLink = (f) => (f ? (S.vista.art.links || []).find((l) => l.path.toLowerCase() === f.path.toLowerCase()) || null : null);
 const vistaFiles = () => ((S.vista.data && S.vista.data.groups) || []).flatMap((g) => g.files.map((f) => ({ ...f, session: g.session })));
 function vistaCurrent() {
   const all = vistaFiles();
@@ -2298,13 +2303,14 @@ function mountVista(root, session) {
 /** Recarga la lista (SSE, reloj o al entrar) y repinta; el visor solo si cambió el archivo elegido. */
 async function refreshVista() {
   if (!$("#vista-root")) return;
-  if (!vistaLoading) vistaLoading = loadVista().finally(() => { vistaLoading = null; });
+  if (!vistaLoading) vistaLoading = Promise.all([loadVista(), loadArtifacts()]).finally(() => { vistaLoading = null; });
   await vistaLoading;
   if (!$("#vista-root")) return;
   const before = $("#vista-viewer") && $("#vista-viewer").dataset.path;
   paintVistaList();
   const cur = vistaCurrent();
   if (!$("#vista-viewer").dataset.painted || (cur ? cur.path : "") !== (before || "")) paintVistaViewer();
+  else paintVistaSync();
 }
 function paintVistaList() {
   const host = $("#vista-list"), countEl = $("#vista-count");
@@ -2341,14 +2347,58 @@ function paintVistaViewer() {
       ${codeOk ? btn(code ? "Ver diseño" : "Ver código", { variant: "glass", size: "sm", icon: code ? "eye" : "list", attrs: `data-v-code aria-pressed="${code}"` }) : ""}
       ${btn("Ventana aparte", { variant: "glass", size: "sm", icon: "external", attrs: "data-v-open" })}</div>
     </div>
-    <div class="row xs vsync">${chip("neutral", "Solo local")}<span class="vslot" data-slot="publish-artifact"></span></div>
+    <div class="row xs vsync" id="vista-sync" aria-live="polite"></div>
     <div class="vstage" id="vista-stage"><div class="vframe" style="width:${(V.VIEW_SIZES.find((s) => s.id === S.vista.size) || V.VIEW_SIZES[0]).width}">${code ? `<pre class="vcode" id="vista-code" tabindex="0" aria-label="Código de ${esc(f.name)}">Cargando...</pre>` : vistaFrameHtml(f, f.url)}</div></div>
     <div class="composer vask"><label for="vista-ask" class="vask-pre mono">en ${esc(f.name)},</label><div class="ta-wrap"><input id="vista-ask" type="text" autocomplete="off" placeholder="${esc(V.askPlaceholder(f.session))}" value="${esc(S.vista.draft)}"${asking ? " disabled" : ""}></div>
     ${btn(asking ? "Pidiendo" : "Pedir cambio", { variant: "primary", icon: "send", busy: asking, attrs: `data-v-ask${asking ? " disabled" : ""}` })}</div>`;
   bindSegmented(host, "vsize", (v) => { S.vista.size = v; const fr = $(".vframe", host); if (fr) fr.style.width = (V.VIEW_SIZES.find((s) => s.id === v) || V.VIEW_SIZES[0]).width; });
+  paintVistaSync();
   requestAnimationFrame(() => placeThumbs(host));
   if (code) vistaLoadCode(f);
   vistaWatchStart(f);
+}
+/**
+ * La fila de publicación (6.2): solo esa fila se repinta, el iframe no se recarga. Un HTML sin enlace
+ * ofrece "Publicar como artifact"; enlazado, el chip de estado, el link, auto o manual y "Sincronizar ahora".
+ */
+function paintVistaSync() {
+  const row = $("#vista-sync"), f = vistaCurrent();
+  if (!row || !f) return;
+  const link = vistaLink(f), c = V.artifactChip(link);
+  const busy = S.vista.publishing || Boolean(link && link.pending);
+  const detail = c.detail ? `<span class="muted vsync-detail">${esc(c.detail)}</span>` : "";
+  const err = S.vista.art.error ? `<span class="muted vsync-detail">No pude leer los artifacts: ${esc(S.vista.art.error)}</span>` : "";
+  let actions = "";
+  if (f.kind === "html" && (!link || !link.url)) {
+    // Primera publicación, o reintento si no hubo sesión o falló antes de tener url.
+    actions = btn(busy ? "Publicando" : "Publicar como artifact", { variant: "glass", size: "sm", icon: "send", busy, attrs: `data-v-publish${busy ? " disabled" : ""}` });
+  }
+  if (link && link.url) {
+    const held = V.autoHeldText(S.vista.art.autoHeld, link.mode);
+    actions = `<a class="lg-btn lg-btn-ghost" data-size="sm" href="${esc(link.url)}" target="_blank" rel="noopener noreferrer">${icon("external")}<span>Abrir artifact</span></a>
+      ${segmented("vamode", [{ value: "auto", label: "Auto" }, { value: "manual", label: "Manual" }], link.mode, "Cómo se publica", "sm")}
+      ${btn(busy ? "Publicando" : "Sincronizar ahora", { variant: "glass", size: "sm", icon: "refresh", busy, attrs: `data-v-sync${busy ? " disabled" : ""}` })}
+      ${held ? `<span class="muted vsync-detail">${esc(held)}</span>` : ""}`;
+  }
+  const html = `${chip(c.tone, c.label, { live: Boolean(link && link.pending) })}${detail}${actions ? `<span class="row vsync-actions">${actions}</span>` : ""}${err}`;
+  if (row.vsyncHtml === html) return; // igual: no repetir el aviso del lector de pantalla
+  row.vsyncHtml = html;
+  row.innerHTML = html;
+  bindSegmented(row, "vamode", (v) => vistaArtifact("/api/vista/artifact/mode", { path: f.path, mode: v }));
+  requestAnimationFrame(() => placeThumbs(row));
+}
+/** Publicar, sincronizar o cambiar el modo. El server contesta apenas queda el pedido; el resto llega por SSE. */
+async function vistaArtifact(url, body, okText) {
+  const f = vistaCurrent();
+  if (!f || S.vista.publishing) return;
+  S.vista.publishing = true; paintVistaSync();
+  try {
+    await api("POST", url, body);
+    if (okText) toast(okText, "success");
+  } catch (err) { toast(err.message, "danger"); }
+  S.vista.publishing = false;
+  await loadArtifacts();
+  paintVistaSync();
 }
 function vistaFrameHtml(f, src) {
   const fr = V.frameFor(f.kind);
@@ -2414,7 +2464,10 @@ function vistaClick(e) {
   if (e.target.closest("[data-v-seen]")) { store.set(VISTA_SEEN_KEY, String(Date.now())); paintVistaList(); return; }
   if (e.target.closest("[data-v-code]")) { S.vista.code = !S.vista.code; paintVistaViewer(); return; }
   if (e.target.closest("[data-v-open]")) { const f = vistaCurrent(); if (f) window.open(f.url, "_blank", "noopener"); return; }
-  if (e.target.closest("[data-v-ask]")) vistaAsk();
+  if (e.target.closest("[data-v-ask]")) { vistaAsk(); return; }
+  const f = vistaCurrent();
+  if (f && e.target.closest("[data-v-publish]")) { vistaArtifact("/api/vista/artifact", { path: f.path, session: f.session }, `Le pedí a ${f.session} que lo publique como artifact`); return; }
+  if (f && e.target.closest("[data-v-sync]")) vistaArtifact("/api/vista/artifact/sync", { path: f.path }, `Le pedí a ${f.session} que sincronice el artifact`);
 }
 
 // ---------- vista: Ajustes ----------
@@ -3013,6 +3066,10 @@ function connectEvents() {
     else if (ev.type === "agent-reply") {
       // Una sesión contestó, quizás con "files" para ver (6.1).
       if ($("#vista-list")) await refreshVista();
+    }
+    else if (ev.type === "artifacts") {
+      // 6.2: cambió el estado de un enlace (pedido, respuesta, cambios). Solo se repinta la fila.
+      if ($("#vista-viewer")) { await loadArtifacts(); paintVistaSync(); }
     }
     else if (ev.type === "novedad") {
       S.novedades = S.novedades || { items: [] };

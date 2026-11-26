@@ -44,3 +44,26 @@ export const canShowCode = (kind) => kind === "html" || kind === "svg" || kind =
 
 export const askPlaceholder = (session) => `Pedile un cambio a ${session} (ej. el botón en verde)`;
 export const sentToast = (session) => `Mandado a ${session} con la ruta del archivo`;
+
+// ---------- 6.2: el HTML como artifact de Claude ----------
+/**
+ * El chip del enlace. Lo en curso gana (Publicando); después lo que pide atención (Conflicto,
+ * Sin sesión, Error) y al final Cambios sin publicar o Publicado. Sin enlace: Solo local.
+ */
+export function artifactChip(link) {
+  if (!link) return { tone: "neutral", label: "Solo local", detail: null };
+  const detail = link.detail || null;
+  if (link.pending) return { tone: "info", label: "Publicando", detail: null };
+  if (link.status === "conflict") return { tone: "warning", label: "Conflicto", detail: detail || "El artifact cambió en claude.ai: no se pisó. Revisalo y sincronizá a mano." };
+  if (link.status === "no-session") return { tone: "warning", label: "Sin sesión", detail: detail || "La sesión que hizo el archivo no está activa: no se publicó nada." };
+  if (link.status === "error") return { tone: "danger", label: "Error", detail: detail || "No se pudo publicar." };
+  if (link.dirty) return { tone: "warning", label: "Cambios sin publicar", detail: null };
+  if (link.url) return { tone: "success", label: "Publicado", detail: null };
+  return { tone: "neutral", label: "Solo local", detail: null };
+}
+
+/** Por qué el automático no publica ahora. Solo importa en modo auto. */
+export function autoHeldText(autoHeld, mode) {
+  if (autoHeld !== "saving" || mode !== "auto") return null;
+  return "Modo ahorro: el automático está en pausa. Sincronizar ahora sigue andando.";
+}
