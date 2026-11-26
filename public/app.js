@@ -337,7 +337,7 @@ function renderTopbar() {
   const f = bar.contains(document.activeElement) ? document.activeElement : null;
   const key = f && (f.dataset.pop ? `[data-pop="${f.dataset.pop}"]` : f.hasAttribute("data-day-toggle") ? "[data-day-toggle]" : f.getAttribute("href") ? `[href="${f.getAttribute("href")}"]` : null);
   const wide = isWide();
-  bar.innerHTML = `<span class="lg-brand-mark" aria-hidden="true">${esc(brandMark())}</span>${wide ? `<span class="lg-brand-name brand-name">${esc(S.profile.appName)}</span>` : ""}
+  bar.innerHTML = `<span class="lg-brand-mark owl" aria-hidden="true"><img src="/icon.svg" alt=""></span>${wide ? `<span class="lg-brand-name brand-name">${esc(S.profile.appName)}</span>` : ""}
     <nav class="tabs" aria-label="Secciones">${TABS.map((t) => { const c = t.count ? t.count() : 0; return `<a href="#/${t.to}"${S.route === t.to ? ' aria-current="page"' : ""}>${esc(t.label)}${c ? `<span class="count" aria-label="${c} ${c === 1 ? "cosa te espera" : "cosas te esperan"}">${c}</span>` : ""}</a>`; }).join("")}</nav>
     <span class="grow"></span>
     ${meetPill(wide)}${dayPill()}${savingChips()}${usagePill()}
@@ -2561,7 +2561,7 @@ const AJ_BODY = {
       ${ajField("fullMax", "Tope diario de lecturas completas", ajNumber("fullMax", s.fullReadDailyMax, `hoy van ${reads}`, 'min="0" max="200" step="1"'), "Cuando un aviso importante viene recortado, hago una lectura en Teams. 0 las apaga.")}
       <div class="aj-card"><div class="row between"><span class="strong">Modelo por tipo de trabajo</span>${btn("Volver a lo recomendado", { variant: "ghost", size: "sm", attrs: "data-models-reset" })}</div>
         <p class="help">Qué modelo de Claude usa cada cosa. En modo ahorro, Lectura de Teams/Outlook, Despertar sesión y Brief de reunión bajan a Haiku; Chat, ¿Cómo salió? y Repaso del viernes no cambian.</p>
-        ${MODEL_JOBS.map((job) => `<div class="row between" data-model-row="${job}"><span class="sm">${esc(MODEL_LABEL[job])}</span>${ajSelect(`model-${job}`, modelFor(s, job), MODEL_OPTIONS)}</div>`).join("")}
+        ${MODEL_JOBS.map((job) => `<div class="row between" data-model-row="${job}"><label class="sm" for="model-${job}">${esc(MODEL_LABEL[job])}</label>${ajSelect(`model-${job}`, modelFor(s, job), MODEL_OPTIONS)}</div>`).join("")}
       </div>`;
   },
   avisos(s) {
