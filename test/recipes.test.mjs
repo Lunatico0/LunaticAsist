@@ -61,6 +61,14 @@ test("buildRecipeMessage: el texto lleno con el bloque de replyInstruction al fi
   assert.deepEqual(buildRecipeMessage(r, {}, { convId: "c-1" }).missing, ["pr"]);
 });
 
+test("buildRecipeMessage con memoria (5.1): la memoria del proyecto va entre el pedido y cómo contestar", () => {
+  const r = R({ text: "Revisá el PR {pr}." });
+  const out = buildRecipeMessage(r, { pr: "12" }, { convId: "c-1", liveName: "asistente-c1", project: "demo-api", memory: "- Los PR van contra develop\n" });
+  assert.equal(out.text, `Revisá el PR 12.\n\n[Memoria del proyecto demo-api (decisiones, gente clave, convenciones y qué no repetir):\n- Los PR van contra develop]\n${replyInstruction("c-1", "asistente-c1")}`);
+  const none = buildRecipeMessage(r, { pr: "12" }, { convId: "c-1", liveName: "asistente-c1", project: "demo-api", memory: "  " });
+  assert.equal(none.text, `Revisá el PR 12.\n${replyInstruction("c-1", "asistente-c1")}`, "sin memoria, igual que antes");
+});
+
 test("findRecipe: por id o por nombre, sin tildes ni mayúsculas", () => {
   const list = DEFAULT_RECIPES.recipes;
   assert.equal(findRecipe(list, "revisar-pr").name, "Revisá el PR");
@@ -94,6 +102,7 @@ test("/receta <nombre> <sesión>: arma el pedido con los huecos de la sesión", 
   assert.equal(r.session, "demo-api-1");
   assert.equal(r.recipe.id, "revisar-pr");
   assert.deepEqual(r.values, { rama: "feat/x", pr: "12" });
+  assert.equal(r.project, "demo-api", "el proyecto de la sesión, para sumar su memoria");
   const byName = recipeCommand("Revisá el PR demo-api-1 pr=40", { recipes, sessions });
   assert.equal(byName.kind, "send");
   assert.equal(byName.values.pr, "40", "clave=valor gana sobre lo de gh");

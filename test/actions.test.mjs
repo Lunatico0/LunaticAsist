@@ -36,7 +36,7 @@ test("stripActionBlocks oculta bloques completos y el que todavía se está escr
 });
 
 test("validateAction acepta los tipos de la v2 y rechaza lo desconocido", () => {
-  assert.deepEqual(ACTION_TYPES, ["sync.calendar", "sync.inbox", "inbox.setStatus", "plan.toggle", "plan.add", "plan.remove", "plan.move", "plan.update", "personal.add", "personal.update", "personal.remove", "session.open", "note.add", "note.update", "note.done", "followup.add"]);
+  assert.deepEqual(ACTION_TYPES, ["sync.calendar", "sync.inbox", "inbox.setStatus", "plan.toggle", "plan.add", "plan.remove", "plan.move", "plan.update", "personal.add", "personal.update", "personal.remove", "session.open", "note.add", "note.update", "note.done", "followup.add", "memory.add"]);
   assert.equal(validateAction({ type: "sync.calendar" }).ok, true);
   assert.equal(validateAction({ type: "teams.send", text: "hola" }).ok, false);
   assert.equal(validateAction({ type: "plan.restore", date: "2026-11-18", item: { id: "x", text: "y", done: false } }).ok, false, "plan.restore es solo interno (deshacer)");

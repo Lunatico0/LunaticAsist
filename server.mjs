@@ -18,7 +18,8 @@ import { localDateKey, localTime, zonedParts, addDays } from "./lib/time.mjs";
 import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs";
 import { TranscriptScanner } from "./lib/transcripts.mjs";
 import { runSync, isSyncRunning, cancelAllSyncs } from "./lib/sync.mjs";
-import { sendChat, stopChat, chatBusy, chatBusyWith, newConversation, undoChatAction, appendAgentReply, setLiveRunner, roleLive, runSessionTurn, contextPrompt, prepareResume, liveSystemPrompt } from "./lib/chat.mjs";
+import { sendChat, stopChat, chatBusy, chatBusyWith, newConversation, undoChatAction, appendAgentReply, setLiveRunner, roleLive, runSessionTurn, contextPrompt, prepareResume, liveSystemPrompt, applyAnyAction } from "./lib/chat.mjs";
+import { readMemory, writeMemory, resolveMemoryProject, wordCount, memoryFullError, MEMORY_MAX_WORDS } from "./lib/memory.mjs";
 import { SessionTurnQueue, sessionTurnDecision, conversationWarm, warmMinutesLeft, coldTurnEstimate, clip, resumeMode } from "./lib/sessionturn.mjs";
 import { validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey } from "./lib/agentinbox.mjs";
 import { projectFromSessionName } from "./lib/transcripts.mjs";
@@ -587,6 +588,16 @@ async function quickAnswer(command, settings, now) {
   return runQuick({ command, prompt: await contextPrompt(), settings });
 }
 
+// Lo que el router manda a guardar sin claude: "acordate de que en <proyecto> ...", "nota: ..." y "plan: ...".
+const CAPTURE_COMMANDS = new Set(["memoria", "nota", "plan"]);
+/** La acción de cada captura. "plan: ..." va al plan de hoy, sin hora. */
+function captureAction(route, now) {
+  const { text, project } = route.args || {};
+  if (route.command === "memoria") return { type: "memory.add", project, text };
+  if (route.command === "nota") return { type: "note.add", text };
+  return { type: "plan.add", date: localDateKey(now), time: null, text };
+}
+
 async function localTurn(route, { convId, text, send }) {
   const now = new Date();
   if (!(await getConversation(convId))) throw Object.assign(new Error("No existe esa conversación."), { status: 404 });
@@ -606,6 +617,15 @@ async function localTurn(route, { convId, text, send }) {
     msg.local = true; msg.content = farewellText(now);
   } else if (route.command === "receta") {
     msg.local = true; msg.content = route.reply;
+  } else if (CAPTURE_COMMANDS.has(route.command)) {
+    // 5.1 y 5.3: se guarda sin claude, con Deshacer como las acciones del chat.
+    msg.local = true;
+    const r = await applyAnyAction(captureAction(route, now), { by: "user" });
+    if (r.ok) {
+      msg.content = r.summary;
+      msg.actions = [{ id: randomUUID().slice(0, 8), type: r.type, ok: true, summary: r.summary, error: null, undo: r.undo || null, undone: false }];
+      broadcast({ type: "data-changed" });
+    } else { msg.status = "error"; msg.error = r.error; }
   } else if (route.command === "foco" || route.command === "horarios") {
     const r = await slotsAnswer(route, await getSettings(), now);
     msg.quick = true; msg.cost = r.cost; msg.usage = r.usage;
@@ -881,13 +901,19 @@ async function sessionsWithGit() {
   const [index, queue, gh] = await Promise.all([readJson("sessions.json"), readJson("queue.json"), readGh()]);
   return listSessions(index, queue, new Date()).map((s) => { const git = gitWatch.get(s.cwd); return { ...s, git, gh: ghForSession(gh, git) }; });
 }
+/** La memoria del proyecto para la receta (5.1): { project, memory }; sin proyecto o sin memoria, nada. */
+async function recipeMemory(project) {
+  if (!project) return {};
+  const name = resolveMemoryProject(project);
+  return name ? { project: name, memory: await readMemory(name).catch(() => "") } : {};
+}
 /** /receta en el chat: con todo listo devuelve { text } para el vivo; si no, { reply } que se contesta local. */
 async function recipeTurn(args, convId) {
   let doc;
   try { doc = await recipeStore.load(); } catch (e) { return { reply: e.message }; }
   const r = recipeCommand(args, { recipes: doc.recipes, sessions: await sessionsWithGit() });
   if (r.kind !== "send") return { reply: r.text };
-  const built = buildRecipeMessage(r.recipe, r.values, { convId, liveName: assistantName(convId) });
+  const built = buildRecipeMessage(r.recipe, r.values, { convId, liveName: assistantName(convId), ...(await recipeMemory(r.project)) });
   return { text: recipeChatText(r.session, built.text) };
 }
 
@@ -1330,6 +1356,24 @@ const server = http.createServer(async (req, res) => {
     // ----- notas de mejora (las cambia el asistente con note.*; la UI solo las lee) -----
     if (m === "GET" && pathname === "/api/notes") return json(res, 200, await readNotes());
 
+    // ----- memoria por proyecto (5.1): data/memory/<proyecto>.md; la UI la ve y la edita en Sesiones -----
+    const mpm = /^\/api\/memory\/([^/]+)$/.exec(pathname);
+    if (mpm && (m === "GET" || m === "PUT")) {
+      const project = resolveMemoryProject(decodeParam(mpm[1]));
+      if (!project) return json(res, 400, { error: "Nombre de proyecto inválido." });
+      if (m === "PUT") {
+        const { text } = await readBody(req);
+        if (typeof text !== "string") return json(res, 400, { error: "Falta text." });
+        // Mismo tope que memory.add: no se recorta, se avisa.
+        if (wordCount(text) > MEMORY_MAX_WORDS) return json(res, 400, { error: memoryFullError(project, wordCount(text)).message.replace(/: editala.*$/, ": recortala antes de guardar.") });
+        // En la cadena de las acciones: no se pisa con un memory.add del chat.
+        await runSerialized(() => writeMemory(project, text));
+        broadcast({ type: "data-changed" });
+      }
+      const text = await readMemory(project);
+      return json(res, 200, { project, text, words: wordCount(text), max: MEMORY_MAX_WORDS });
+    }
+
     // ----- calendario e inbox -----
     if (m === "GET" && pathname === "/api/calendar") {
       const [cal, plan, settings, briefs] = await Promise.all([readJson("calendar.json"), readJson("plan.json"), getSettings(), readBriefs()]);
@@ -1705,7 +1749,7 @@ const server = http.createServer(async (req, res) => {
       const { missing } = fillRecipe(recipe, filled);
       if (missing.length) return json(res, 400, { error: `Falta completar: ${missing.join(", ")}.`, missing });
       const convId = await resolveConv(null);
-      const built = buildRecipeMessage(recipe, filled, { convId, liveName: assistantName(convId) });
+      const built = buildRecipeMessage(recipe, filled, { convId, liveName: assistantName(convId), ...(await recipeMemory(session.project)) });
       return chatSend(res, convId, { text: recipeChatText(session.name, built.text), from: "app" });
     }
 

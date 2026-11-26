@@ -514,3 +514,29 @@ test("sendChat con full y respuestas de sesión sin resumir: las lee este turno 
   const saved = await getConversation(conv.id);
   assert.ok(saved.messages.filter((m) => m.role === "agent").every((m) => m.delivered), "entregadas");
 });
+
+// ---------- 5.1 memoria por proyecto en la reanudación liviana ----------
+
+test("lightResumePrompt: lleva la memoria del proyecto de la conversación y no la de otros", async () => {
+  const { writeMemory } = await import("../lib/memory.mjs");
+  await writeMemory("proyecto-luna", "- Los PR van contra develop\n");
+  await writeMemory("proyecto-sol", "- Nunca tocar el módulo viejo\n");
+  const conv = await startedConv(2);
+  await updateConversation(conv.id, (c) => { c.messages.push({ id: "g1", role: "agent", from: "luna-1", project: "proyecto-luna", content: "Listo el PR", ts: hoursAgo(1.9), delivered: true }); });
+  const p = chat.lightResumePrompt(await getConversation(conv.id));
+  assert.match(p, /\[Memoria del proyecto proyecto-luna/);
+  assert.match(p, /Los PR van contra develop/);
+  assert.doesNotMatch(p, /Nunca tocar el módulo viejo/, "solo la del proyecto de esta conversación");
+  assert.doesNotMatch(chat.lightResumePrompt(await startedConv(2)), /Memoria del proyecto/, "sin proyecto, sin memoria");
+});
+
+test("sendChat: memory.add del asistente queda con Deshacer y el deshacer saca la línea", async () => {
+  const { readMemory } = await import("../lib/memory.mjs");
+  const conv = await chat.newConversation();
+  fakeLive({ text: "RESUMEN: Anotado.\nMi señor, anotado.\n```asistente-action\n{\"type\":\"memory.add\",\"project\":\"proyecto-mar\",\"text\":\"Gina aprueba los deploys\"}\n```" });
+  const msg = await chat.sendChat({ convId: conv.id, text: "acordate de lo de Gina", settings, send: noop });
+  assert.equal(msg.actions[0].ok, true, msg.actions[0].error);
+  assert.equal(await readMemory("proyecto-mar"), "- Gina aprueba los deploys\n");
+  await chat.undoChatAction({ convId: conv.id, actionId: msg.actions[0].id, startSync: noop });
+  assert.equal(await readMemory("proyecto-mar"), "");
+});

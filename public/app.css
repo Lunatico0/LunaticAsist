@@ -361,6 +361,10 @@ button.tl:hover .tl-title { color: var(--brand-ink); }
 .dots i[data-kind="personal"] { background: var(--info); }
 @media (max-width: 860px) { .cal-cell { min-height: 64px; } .cal-cell .cal-pill { display: none; } .cal-cell .dots { display: flex; } .cal-src { display: none; } }
 .lg-textarea { height: auto; min-height: 80px; padding: 10px var(--space-4); resize: vertical; line-height: 22px; }
+/* Memoria del proyecto (Sesiones): el texto entero y el contador de palabras contra el tope. */
+.mem-ta { min-height: 240px; }
+.mem-count { display: block; margin-top: 6px; }
+.mem-count[data-over="true"] { color: var(--danger); font-weight: 600; }
 
 /* Detalle del evento en el calendario: popover al lado del evento. */
 .ev-pop { position: absolute; z-index: 30; width: 320px; max-height: calc(100% - 24px); overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; animation: lg-rise var(--dur-base) var(--ease-out); }

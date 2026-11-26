@@ -46,6 +46,14 @@ public class AsistenteWidget {
   delegate bool MonEnum(IntPtr mon, IntPtr dc, ref RECT r, IntPtr data);
   [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonEnum cb, IntPtr data);
   [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr mon, ref MONITORINFO mi);
+  // 5.3 atajo global: Ctrl+Alt+L abre la burbuja con el campo listo, desde cualquier app. Si otra app
+  // ya lo tiene, queda en el log y el widget sigue igual (sin atajo). Se libera al cerrar.
+  [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+  [DllImport("user32.dll", SetLastError = true)] static extern bool UnregisterHotKey(IntPtr h, int id);
+  const int HOTKEY_ID = 0x4C31, WM_HOTKEY = 0x0312;
+  const uint MOD_ALT = 0x1, MOD_CONTROL = 0x2, MOD_NOREPEAT = 0x4000, VK_L = 0x4C;
+  const string HOTKEY_NAME = "Ctrl+Alt+L";
+  bool hotkeyOn = false;
 
   // Áreas de trabajo de cada monitor (sin la barra de tareas), en DIPs; la del principal primero.
   // La escala sale de comparar el área del principal en píxeles con la de WPF (SystemParameters).
@@ -280,6 +288,7 @@ public class AsistenteWidget {
     win.SourceInitialized += (s, e) => {
       hwnd = new WindowInteropHelper(win).Handle;
       SetWindowLong(hwnd, GWL_EXSTYLE, GetWindowLong(hwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW);
+      RegisterQuickKey();
     };
     bubbleWin.SourceInitialized += (s, e) => {
       bhwnd = new WindowInteropHelper(bubbleWin).Handle;
@@ -287,7 +296,7 @@ public class AsistenteWidget {
     };
     bubbleWin.SizeChanged += (s, e) => PlaceBubble();
     win.LocationChanged += (s, e) => { if (bubbleWin.IsVisible) PlaceBubble(); };
-    win.Closed += (s, e) => { try { bubbleWin.Close(); } catch { } };
+    win.Closed += (s, e) => { UnregisterQuickKey(); try { bubbleWin.Close(); } catch { } };
     input.PreviewMouseDown += (s, e) => AllowFocus();
     input.PreviewKeyDown += OnKey;
     input.TextChanged += (s, e) => { pendingSeen = false; PaintGhost(); };
@@ -323,6 +332,38 @@ public class AsistenteWidget {
     bubbleWin.Activate(); input.Focus();
   }
   void NoActivate() { if (bhwnd != IntPtr.Zero) SetWindowLong(bhwnd, GWL_EXSTYLE, GetWindowLong(bhwnd, GWL_EXSTYLE) | WS_EX_NOACTIVATE); }
+
+  // ---------- Atajo global (5.3) ----------
+  void RegisterQuickKey() {
+    try {
+      if (hwnd == IntPtr.Zero) return;
+      if (!RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_L)) {
+        Log("atajo " + HOTKEY_NAME + " no se pudo registrar (error " + Marshal.GetLastWin32Error() + "): sigo sin atajo");
+        return;
+      }
+      hotkeyOn = true;
+      HwndSource.FromHwnd(hwnd).AddHook(QuickKeyHook);
+      Log("atajo " + HOTKEY_NAME + " registrado");
+    } catch (Exception ex) { Log("atajo " + HOTKEY_NAME + " falló: " + ex.Message); }
+  }
+  void UnregisterQuickKey() {
+    if (!hotkeyOn) return;
+    hotkeyOn = false;
+    try { UnregisterHotKey(hwnd, HOTKEY_ID); } catch { }
+  }
+  IntPtr QuickKeyHook(IntPtr h, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) {
+    if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_ID) { handled = true; QuickCapture(); }
+    return IntPtr.Zero;
+  }
+  // Abre la burbuja lista para escribir: layout de respuesta (salvo una acción en curso), sin badge y
+  // con el foco en el campo. El aviso que estaba sin ver queda como título, igual que al abrir el ícono.
+  void QuickCapture() {
+    try {
+      if (!busy) ToReply();
+      ShowBubble(); badge.Visibility = Visibility.Collapsed; pendingSeen = false; repeatTimer.Stop();
+      AllowFocus(); input.CaretIndex = input.Text.Length;
+    } catch (Exception ex) { Log("atajo " + HOTKEY_NAME + ": " + ex.Message); }
+  }
 
   void OnIconDown(object s, MouseButtonEventArgs e) {
     double l = win.Left, t = win.Top;

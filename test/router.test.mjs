@@ -61,6 +61,28 @@ test("routeMessage: reservar foco y proponer horarios son consulta rápida con l
   for (const t of ["qué es el modo foco", "contame del foco", "/foco", "tres horarios"]) assert.deepEqual(routeMessage(t), { kind: "chat" }, t);
 });
 
+test("routeMessage: \"acordate de que en <proyecto> ...\" es local y va a la memoria de ese proyecto (5.1)", () => {
+  const mem = (project, text) => ({ kind: "local", command: "memoria", args: { project, text } });
+  assert.deepEqual(routeMessage("Acordate de que en demo-api los PR van contra develop"), mem("demo-api", "los PR van contra develop"));
+  assert.deepEqual(routeMessage("acuérdate que en demo-web: Gina aprueba los deploys"), mem("demo-web", "Gina aprueba los deploys"));
+  assert.deepEqual(routeMessage("Recordá que en Demo API, no tocar el módulo viejo"), mem("Demo API", "no tocar el módulo viejo"));
+  assert.deepEqual(routeMessage("recorda de que en demo-api usamos pnpm"), mem("demo-api", "usamos pnpm"));
+  assert.deepEqual(routeMessage("acordate de que en demo-api los PR van contra develop, no main"), mem("demo-api", "los PR van contra develop, no main"), "una coma lejos no corta el proyecto");
+  for (const t of ["acordate de que mañana hay daily", "acordate de que en la reunión hablamos de X", "acordate de que en demo-api", "acordate de llamar a Gina", "no te acordás de que en demo-api ..."]) {
+    assert.deepEqual(routeMessage(t), { kind: "chat" }, t);
+  }
+});
+
+test("routeMessage: \"nota: ...\" y \"plan: ...\" se guardan sin Claude (5.3)", () => {
+  assert.deepEqual(routeMessage("nota: filtro por fecha en el inbox"), { kind: "local", command: "nota", args: { text: "filtro por fecha en el inbox" } });
+  assert.deepEqual(routeMessage("  Nota:Botón de copiar más grande "), { kind: "local", command: "nota", args: { text: "Botón de copiar más grande" } });
+  assert.deepEqual(routeMessage("plan: llamar al proveedor"), { kind: "local", command: "plan", args: { text: "llamar al proveedor" } });
+  assert.deepEqual(routeMessage("PLAN : revisar el deploy"), { kind: "local", command: "plan", args: { text: "revisar el deploy" } });
+  for (const t of ["nota:", "plan:   ", "una nota: algo", "el plan: algo", "notas: algo", "nota sin dos puntos"]) {
+    assert.deepEqual(routeMessage(t), { kind: "chat" }, t);
+  }
+});
+
 test("normalizeFarewell: minúsculas, sin acentos, espacios colapsados, sin puntuación final", () => {
   assert.equal(normalizeFarewell("  ¡Hasta   MAÑANA!!  "), "hasta manana");
   assert.equal(normalizeFarewell("Buenas noches..."), "buenas noches");
