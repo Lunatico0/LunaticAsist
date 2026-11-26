@@ -34,6 +34,7 @@ import { diffCalendars } from "./lib/caldiff.mjs";
 import { runFullRead } from "./lib/fullread.mjs";
 import { UiaWatcher, logRaw } from "./lib/uiawatch.mjs";
 import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad, usageAlert, queueNotice } from "./lib/widget.mjs";
+import { gateNotice, flushFocus } from "./lib/focus.mjs";
 import { summaryFields, summaryOf, updateDigest, digestFor } from "./lib/summary.mjs";
 import { routeMessage } from "./lib/router.mjs";
 import { launchTerminal } from "./lib/terminal.mjs";
@@ -230,11 +231,33 @@ async function onLiveWake(w) {
 // Widget de escritorio: proceso WPF aparte que escucha los avisos por SSE.
 const widget = new WidgetProcess({ baseUrl: URL_BASE, title: APP_NAME });
 /** Manda el aviso al widget con el nivel de sonido que decide el server (lib/sound.mjs); el widget solo lo reproduce. */
-function notifyWidget(notice) {
+function sendWidget(notice) {
   if (!notice) return;
   Promise.all([getSettings(), getState()])
     .then(([settings, state]) => { const sound = soundLevel(notice, settings, state, new Date()); broadcast({ type: "widget", ...notice, sound, repeat: soundRepeat(sound) }); })
     .catch(() => broadcast({ type: "widget", ...notice, sound: null, repeat: null }));
+}
+
+/**
+ * Modo foco (2.4, lib/focus.mjs): durante una reunión del calendario lo que no es urgente espera en
+ * data/state.json y sale junto al terminar. En cadena para que los avisos salgan en el orden en que llegaron.
+ */
+let widgetChain = Promise.resolve();
+function notifyWidget(notice) {
+  if (!notice) return;
+  widgetChain = widgetChain.then(async () => {
+    const [settings, cal] = await Promise.all([getSettings(), readJson("calendar.json")]);
+    for (const n of await gateNotice(notice, { settings, events: cal && cal.events, now: new Date() })) sendWidget(n);
+  }).catch((e) => { console.error("modo foco:", e); sendWidget(notice); });
+}
+
+/** Al terminar la reunión, el resumen de lo que esperó (también sin avisos nuevos: lo llama tick). */
+function focusTick(now, settings) {
+  widgetChain = widgetChain.then(async () => {
+    const cal = await readJson("calendar.json");
+    sendWidget(await flushFocus({ settings, events: cal && cal.events, now }));
+  }).catch((e) => console.error("modo foco:", e));
+  return widgetChain;
 }
 
 // ---------- turno de sesión: lo que llega al buzón se resume al instante ----------
@@ -602,6 +625,8 @@ async function tick() {
     await prepTick(now, settings).catch((e) => console.error("preparación:", e));
     // Seguimientos vencidos: solo reloj y archivos (cero tokens), corre también con modo ahorro.
     await followupTick(now).catch((e) => console.error("seguimientos:", e));
+    // Modo foco: el resumen al terminar la reunión. Solo reloj y archivos (cero tokens).
+    await focusTick(now, settings);
     purgeTrash(now)
       .then(() => purgeOrphanAttachments(ATTACH_DIR, { chatDir: CHAT_DIR, trashDir: path.join(CHAT_DIR, "papelera") }))
       .catch(() => {});

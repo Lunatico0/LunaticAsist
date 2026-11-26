@@ -57,6 +57,14 @@ test("widgetSound: prendido por defecto y se guarda como switch", async () => {
   assert.equal((await getSettings()).widgetSound, true);
 });
 
+test("focusMode: prendido por defecto y se guarda como switch", async () => {
+  assert.equal((await getSettings()).focusMode, true);
+  assert.equal((await saveSettings({ focusMode: false })).ok, true);
+  assert.equal((await getSettings()).focusMode, false);
+  assert.equal((await saveSettings({ focusMode: true })).ok, true);
+  assert.equal((await getSettings()).focusMode, true);
+});
+
 test("coldPolicy: esperar por defecto; solo esperar o preguntar", async () => {
   assert.equal((await getSettings()).coldPolicy, "esperar");
   assert.equal((await saveSettings({ coldPolicy: "preguntar" })).ok, true);

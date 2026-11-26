@@ -2128,6 +2128,7 @@ const AJ_BODY = {
       <hr class="divider">
       ${ajSwitch("widget", s.widget, "Widget de escritorio", "Ícono siempre al frente que te avisa y te deja responderle al asistente sin abrir la app.")}
       ${ajSwitch("widgetSound", s.widgetSound !== false, "Sonido del widget", "Fuerte para el agente, Teams importante y el cierre; suave para reuniones. Si no lo abrís, se repite a los 5 min (máximo 2 veces). Clic derecho en el ícono: \"Silenciar 1 h\".")}
+      ${ajSwitch("focusMode", s.focusMode !== false, "Modo foco", "Durante una reunión del calendario te junto los avisos que no son urgentes y te los muestro todos al terminar. Pasan igual un directo de una persona importante, la preparación de la próxima reunión y el cierre del día.")}
       ${segField("Burbuja para avisos de Teams", segmented("teamsBubble", [{ value: "importantes", label: "Solo importantes" }, { value: "ninguno", label: "Ninguno" }], s.teamsBubble || "importantes", "Burbuja para avisos de Teams"), "Lo que no es importante queda plegado en Novedades: sin burbuja, sin punto en el ícono y sin gastar Claude.")}`;
   },
   sync() {
