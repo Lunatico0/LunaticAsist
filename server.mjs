@@ -18,8 +18,8 @@ import { localDateKey, localTime, zonedParts, addDays } from "./lib/time.mjs";
 import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs";
 import { TranscriptScanner } from "./lib/transcripts.mjs";
 import { runSync, isSyncRunning, cancelAllSyncs } from "./lib/sync.mjs";
-import { sendChat, stopChat, chatBusy, chatBusyWith, newConversation, undoChatAction, appendAgentReply, setLiveRunner, roleLive, runSessionTurn, contextPrompt } from "./lib/chat.mjs";
-import { SessionTurnQueue, sessionTurnDecision, conversationWarm, warmMinutesLeft, coldTurnEstimate, clip } from "./lib/sessionturn.mjs";
+import { sendChat, stopChat, chatBusy, chatBusyWith, newConversation, undoChatAction, appendAgentReply, setLiveRunner, roleLive, runSessionTurn, contextPrompt, prepareResume, liveSystemPrompt } from "./lib/chat.mjs";
+import { SessionTurnQueue, sessionTurnDecision, conversationWarm, warmMinutesLeft, coldTurnEstimate, clip, resumeMode } from "./lib/sessionturn.mjs";
 import { validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey } from "./lib/agentinbox.mjs";
 import { projectFromSessionName } from "./lib/transcripts.mjs";
 import { applyAction, readPersonal, readNotes, syncPlanTimes, runSerialized, onSessionOpened } from "./lib/actions-io.mjs";
@@ -34,7 +34,7 @@ import { diffCalendars } from "./lib/caldiff.mjs";
 import { runFullRead } from "./lib/fullread.mjs";
 import { UiaWatcher, logRaw } from "./lib/uiawatch.mjs";
 import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad, usageAlert, queueNotice } from "./lib/widget.mjs";
-import { summaryFields, summaryOf } from "./lib/summary.mjs";
+import { summaryFields, summaryOf, updateDigest, digestFor } from "./lib/summary.mjs";
 import { routeMessage } from "./lib/router.mjs";
 import { launchTerminal } from "./lib/terminal.mjs";
 import { teamsQuickPrompt, runQuick, estadoText, farewellText, costToday, conversationCost, quickPendingItem, recordLocalTurn } from "./lib/quick.mjs";
@@ -157,7 +157,7 @@ let shuttingDown = false;
  * Arranca el proceso vivo para la conversación pedida (o la activa) si corresponde; si no, lo cierra.
  * Uno que ya corre en otra conversación se deja ahí: reiniciarlo cuesta todo el contexto otra vez.
  */
-async function ensureLive(convId) {
+async function ensureLive(convId, { full = false } = {}) {
   if (!AUTO) return;
   const [settings, st] = await Promise.all([getSettings(), getState()]);
   const today = localDateKey();
@@ -165,15 +165,22 @@ async function ensureLive(convId) {
   // La hora de cierre no corta el vivo: solo "Cerrar" (cerrado por hoy). Cada corte loguea su razón.
   const block = liveBlockReason(new Date(), settings, st, { wakeOk: wakeAllowed(st.liveWakes, today, settings.autoWakeDailyMax), convId: id });
   const ok = !block;
-  const conv = ok ? await getConversation(id) : null;
+  let conv = ok ? await getConversation(id) : null;
   const d = liveDecision({ ok, conv, alive: live.alive, liveConvId: live.convId, busy: live.busy });
   if (d === "stop") live.stop(block || "la conversación activa no existe");
-  if (d !== "start") return;
-  live.start({ convId: conv.id, sessionId: conv.claudeSessionId, resume: Boolean(conv.claudeStarted), systemPrompt: roleLive(assistantName(conv.id)), model: settings.claudeModel || undefined, costBase: conv.claudeCostTotal });
+  // El vivo quieto en esta conversación también se revisa: si se enfrió, sigue en la sesión liviana.
+  const here = live.alive && conv && live.convId === conv.id && !live.busy;
+  if (d !== "start" && !here) return;
+  // Fría: sesión nueva liviana en vez de --resume (o la original con "Retomar completo").
+  conv = (await prepareResume(conv.id, { full })) || conv;
+  if (here && live.sessionId === conv.claudeSessionId) return;
+  live.start({ convId: conv.id, sessionId: conv.claudeSessionId, resume: Boolean(conv.claudeStarted), systemPrompt: liveSystemPrompt(conv, roleLive(assistantName(conv.id))), primed: Boolean(conv.lightResume), model: settings.claudeModel || undefined, costBase: conv.claudeCostTotal });
 }
 // El chat usa el proceso vivo si está en esa conversación; si está ocupado con un despertar, espera.
 setLiveRunner(async (conv) => {
   if (!live.alive || live.convId !== conv.id) return null;
+  // El turno rotó a una sesión liviana y el vivo sigue en la vieja: va por claude -p y el vivo se cierra.
+  if (live.sessionId !== conv.claudeSessionId) { if (!live.busy) live.stop("sesión nueva liviana"); return null; }
   for (let i = 0; i < 360 && live.wake; i++) await new Promise((r) => setTimeout(r, 500));
   if (live.alive && !live.busy) return live;
   // Sigue ocupado: se cierra para no tener dos procesos escribiendo la misma sesión; el turno va por --resume.
@@ -191,8 +198,16 @@ async function onLiveWake(w) {
   const conv = (w.text || w.peerText) ? await updateConversation(w.convId, (c) => {
     const at = new Date().toISOString();
     if (w.peerText) c.messages.push({ id: `wake-in-${Date.now()}`, role: "agent", from: w.from || "otra sesión", project: null, content: w.peerText, ts: at, source: "vivo", delivered: true });
-    if (content) c.messages.push({ id: `wake-${Date.now()}`, role: "assistant", content, summary, ts: at, status: w.ok === false ? "error" : "ok", wake: true, from: w.from || null, cost: w.cost, usage: w.usage, suggestions });
-    applyWakeCost(c, w.cost);
+    if (content) {
+      const msg = { id: `wake-${Date.now()}`, role: "assistant", content, summary, ts: at, status: w.ok === false ? "error" : "ok", wake: true, from: w.from || null, cost: w.cost, usage: w.usage, suggestions };
+      const digest = digestFor(c);
+      c.messages.push(msg);
+      c.digest = updateDigest(digest, { msg });
+    }
+    // El vivo ya escribió en su sesión: el próximo turno es --resume (aunque haya arrancado con --session-id).
+    // El total de sesión es el de la sesión del vivo: si la conversación ya rotó, no se mezcla.
+    if (live.sessionId && live.sessionId === c.claudeSessionId) c.claudeStarted = true;
+    if (!live.sessionId || live.sessionId === c.claudeSessionId) applyWakeCost(c, w.cost);
     c.updatedAt = at;
   }) : null;
   if (conv) {
@@ -1326,7 +1341,8 @@ const server = http.createServer(async (req, res) => {
       const conversations = (await listConversations()).map((c) => {
         const conv = byId.get(c.id) || null;
         const messages = conv ? conv.messages : [];
-        return { ...c, cost: conversationCost(conv), warmMin: warmMinutesLeft({ now, liveHere: live.alive && live.convId === c.id, messages }) };
+        // resumeMode: cómo arranca el próximo turno ("liviana" muestra "Retomar completo").
+        return { ...c, cost: conversationCost(conv), warmMin: warmMinutesLeft({ now, liveHere: live.alive && live.convId === c.id, messages }), resumeMode: conv ? resumeMode({ now, conv }) : "nueva" };
       });
       return json(res, 200, { conversations, busy: chatBusy() });
     }
@@ -1452,7 +1468,9 @@ function resolveColdFor(convId, now = new Date()) {
 }
 
 /** Mensaje del usuario al chat con streaming SSE. Lo usan el chat y "Pedile a <sesión>" (POST /api/sessions/:name/ask). */
-async function chatSend(res, convId, { text, provider, from, attachments } = {}) {
+async function chatSend(res, convId, { text, provider, from, attachments, full } = {}) {
+  // full: "Retomar completo" (--resume con todo el contexto en vez de la reanudación liviana).
+  const fullResume = full === true;
   const cm = [null, convId];
   await updateState((s2) => ({ ...s2, activeConv: cm[1] }));
   const att = await collectAttachments(ATTACH_DIR, cm[1], attachments);
@@ -1462,16 +1480,17 @@ async function chatSend(res, convId, { text, provider, from, attachments } = {})
   // de sesión en curso y se corre ya el pendiente de esta conversación. Mientras, no arranca otro.
   const release = sessionTurns.hold();
   try {
-    await sessionTurns.settle(cm[1]);
+    // Con "Retomar completo" el turno de sesión no corre: lo lee este mismo turno, sin rotar.
+    await sessionTurns.settle(cm[1], { runPending: !fullResume });
     if (chatBusy()) return json(res, 409, { error: "Ya hay una respuesta en curso." });
     // Sin adjuntos, el router decide si va al vivo o se contesta acá (lib/router.mjs).
     const route = att.items.length ? { kind: "chat" } : routeMessage(text);
-    if (route.kind === "chat") await ensureLive(cm[1]).catch(() => {});
+    if (route.kind === "chat") await ensureLive(cm[1], { full: fullResume }).catch(() => {});
     res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive" });
     const send = (ev) => { try { res.write(`data: ${JSON.stringify(ev)}\n\n`); } catch { /* el navegador se fue */ } };
     try {
       const msg = route.kind === "chat"
-        ? await sendChat({ convId: cm[1], text: String(text || ""), attachments: att.items, provider, settings: await getSettings(), send, startSync: (k, r) => startSync(k, r).catch(() => {}) })
+        ? await sendChat({ convId: cm[1], text: String(text || ""), attachments: att.items, provider, settings: await getSettings(), send, startSync: (k, r) => startSync(k, r).catch(() => {}), full: fullResume })
         : await localTurn(route, { convId: cm[1], text: String(text || "").trim(), send });
       // La fría se cierra solo si el turno leyó las respuestas: si falló o se cortó, sigue abierta.
       if (route.kind === "chat" && msg.status === "ok") await resolveColdFor(cm[1]).catch((e) => console.error("cola:", e.message || e));

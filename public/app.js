@@ -31,7 +31,7 @@ const S = {
   route: "hoy", cal: { view: window.innerWidth < 860 ? "day" : "workweek", date: null, keepScroll: false },
   personal: null, novedades: null, notes: null, queue: null, sessions: null,
   hoy: { open: undefined, dayOpen: false }, // open: tarjeta abierta de Te necesitan (undefined: la primera; null: ninguna)
-  chat: { convs: [], conv: null, streaming: false, att: [] }, // att: imágenes elegidas para el próximo mensaje (todavía sin subir)
+  chat: { convs: [], conv: null, streaming: false, att: [], fullResume: null }, // att: imágenes elegidas para el próximo mensaje (todavía sin subir)
   ag: { project: "all", q: "", showAll: new Set() },
   // Sesiones: hilo elegido (nombre de la sesión), filtros, pedidos mandados con "Pedir" por sesión
   // ({ at, text }), borradores por sesión y el popover "Abrir".
@@ -294,7 +294,7 @@ function usagePop() {
     <hr class="divider">
     <div class="col" style="gap:6px">
       <span class="row sm"><span class="dot" data-tone="${ll.tone}"></span>${esc(ll.text)}</span>
-      ${ll.tone === "success" ? `<span class="xs muted">Procesar una respuesta ahora sale barato. Después se enfría y retomarla recarga todo el contexto.</span>` : ""}
+      ${ll.tone === "success" ? `<span class="xs muted">Procesar una respuesta ahora sale barato. Después se enfría y la retomo en una sesión nueva con un resumen; si hace falta todo el contexto, tenés "Retomar completo".</span>` : ""}
       <span class="xs muted">Gastado hoy en esta conversación: <span class="mono ink">${esc(convToday || "US$ 0,00")}</span></span>
       ${H.formatUsd(ct.usd) || tok ? `<span class="xs muted">Hoy en total: <span class="mono ink">${esc(H.formatUsd(ct.usd) || "US$ 0,00")}</span>${tok ? ` · ${esc(tok)}` : ""}</span>` : ""}
     </div>
@@ -462,7 +462,7 @@ function cardBody(c, em) {
   const it = c.item;
   if (c.kind === "cold") {
     const est = H.formatUsd(c.estimateUsd);
-    return `${quote}${c.note ? `<p class="xs muted">${esc(c.note)}</p>` : ""}<div class="note note-warning"><span class="xs strong">La conversación está fría</span><span class="xs">Procesarla ahora recarga todo el contexto${est ? ` (unos ${esc(est)})` : ""}. Si esperás, la leo junto con tu próximo mensaje, sin costo extra.</span></div>
+    return `${quote}${c.note ? `<p class="xs muted">${esc(c.note)}</p>` : ""}<div class="note note-warning"><span class="xs strong">La conversación está fría</span><span class="xs">Procesarla ahora arranca una sesión nueva con un resumen${est ? ` (unos ${esc(est)})` : ""}. Si esperás, la leo junto con tu próximo mensaje, sin costo extra.</span></div>
       <div class="actions">${p("Leerla con mi próximo mensaje", `data-q-later="${esc(it.id)}"`)}${btn("Procesar ahora", { variant: "glass", size: "sm", attrs: `data-q-process="${esc(it.id)}"` })}</div>`;
   }
   const opts = c.options.map((o, i) => (i === 0 ? p(o.label, `data-q-opt="${esc(it.id)}|0"`) : btn(o.label, { variant: "glass", size: "sm", attrs: `data-q-opt="${esc(it.id)}|${i}"` }))).join("");
@@ -1237,7 +1237,9 @@ async function refreshConvMeta() {
 function liveHtml() {
   const ll = liveState();
   const spent = H.formatUsd(H.costOn(S.chat.conv && S.chat.conv.messages, T.localDateKey(), (ts) => T.localDateKey(new Date(ts))));
-  return `<span class="dot" data-tone="${ll.tone}" aria-hidden="true"></span><span class="grow">${esc(ll.text)}</span>${spent ? `<span class="mono">${esc(spent)} hoy</span>` : ""}`;
+  const fr = H.fullResumeOffer({ meta: convMeta(), streaming: S.chat.streaming, armed: Boolean(S.chat.conv) && S.chat.fullResume === S.chat.conv.id });
+  const full = fr.show ? btn(fr.label, { variant: fr.pressed ? "primary" : "ghost", size: "sm", attrs: `data-full-resume aria-pressed="${fr.pressed}" title="El próximo mensaje retoma la sesión con todo el contexto (cuesta más)"` }) : "";
+  return `<span class="dot" data-tone="${ll.tone}" aria-hidden="true"></span><span class="grow">${esc(ll.text)}</span>${full}${spent ? `<span class="mono">${esc(spent)} hoy</span>` : ""}`;
 }
 function paintLive() {
   const el = $("#live");
@@ -1477,6 +1479,14 @@ function msgHtml(m) {
   return `<div class="msg" data-role="assistant" data-id="${esc(m.id)}"><div class="bubble md">${m.content ? renderMarkdown(stripActionBlocks(m.content)) : ""}</div>${actionChips(m)}${alert}<div class="meta">${icon("sparkle", 14)}${esc(provLabel(m))}${m.quick ? ' <span class="msg-tag">consulta rápida</span>' : ""} · ${esc(relTime(m.ts))}${H.formatUsd(m.cost) ? ` <span class="mono">· ${esc(H.formatUsd(m.cost))}</span>` : ""}${m.status === "cancelled" ? " · detenido" : ""}${m.content ? `<button type="button" class="copy-msg" data-copy-msg="${esc(m.id)}" aria-label="Copiar la respuesta completa">${icon("copy", 14)}<span>Copiar respuesta</span></button>` : ""}</div></div>`;
 }
 async function chatClick(e) {
+  if (e.target.closest("[data-full-resume]")) {
+    // Un solo uso y por conversación: el próximo mensaje retoma la sesión original con todo el contexto.
+    const id = S.chat.conv && S.chat.conv.id;
+    S.chat.fullResume = id && S.chat.fullResume !== id ? id : null;
+    paintLive();
+    if (S.chat.fullResume) toast("El próximo mensaje retoma la conversación completa. Cuesta más que el resumen.", "info");
+    return;
+  }
   const cb = e.target.closest("[data-copy-code]");
   if (cb) {
     const msgEl = cb.closest("[data-id]");
@@ -1589,6 +1599,8 @@ function askInChat(text) {
 }
 async function sendMsg(text, atts = []) {
   const conv = S.chat.conv;
+  const full = S.chat.fullResume === conv.id; // Retomar completo: vale para este mensaje y se apaga
+  S.chat.fullResume = null;
   S.chat.streaming = true;
   const tmpUser = { role: "user", content: text, ts: new Date().toISOString() };
   if (atts.length) tmpUser.attachments = atts.map((a) => ({ name: a.name, path: a.path, mime: a.mime, size: a.size }));
@@ -1606,7 +1618,7 @@ async function sendMsg(text, atts = []) {
   const setThinking = (t) => { thinking.style.display = ""; $(".shimmer", thinking).textContent = t; };
   let final = null;
   try {
-    const res = await fetch(`/api/chat/${conv.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(atts.length ? { text, attachments: atts.map((a) => a.name) } : { text }) });
+    const res = await fetch(`/api/chat/${conv.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(H.chatSendBody({ text, attachments: atts.map((a) => a.name), full })) });
     if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || `Error ${res.status}`); }
     const reader = res.body.getReader(), dec = new TextDecoder();
     let buf = "";
@@ -1978,7 +1990,7 @@ const AJ_NUM = {
   alertPct: { key: "usageAlertPct", min: 50, max: 100 },
   dailyPct: { key: "dailyUsagePct", min: 1, max: 100, empty: true },
 };
-const AJ_TEXT = { syncModel: (v) => ({ syncModel: v }), claudeModel: (v) => ({ claudeModel: v }), baseUrl: (v) => ({ openai: { baseUrl: v } }), model: (v) => ({ openai: { model: v } }), apiKeyEnv: (v) => ({ openai: { apiKeyEnv: v } }) };
+const AJ_TEXT = { syncModel: (v) => ({ syncModel: v }), wakeModel: (v) => ({ wakeModel: v }), claudeModel: (v) => ({ claudeModel: v }), baseUrl: (v) => ({ openai: { baseUrl: v } }), model: (v) => ({ openai: { model: v } }), apiKeyEnv: (v) => ({ openai: { apiKeyEnv: v } }) };
 
 const ajSwitch = (key, on, label, help) => `<div class="setting"><div><span class="strong" id="l-${key}">${label}</span><p>${help}</p></div><button type="button" class="switch" role="switch" aria-checked="${Boolean(on)}" aria-labelledby="l-${key}" data-switch="${key}"></button></div>`;
 const ajInput = (id, value, { type = "text", mono = false, num = false, placeholder = "", attrs = "" } = {}) => `<input id="${id}" class="aj-in${mono ? " mono" : ""}${num ? " num" : ""}" type="${type}" value="${esc(value ?? "")}" placeholder="${esc(placeholder)}" aria-describedby="${id}-h ${id}-e" ${attrs}>`;
@@ -2032,10 +2044,11 @@ const AJ_BODY = {
       ${ajSwitch("liveChat", s.liveChat !== false, "Proceso vivo del chat", "La conversación activa queda abierta en Claude: las sesiones le contestan por SendMessage y el asistente las procesa solo, aunque no le escribas.")}
       ${ajField("wakeMax", "Tope de despertares automáticos por día", ajNumber("wakeMax", s.autoWakeDailyMax ?? 15, `hoy van ${wakes}`, 'min="0" max="200" step="1"'), "Pasado el tope, lo que contestan las sesiones espera tu próximo mensaje, sin gastar. 0 lo apaga.")}
       <div class="aj-card" data-tone="warning"><span class="strong">Conversación fría: qué hago con las respuestas</span>
-        <p class="help">Después de 30 min sin hablar, retomar la conversación recarga todo el contexto (entre US$ 1,40 y 3,50). Preguntarme: te dejo en Te necesitan el costo estimado y vos decidís. Esperar siempre: la respuesta espera tu próximo mensaje, sin gastar.</p>
+        <p class="help">Después de 30 min sin hablar, la retomo en una sesión nueva con un resumen y los últimos mensajes, en vez de recargar todo el contexto. Preguntarme: te dejo en Te necesitan el costo estimado y vos decidís. Esperar siempre: la respuesta espera tu próximo mensaje, sin gastar.</p>
         <div>${segmented("coldPolicy", [{ value: "preguntar", label: "Preguntarme" }, { value: "esperar", label: "Esperar siempre" }], s.coldPolicy || "esperar", "Respuestas con la conversación fría")}</div>
       </div>
       ${ajField("syncModel", "Modelo para los syncs", ajInput("syncModel", s.syncModel, { mono: true, placeholder: "sonnet" }), "Sonnet alcanza para leer Outlook y Teams, y gasta menos. Vacío usa el modelo por defecto de Claude Code.")}
+      ${ajField("wakeModel", "Modelo para los turnos de sesión", ajInput("wakeModel", s.wakeModel, { mono: true, placeholder: "sonnet" }), "Cuando una sesión te contesta y el turno arranca una sesión nueva (conversación fría), lo resume este modelo. Tu chat sigue con el modelo que elegiste. Vacío usa ese mismo.")}
       ${ajField("fullMax", "Tope diario de lecturas completas", ajNumber("fullMax", s.fullReadDailyMax, `hoy van ${reads}`, 'min="0" max="200" step="1"'), "Cuando un aviso importante viene recortado, hago una lectura en Teams. 0 las apaga.")}`;
   },
   avisos(s) {

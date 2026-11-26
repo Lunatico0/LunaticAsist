@@ -145,7 +145,7 @@ test("liveLine: estado del proceso vivo y de la conversación", () => {
   assert.deepEqual(H.liveLine({ streaming: true, hasConv: true, warmMin: 0 }), { tone: "brand", text: "Proceso vivo respondiendo" });
   assert.deepEqual(H.liveLine({ hasConv: true, warmMin: null }), { tone: "success", text: "Proceso vivo esperando: seguir esta conversación sale barato" });
   assert.deepEqual(H.liveLine({ hasConv: true, warmMin: 12 }), { tone: "success", text: "Conversación caliente por 12 min más" });
-  assert.deepEqual(H.liveLine({ hasConv: true, warmMin: 0 }), { tone: "muted", text: "Conversación fría: el próximo mensaje recarga el contexto" });
+  assert.deepEqual(H.liveLine({ hasConv: true, warmMin: 0 }), { tone: "muted", text: "Conversación fría: el próximo mensaje arranca una sesión nueva con un resumen" });
   assert.deepEqual(H.liveLine({ hasConv: false }), { tone: "muted", text: "Conversación nueva" });
 });
 
@@ -220,4 +220,19 @@ test("wakesView: porcentaje del tope y texto; tope 0 lo da por apagado", () => {
 test("emphasis: con borrador en el chat, la acción primaria pasa a Enviar y la tarjeta baja a glass", () => {
   assert.deepEqual(H.emphasis(false), { card: "primary", send: "glass" });
   assert.deepEqual(H.emphasis(true), { card: "glass", send: "primary" });
+});
+
+test("fullResumeOffer: el botón Retomar completo solo aparece con la reanudación liviana y sin turno en curso", () => {
+  assert.deepEqual(H.fullResumeOffer({ meta: { resumeMode: "liviana" }, streaming: false, armed: false }), { show: true, pressed: false, label: "Retomar completo" });
+  assert.deepEqual(H.fullResumeOffer({ meta: { resumeMode: "liviana" }, streaming: false, armed: true }), { show: true, pressed: true, label: "Retomar completo" });
+  assert.equal(H.fullResumeOffer({ meta: { resumeMode: "liviana" }, streaming: true, armed: false }).show, false);
+  for (const resumeMode of ["caliente", "nueva", "completa", undefined]) assert.equal(H.fullResumeOffer({ meta: { resumeMode }, streaming: false }).show, false, String(resumeMode));
+  assert.equal(H.fullResumeOffer({ meta: null }).show, false);
+});
+
+test("chatSendBody: suma full solo cuando pediste Retomar completo", () => {
+  assert.deepEqual(H.chatSendBody({ text: "hola" }), { text: "hola" });
+  assert.deepEqual(H.chatSendBody({ text: "hola", attachments: ["a.png"] }), { text: "hola", attachments: ["a.png"] });
+  assert.deepEqual(H.chatSendBody({ text: "hola", attachments: [], full: true }), { text: "hola", full: true });
+  assert.deepEqual(H.chatSendBody({ text: "hola", full: false }), { text: "hola" });
 });

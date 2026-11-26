@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 process.env.ASISTENTE_DATA = mkdtempSync(path.join(tmpdir(), "asis-turn-"));
-const { getConversation } = await import("../lib/store.mjs");
+const { getConversation, updateConversation } = await import("../lib/store.mjs");
 const chat = await import("../lib/chat.mjs");
 
 const settings = { provider: "claude", autoFallback: false };
@@ -307,4 +307,194 @@ test("el rol trae la rutina diaria y conserva la línea NUNCA tal cual", () => {
   assert.match(chat.ROUTINE_HELP, /Publicar desde la consola/);
   assert.doesNotMatch(chat.ROUTINE_HELP, /[\u2013\u2014]/);
   assert.ok(chat.ROLE.includes("NUNCA enviás mensajes a Teams ni mails, NUNCA commiteás, pusheás ni buildeás. Si algo requiere eso, redactá el texto o el paso y dejá que Ana lo haga."));
+});
+
+// ---------- 1.1 digest, 1.2 reanudación liviana y 1.5 wakeModel ----------
+
+// claude -p falso: guarda args y prompt de cada llamada, sin correr nada.
+function fakeClaude({ ok = true, text = "RESUMEN: Listo.\nMi señor, listo.", cost = 0.05 } = {}) {
+  const calls = [];
+  chat.setLiveRunner(async () => null);
+  chat.setClaudeRunner(({ args, prompt }) => {
+    calls.push({ args, prompt });
+    return { cancel: noop, promise: Promise.resolve({ code: 0, limited: false, stderr: "", timedOut: false, cancelled: false, result: { ok, text: ok ? text : "falló", cost, usage: { input: 10, output: 5, cacheCreate: 100, cacheRead: 0 } } }) };
+  });
+  return calls;
+}
+const argAfter = (args, flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : null; };
+const hoursAgo = (h) => new Date(Date.now() - h * 3600000).toISOString();
+
+/** Conversación que ya habló con Claude, con el último turno hace `hours` horas. */
+async function startedConv(hours) {
+  const conv = await chat.newConversation();
+  await updateConversation(conv.id, (c) => {
+    c.claudeStarted = true;
+    c.claudeCostTotal = 3;
+    c.messages.push(
+      { id: "u1", role: "user", content: "¿Qué tengo hoy?", ts: hoursAgo(hours + 0.1) },
+      { id: "a1", role: "assistant", status: "ok", summary: "Tenés la daily a las 10.", content: "Mi señor, la daily a las 10.", ts: hoursAgo(hours) },
+    );
+  });
+  return getConversation(conv.id);
+}
+
+test("sendChat: cada respuesta actualiza el digest con su RESUMEN y lo hecho; deshacer suma la línea", async () => {
+  const conv = await chat.newConversation();
+  fakeLive({ text: "RESUMEN: Guardé la idea del filtro.\nMi señor, guardada.\n```asistente-action\n{\"type\":\"note.add\",\"text\":\"Filtro por fecha\"}\n```" });
+  const msg = await chat.sendChat({ convId: conv.id, text: "anotá lo del filtro", settings, send: noop });
+  let saved = await getConversation(conv.id);
+  assert.equal(saved.digest.lines.length, 1);
+  assert.match(saved.digest.lines[0].text, /^Guardé la idea del filtro\. Hecho: .+\.$/);
+  assert.deepEqual(saved.digest.pending, []);
+  await chat.undoChatAction({ convId: conv.id, actionId: msg.actions[0].id, startSync: noop });
+  saved = await getConversation(conv.id);
+  assert.match(saved.digest.lines[1].text, /^Deshecho: /);
+});
+
+test("sendChat: una conversación sin digest (de antes) lo arma con sus mensajes al primer turno", async () => {
+  const conv = await startedConv(0.1);
+  fakeLive({ text: "RESUMEN: Nada nuevo.\nMi señor, nada." });
+  await chat.sendChat({ convId: conv.id, text: "¿algo?", settings, send: noop });
+  const saved = await getConversation(conv.id);
+  assert.deepEqual(saved.digest.lines.map((l) => l.text), ["Tenés la daily a las 10.", "Nada nuevo."]);
+});
+
+test("sendChat en frío: sesión nueva (sin --resume) con el digest y los últimos mensajes, no recarga todo", async () => {
+  const conv = await startedConv(2);
+  const oldSession = conv.claudeSessionId;
+  const calls = fakeClaude({ cost: 0.07 });
+  const msg = await chat.sendChat({ convId: conv.id, text: "¿y mañana?", settings: { ...settings, claudeModel: "opus", wakeModel: "sonnet" }, send: noop });
+  assert.equal(calls.length, 1);
+  const { args, prompt } = calls[0];
+  assert.equal(argAfter(args, "--resume"), null, "no usa --resume");
+  const fresh = argAfter(args, "--session-id");
+  assert.ok(fresh && fresh !== oldSession, "sesión nueva");
+  assert.equal(argAfter(args, "--model"), "opus", "el chat con vos sigue con tu modelo");
+  assert.match(prompt, /^\[Retomo esta conversación en una sesión nueva/);
+  assert.match(prompt, /Tenés la daily a las 10\./, "lleva el digest");
+  assert.match(prompt, /Últimos mensajes:\n- Ana, .+: ¿Qué tengo hoy\?/);
+  assert.match(prompt, /¿y mañana\?$/, "el mensaje va al final");
+  assert.equal((prompt.match(/¿y mañana\?/g) || []).length, 1, "el mensaje del turno no se repite entre los últimos");
+  assert.equal(msg.resumeMode, "liviana");
+  const saved = await getConversation(conv.id);
+  assert.equal(saved.claudeSessionId, fresh);
+  assert.equal(saved.claudeStarted, true);
+  assert.equal(saved.lightResume, undefined, "ya arrancó: el próximo es --resume de la nueva");
+  assert.equal(saved.claudeCostTotal, 0.07, "el total es el de la sesión nueva");
+  assert.equal(saved.messages.at(-1).cost, 0.07);
+
+  const again = fakeClaude();
+  await chat.sendChat({ convId: conv.id, text: "gracias", settings, send: noop });
+  assert.equal(argAfter(again[0].args, "--resume"), fresh, "caliente: --resume de la sesión nueva, sin preámbulo");
+  assert.doesNotMatch(again[0].prompt, /Retomo esta conversación/);
+});
+
+test("sendChat en frío: si el turno falla, la rotación queda y el próximo vuelve a llevar el resumen", async () => {
+  const conv = await startedConv(2);
+  fakeClaude({ ok: false });
+  await chat.sendChat({ convId: conv.id, text: "uno", settings, send: noop });
+  let saved = await getConversation(conv.id);
+  assert.equal(saved.lightResume.from, conv.claudeSessionId);
+  assert.equal(saved.claudeStarted, false);
+  const calls = fakeClaude();
+  await chat.sendChat({ convId: conv.id, text: "dos", settings, send: noop });
+  assert.equal(argAfter(calls[0].args, "--session-id"), saved.claudeSessionId, "misma sesión nueva, no otra rotación");
+  assert.match(calls[0].prompt, /Retomo esta conversación/);
+  saved = await getConversation(conv.id);
+  assert.equal(saved.lightResume, undefined);
+});
+
+test("sendChat con full (Retomar completo): --resume de la sesión de siempre, aunque esté fría", async () => {
+  const conv = await startedConv(2);
+  const calls = fakeClaude();
+  const msg = await chat.sendChat({ convId: conv.id, text: "seguí con el log", settings, send: noop, full: true });
+  assert.equal(argAfter(calls[0].args, "--resume"), conv.claudeSessionId);
+  assert.doesNotMatch(calls[0].prompt, /Retomo esta conversación/);
+  assert.equal(msg.resumeMode, "completa");
+});
+
+test("prepareResume: rota la fría antes de arrancar el vivo; con full vuelve a la original; la caliente no cambia", async () => {
+  const warm = await startedConv(0.1);
+  assert.equal((await chat.prepareResume(warm.id)).claudeSessionId, warm.claudeSessionId);
+  const cold = await startedConv(2);
+  const r = await chat.prepareResume(cold.id);
+  assert.notEqual(r.claudeSessionId, cold.claudeSessionId);
+  assert.equal(r.claudeStarted, false);
+  assert.equal(r.lightResume.from, cold.claudeSessionId);
+  const back = await chat.prepareResume(cold.id, { full: true });
+  assert.equal(back.claudeSessionId, cold.claudeSessionId);
+  assert.equal(back.claudeStarted, true);
+  assert.equal(back.claudeCostTotal, 3);
+  assert.equal(back.lightResume, undefined);
+});
+
+test("runSessionTurn: arranque liviano con wakeModel; caliente sigue con el modelo del chat", async () => {
+  const s = { ...settings, claudeModel: "opus", wakeModel: "sonnet" };
+  const cold = await startedConv(2);
+  await chat.appendAgentReply(cold.id, { from: "api", text: "deploy listo" });
+  let calls = fakeClaude({ text: "RESUMEN: La API quedó deployada.\nMi señor, deploy listo." });
+  const r = await chat.runSessionTurn({ convId: cold.id, settings: s });
+  assert.equal(r.status, "ok");
+  assert.equal(argAfter(calls[0].args, "--model"), "sonnet");
+  assert.ok(argAfter(calls[0].args, "--session-id"));
+  assert.match(calls[0].prompt, /Retomo esta conversación/);
+  assert.equal(r.msg.resumeMode, "liviana");
+  let saved = await getConversation(cold.id);
+  assert.match(saved.digest.lines.at(-1).text, /^Sesión api: La API quedó deployada\.$/);
+
+  const warm = await startedConv(0.1);
+  await chat.appendAgentReply(warm.id, { from: "api", text: "otra cosa" });
+  calls = fakeClaude();
+  await chat.runSessionTurn({ convId: warm.id, settings: s });
+  assert.equal(argAfter(calls[0].args, "--model"), "opus", "cambiar de modelo sobre un --resume caliente pierde la cache");
+  assert.equal(argAfter(calls[0].args, "--resume"), warm.claudeSessionId);
+  chat.setClaudeRunner(null);
+});
+
+// ---------- vivo en sesión liviana: el contexto va en el arranque, así un despertar no responde a ciegas ----------
+
+test("liveSystemPrompt: la sesión liviana arranca el vivo con el digest y los últimos mensajes; si no, solo el rol", async () => {
+  const conv = await startedConv(2);
+  assert.equal(chat.liveSystemPrompt(conv, "ROL VIVO"), "ROL VIVO", "sin rotar: solo el rol");
+  const rotated = await chat.prepareResume(conv.id);
+  assert.ok(rotated.lightResume, "fría: rotó a la sesión liviana");
+  const sp = chat.liveSystemPrompt(rotated, "ROL VIVO");
+  assert.match(sp, /^ROL VIVO\n\n\[Retomo esta conversación en una sesión nueva/);
+  assert.match(sp, /Tenés la daily a las 10\./, "lleva el digest");
+  assert.match(sp, /Últimos mensajes:\n- Ana, .+: ¿Qué tengo hoy\?/, "y los últimos mensajes");
+  // Un despertar ya llegó a la sesión nueva (claudeStarted) pero el usuario todavía no: si el vivo se reinicia, lo sigue llevando.
+  assert.match(chat.liveSystemPrompt({ ...rotated, claudeStarted: true }, "ROL VIVO"), /Retomo esta conversación/);
+});
+
+test("sendChat por un vivo que arrancó con el contexto: el turno no repite el preámbulo; por un vivo sin él, sí", async () => {
+  const conv = await startedConv(2);
+  const rotated = await chat.prepareResume(conv.id);
+  const primed = fakeLive({ text: "RESUMEN: Ok.\nMi señor, ok." });
+  primed.primed = true;
+  primed.sessionId = rotated.claudeSessionId;
+  const msg = await chat.sendChat({ convId: conv.id, text: "¿y mañana?", settings, send: noop });
+  assert.equal(primed.prompts.length, 1);
+  assert.doesNotMatch(primed.prompts[0], /Retomo esta conversación/, "el contexto ya está en el system prompt del vivo");
+  assert.match(primed.prompts[0], /¿y mañana\?/);
+  assert.equal(msg.resumeMode, "liviana");
+
+  const conv2 = await startedConv(2);
+  const rotated2 = await chat.prepareResume(conv2.id);
+  const plain = fakeLive({ text: "RESUMEN: Ok.\nMi señor, ok." });
+  plain.sessionId = rotated2.claudeSessionId;
+  await chat.sendChat({ convId: conv2.id, text: "¿y mañana?", settings, send: noop });
+  assert.match(plain.prompts[0], /^\[Retomo esta conversación en una sesión nueva/, "vivo sin contexto: va en el turno");
+});
+
+test("sendChat con full y respuestas de sesión sin resumir: las lee este turno en la sesión de siempre y quedan entregadas", async () => {
+  const conv = await startedConv(2);
+  const oldSession = conv.claudeSessionId;
+  await chat.appendAgentReply(conv.id, { from: "acme-api", text: "Deploy andando." });
+  const calls = fakeClaude();
+  const msg = await chat.sendChat({ convId: conv.id, text: "seguí", settings, send: noop, full: true });
+  assert.equal(argAfter(calls[0].args, "--resume"), oldSession, "no rotó: va la sesión completa");
+  assert.match(calls[0].prompt, /Deploy andando\./, "la respuesta de la sesión va en este turno");
+  assert.equal(msg.resumeMode, "completa");
+  const saved = await getConversation(conv.id);
+  assert.ok(saved.messages.filter((m) => m.role === "agent").every((m) => m.delivered), "entregadas");
 });

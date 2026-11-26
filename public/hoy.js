@@ -162,7 +162,24 @@ export function liveLine({ streaming = false, hasConv = false, warmMin } = {}) {
   if (!hasConv) return { tone: "muted", text: "Conversación nueva" };
   if (warmMin === null) return { tone: "success", text: "Proceso vivo esperando: seguir esta conversación sale barato" };
   if (typeof warmMin === "number" && warmMin > 0) return { tone: "success", text: `Conversación caliente por ${warmMin} min más` };
-  return { tone: "muted", text: "Conversación fría: el próximo mensaje recarga el contexto" };
+  return { tone: "muted", text: "Conversación fría: el próximo mensaje arranca una sesión nueva con un resumen" };
+}
+
+/**
+ * Botón "Retomar completo" sobre el chat: solo cuando el próximo turno iría con la reanudación
+ * liviana (resumeMode de GET /api/chat) y no hay un turno en curso. armed: ya lo tocaste.
+ */
+export function fullResumeOffer({ meta = null, streaming = false, armed = false } = {}) {
+  const show = Boolean(meta && meta.resumeMode === "liviana" && !streaming);
+  return { show, pressed: show && Boolean(armed), label: "Retomar completo" };
+}
+
+/** Cuerpo del POST /api/chat/:id/send. full solo viaja cuando pediste retomar completo. */
+export function chatSendBody({ text, attachments = [], full = false } = {}) {
+  const body = { text };
+  if (attachments && attachments.length) body.attachments = attachments;
+  if (full === true) body.full = true;
+  return body;
 }
 
 /** stroke-dasharray del anillo de uso (r=9, circunferencia 56.55 ~ 57). */

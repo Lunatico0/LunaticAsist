@@ -91,6 +91,7 @@ test("server: datos de la UI nueva (status, chat, uso, prep, novedades, snooze, 
     const c1 = list.conversations.find((c) => c.id === "c-acme-001");
     assert.deepEqual(c1.cost, { usd: 0.25, inputTokens: 1100, outputTokens: 50 });
     assert.ok(c1.warmMin >= 29 && c1.warmMin <= 30, `warmMin ${c1.warmMin}`);
+    assert.equal(c1.resumeMode, "nueva", "sin sesión de claude todavía: el próximo turno arranca una nueva");
 
     // 3. Uso del día en /api/usage y en el widget.
     const u = await get("/api/usage");

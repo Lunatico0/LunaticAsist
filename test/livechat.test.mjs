@@ -155,6 +155,34 @@ test("LiveChat.start con resume arranca el acumulado en costBase: el primer turn
   }
 });
 
+test("LiveChat.start: misma conversación con otra sesión (reanudación liviana) reinicia en la nueva; la misma no", async () => {
+  const { LiveChat } = await import("../lib/livechat.mjs");
+  const env = { ...process.env };
+  process.env.ASISTENTE_NO_DESKTOP = "1";
+  process.env.ASISTENTE_FAKE_CLAUDE = process.execPath;
+  try {
+    const sp = await fakeSpawn();
+    const argsSeen = [];
+    const lc = new LiveChat({ cwd: process.cwd(), spawnFn: (bin, args, opts) => { argsSeen.push(args); return sp.fn(bin, args, opts); } });
+    lc.start({ convId: CONV, sessionId: "s1", resume: true, systemPrompt: "ROL" });
+    lc.start({ convId: CONV, sessionId: "s1", resume: true, systemPrompt: "ROL" });
+    assert.equal(sp.spawned.length, 1, "misma sesión: se queda");
+    assert.equal(lc.primed, false, "sin contexto en el arranque");
+    lc.start({ convId: CONV, sessionId: "s2", resume: false, systemPrompt: "ROL\n\n[Retomo...]", primed: true });
+    sp.spawned[0].exitCode = 0; // el viejo ya cerró
+    assert.equal(sp.spawned.length, 2, "otra sesión: arranca de nuevo");
+    assert.equal(lc.sessionId, "s2");
+    assert.equal(lc.primed, true, "arrancó con el contexto liviano: el turno del usuario no lo repite");
+    assert.equal(lc.spec.primed, true, "y un reinicio solo lo conserva");
+    const a = argsSeen[1];
+    assert.equal(a[a.indexOf("--session-id") + 1], "s2");
+    assert.ok(!a.includes("--resume"));
+    lc.child = null;
+  } finally {
+    for (const k of ["ASISTENTE_NO_DESKTOP", "ASISTENTE_FAKE_CLAUDE"]) { if (k in env) process.env[k] = env[k]; else delete process.env[k]; }
+  }
+});
+
 test("applyWakeCost: el costo de un despertar suma al total de la conversación", async () => {
   const { applyWakeCost } = await import("../lib/livechat.mjs");
   const c = { claudeCostTotal: 11.61 };

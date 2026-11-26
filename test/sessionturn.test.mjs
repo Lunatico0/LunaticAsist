@@ -1,7 +1,7 @@
 import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SessionTurnQueue, sessionTurnDecision, conversationWarm, fallbackContent, sessionFrom, warmMinutesLeft, coldTurnEstimate, COLD_TURN_USD } from "../lib/sessionturn.mjs";
+import { SessionTurnQueue, sessionTurnDecision, conversationWarm, fallbackContent, sessionFrom, warmMinutesLeft, coldTurnEstimate, COLD_TURN_USD, resumeMode, applyResumeMode } from "../lib/sessionturn.mjs";
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -55,6 +55,20 @@ test("SessionTurnQueue.hold: mientras Ana manda no arranca otro turno; settle co
   release();
   await wait(60);
   assert.deepEqual(runs, ["c1", "c2"]);
+});
+
+test("SessionTurnQueue.settle con Retomar completo: no corre el turno de sesión (no rota); lo lee el turno del usuario", async () => {
+  const runs = [];
+  const q = new SessionTurnQueue({ windowMs: 5, retryMs: 5, run: async (id) => { runs.push(id); await wait(10); } });
+  const release = q.hold();
+  q.notify("c1");
+  q.notify("c2");
+  try {
+    await q.settle("c1", { runPending: false });
+    assert.deepEqual(runs, [], "el pendiente de su conversación no corre: lo consume el turno que pidió el contexto completo");
+  } finally { release(); } // en rojo, la cola retenida no deja terminar el proceso
+  await wait(60);
+  assert.deepEqual(runs, ["c2"], "c1 salió de la cola; la otra conversación sigue igual");
 });
 
 test("SessionTurnQueue.blocked: retenida por un mensaje del usuario u ocupada, igual que la ventana", () => {
@@ -182,4 +196,47 @@ test("fallbackContent: deja lo que dijo cada sesión, recortado, sin guiones lar
   assert.ok(t.length < 900, `recortado (${t.length})`);
   assert.ok(![0x2013, 0x2014].some((c) => t.includes(String.fromCharCode(c))), "sin guiones largos");
   assert.equal(sessionFrom([{ from: "a" }, { from: "b" }, { from: "a" }]), "a, b");
+});
+
+// ---------- 1.2: reanudación liviana ----------
+const RNOW = new Date("2026-11-20T15:00:00Z");
+const rago = (min) => new Date(RNOW.getTime() - min * 60000).toISOString();
+
+test("resumeMode: nueva, caliente, liviana (fría) y completa (fría con Retomar completo)", () => {
+  assert.equal(resumeMode({ now: RNOW, conv: { claudeStarted: false, messages: [] } }), "nueva");
+  const warm = { claudeStarted: true, messages: [{ role: "user", ts: rago(10) }] };
+  assert.equal(resumeMode({ now: RNOW, conv: warm }), "caliente");
+  assert.equal(resumeMode({ now: RNOW, conv: warm, full: true }), "caliente", "caliente no cambia con full");
+  const cold = { claudeStarted: true, messages: [{ role: "user", ts: rago(31) }, { role: "agent", ts: rago(1) }] };
+  assert.equal(resumeMode({ now: RNOW, conv: cold }), "liviana", "lo que mandan las sesiones no la calienta");
+  assert.equal(resumeMode({ now: RNOW, conv: cold, full: true }), "completa");
+  const rotated = { claudeStarted: false, lightResume: { from: "s-old" }, messages: cold.messages };
+  assert.equal(resumeMode({ now: RNOW, conv: rotated }), "liviana", "rotada y sin completar sigue liviana");
+  assert.equal(resumeMode({ now: RNOW, conv: rotated, full: true }), "completa");
+});
+
+test("applyResumeMode: liviana rota la sesión y completa vuelve a la original", () => {
+  const conv = { claudeStarted: true, claudeSessionId: "s-old", claudeCostTotal: 4.2 };
+  assert.equal(applyResumeMode(conv, "liviana", { now: RNOW, newSessionId: "s-new" }), true);
+  assert.deepEqual(conv, { claudeStarted: false, claudeSessionId: "s-new", claudeCostTotal: 0, lightResume: { from: "s-old", costTotal: 4.2, at: RNOW.toISOString() } });
+  conv.claudeStarted = true; // un despertar del vivo ya usó la sesión nueva
+  applyResumeMode(conv, "liviana", { now: RNOW, newSessionId: "s-3" });
+  assert.equal(conv.lightResume.from, "s-old", "la que tiene todo el contexto es la original");
+  assert.equal(conv.claudeSessionId, "s-3");
+  assert.equal(applyResumeMode(conv, "completa", { now: RNOW }), true);
+  assert.deepEqual(conv, { claudeStarted: true, claudeSessionId: "s-old", claudeCostTotal: 4.2 });
+  assert.equal(applyResumeMode(conv, "caliente", { now: RNOW, newSessionId: "x" }), false);
+  assert.equal(applyResumeMode({ claudeStarted: false, claudeSessionId: "a" }, "nueva", { now: RNOW, newSessionId: "x" }), false);
+});
+
+test("coldTurnEstimate: con 3 o más turnos de reanudación liviana, el estimado sale de esos", () => {
+  const ts = (h) => new Date(Date.UTC(2026, 10, 20, h)).toISOString();
+  const msgs = [];
+  for (let i = 0; i < 4; i++) msgs.push({ role: "user", ts: ts(i * 2) }, { role: "assistant", ts: ts(i * 2), cost: 2 + i, usage: { cacheCreate: 100, cacheRead: 0 } });
+  const light = [0.1, 0.2, 0.3].map((cost, i) => ({ role: "assistant", resumeMode: "liviana", cost, ts: ts(10 + i) }));
+  const e = coldTurnEstimate([{ messages: [...msgs, ...light] }]);
+  assert.equal(e.source, "datos");
+  assert.equal(e.samples, 3);
+  assert.ok(e.maxUsd < 1, "no mezcla los fríos completos de antes");
+  assert.ok(coldTurnEstimate([{ messages: [...msgs, ...light.slice(0, 2)] }]).maxUsd > 1, "con menos de 3 livianas sigue con los fríos de siempre");
 });
