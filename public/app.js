@@ -7,6 +7,7 @@ import { computePrep, describePrep } from "/lib/prep.mjs";
 import { usageView, usageSummary, savingState, savingText, staleText } from "/lib/usage.mjs";
 import * as H from "/hoy.js";
 import { paletteItems } from "/palette.js";
+import * as V from "/vista.js";
 // Import tolerante: con un server viejo (sin /lib/notes.mjs) la app sigue andando, solo sin el bloque de mejoras.
 const NOTES = await import("/lib/notes.mjs").catch(() => null);
 
@@ -36,7 +37,10 @@ const S = {
   ag: { project: "all", q: "", showAll: new Set() },
   // Sesiones: hilo elegido (nombre de la sesión), filtros, pedidos mandados con "Pedir" por sesión
   // ({ at, text }), borradores por sesión y el popover "Abrir".
-  ses: { sel: null, project: "all", q: "", pending: {}, drafts: {}, asking: null, open: false, openProject: "", openText: "" },
+  ses: { sel: null, project: "all", q: "", pending: {}, drafts: {}, asking: null, open: false, openProject: "", openText: "", tab: "mensajes" },
+  // Vista (6.1): lista de hoy (dataFor: la sesión con la que se pidió, null = todas), archivo elegido
+  // (ruta), tamaño del visor, código o diseño, y el pedido de cambio.
+  vista: { data: null, dataFor: undefined, session: null, sel: null, size: "escritorio", code: false, asking: false, draft: "", err: null, es: null },
   off: false, closingOpen: false, closeMoved: 0,
   weekly: null, weeklyOpen: false, // repaso del viernes más reciente (GET /api/weekly) y su diálogo
   // Lo que la UI necesita del perfil (GET /api/profile). Hasta que llega, valores genéricos.
@@ -198,10 +202,11 @@ function applyTheme(theme) {
 const TABS = [
   { to: "hoy", label: "Hoy", count: () => hoyQueue().length },
   { to: "sesiones", label: "Sesiones" },
+  { to: "vista", label: "Vista" },
   { to: "calendario", label: "Calendario" },
 ];
 // Título de la pestaña del navegador por ruta.
-const TITLES = { hoy: "Hoy", sesiones: "Sesiones", agentes: "Sesiones", calendario: "Calendario", ajustes: "Ajustes" };
+const TITLES = { hoy: "Hoy", sesiones: "Sesiones", agentes: "Sesiones", vista: "Vista", calendario: "Calendario", ajustes: "Ajustes" };
 const isWide = () => H.layoutFor(window.innerWidth) === "wide";
 let popOpen = null; // popover abierto de la barra: "meet", "usage" o null
 
@@ -1978,8 +1983,23 @@ function paintSesThread(full) {
   const wait = cur.waiting ? `<li class="row xs muted smsg-wait"><span class="lg-spinner" aria-hidden="true"></span>${esc(cur.name)} todavía no contestó. Cuando lo haga, te aparece en Hoy.</li>` : "";
   const none = cur.msgs.length ? "" : `<li class="xs muted smsg-wait">Todavía no hay mensajes con ${esc(cur.name)}.</li>`;
   const last = cur.msgs[cur.msgs.length - 1];
-  const head = `<div class="chead ses-chead"><div class="grow col ses-title"><h2 id="t-thread" class="handle">${esc(cur.name)}</h2><span class="xs muted">${cur.count} ${cur.count === 1 ? "mensaje" : "mensajes"}${last ? ` · el último ${esc(last.pending ? "recién" : relTime(last.ts))}` : ""}</span></div>${cur.projects.map((p) => chip("brand", p)).join("")}</div>${sesGitHtml(cur.name)}${sesLiveHtml()}`;
-  if (full) {
+  const tabs = segmented("sestab", [{ value: "mensajes", label: "Mensajes" }, { value: "vista", label: "Vista" }], S.ses.tab, "Qué ver de esta sesión", "sm");
+  const head = `<div class="chead ses-chead"><div class="grow col ses-title"><h2 id="t-thread" class="handle">${esc(cur.name)}</h2><span class="xs muted">${cur.count} ${cur.count === 1 ? "mensaje" : "mensajes"}${last ? ` · el último ${esc(last.pending ? "recién" : relTime(last.ts))}` : ""}</span></div>${cur.projects.map((p) => chip("brand", p)).join("")}${tabs}</div>${sesGitHtml(cur.name)}${sesLiveHtml()}`;
+  const bindTabs = () => {
+    bindSegmented(host, "sestab", (v) => { S.ses.tab = v; if (v !== "vista") vistaWatchStop(); paintSesThread(true); });
+    requestAnimationFrame(() => placeThumbs(host));
+  };
+  // Pestaña Vista (6.1): lo que hizo hoy esta sesión, en el mismo visor que la pantalla Vista.
+  if (S.ses.tab === "vista") {
+    if (full || !$("#vista-root", host)) {
+      host.innerHTML = `<div id="ses-head">${head}</div><div class="vista-body" id="vista-root" data-mode="session"></div>`;
+      mountVista($("#vista-root", host), cur.name);
+    } else $("#ses-head", host).innerHTML = head;
+    host.dataset.name = cur.name;
+    bindTabs();
+    return;
+  }
+  if (full || !list) {
     const asking = S.ses.asking === cur.name;
     host.innerHTML = `<div id="ses-head">${head}</div><ol class="msgs ses-msgs" id="ses-msgs" aria-label="Mensajes con ${esc(cur.name)}">${msgs}${wait}${none}</ol>
       <div class="ses-foot"><div class="composer ses-composer"><div class="ta-wrap"><label for="ses-ask" class="sr-only">Pedirle algo a esta sesión</label><input id="ses-ask" data-name="${esc(cur.name)}" type="text" autocomplete="off" placeholder="Pedile algo a ${esc(cur.name)} (lo manda el asistente)" value="${esc(S.ses.drafts[cur.name] || "")}"${asking ? " disabled" : ""}></div>
@@ -1990,6 +2010,7 @@ function paintSesThread(full) {
     $("#ses-head", host).innerHTML = head;
     list.innerHTML = msgs + wait + none;
   }
+  bindTabs();
   const ol = $("#ses-msgs", host);
   if (keep && !keep.near) ol.scrollTop = keep.top; else ol.scrollTop = ol.scrollHeight;
 }
@@ -2225,6 +2246,175 @@ function sesClick(e) {
 async function refreshSesiones() {
   await Promise.all([loadAgents(), loadSessions()]);
   if (S.route === "sesiones" && $("#ses-body")) paintSes(false);
+}
+
+// ---------- vista: Vista (6.1) ----------
+// Lo que hicieron hoy las sesiones: los "files" de sus respuestas y lo nuevo de git de cada proyecto.
+// Se ve en un iframe con sandbox sin allow-same-origin (origen opaco: no llega a la API del asistente),
+// se recarga solo cuando cambia el archivo o su carpeta, y "Pedir cambio" se lo manda a la sesión que lo hizo.
+// Lo mismo arma la pantalla Vista y la pestaña Vista de Sesiones (ahí, filtrada por esa sesión).
+const VISTA_SEEN_KEY = "asistente-vista-seen";
+const vistaSeenAt = () => { const n = Number(store.get(VISTA_SEEN_KEY)); return Number.isFinite(n) && n > 0 ? n : null; };
+let vistaLoading = null;
+async function loadVista() {
+  const session = S.vista.session;
+  try {
+    const data = await api("GET", `/api/vista${session ? `?session=${encodeURIComponent(session)}` : ""}`);
+    if (S.vista.session !== session) return; // se cambió de sesión mientras cargaba
+    S.vista.data = data; S.vista.dataFor = session; S.vista.err = null;
+  } catch (err) { S.vista.err = err.message; S.vista.data = S.vista.data || { groups: [], count: 0 }; S.vista.dataFor = session; }
+}
+const vistaFiles = () => ((S.vista.data && S.vista.data.groups) || []).flatMap((g) => g.files.map((f) => ({ ...f, session: g.session })));
+function vistaCurrent() {
+  const all = vistaFiles();
+  return all.find((f) => f.path === S.vista.sel) || all[0] || null;
+}
+function renderVista(main) {
+  document.body.dataset.fit = "1";
+  main.innerHTML = `<div class="vista-body" id="vista-root" data-mode="screen"></div>`;
+  mountVista($("#vista-root", main), null);
+}
+/** Arma Vista en root. session: la de la pestaña de Sesiones (filtra) o null (la pantalla, todas). */
+function mountVista(root, session) {
+  vistaWatchStop();
+  if (S.vista.session !== session) { S.vista.session = session; S.vista.data = null; S.vista.dataFor = undefined; S.vista.sel = null; S.vista.code = false; S.vista.draft = ""; }
+  const glass = root.dataset.mode === "screen" ? ` lg-glass panel" data-level="1"` : `"`;
+  root.innerHTML = `<section class="vista-list-pane${glass} aria-labelledby="vista-t">
+      <div class="phead vista-phead"><h1 class="ptitle" id="vista-t">Lo que hicieron hoy</h1><span class="grow"></span>${btn("Marcar visto", { variant: "ghost", size: "sm", icon: "check", attrs: "data-v-seen" })}</div>
+      <p class="xs muted vista-count" id="vista-count" aria-live="polite"></p>
+      <div class="vista-list" id="vista-list"></div>
+      <p class="xs muted vista-note">Salen de lo que las sesiones te mandan y de los archivos nuevos de cada proyecto. Verlos no usa Claude.</p>
+    </section>
+    <section class="vista-viewer${root.dataset.mode === "screen" ? ` lg-glass panel" data-level="1"` : `"`} id="vista-viewer" aria-label="Visor"></section>`;
+  root.addEventListener("click", vistaClick);
+  root.addEventListener("input", (e) => { if (e.target.id === "vista-ask") S.vista.draft = e.target.value; });
+  root.addEventListener("keydown", (e) => {
+    if (e.target.id === "vista-ask" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.stopPropagation(); vistaAsk(); }
+  });
+  if (S.vista.data && S.vista.dataFor === session) { paintVistaList(); paintVistaViewer(); }
+  else { $("#vista-list", root).innerHTML = skeleton(4); $("#vista-viewer", root).innerHTML = skeleton(6); }
+  refreshVista();
+}
+/** Recarga la lista (SSE, reloj o al entrar) y repinta; el visor solo si cambió el archivo elegido. */
+async function refreshVista() {
+  if (!$("#vista-root")) return;
+  if (!vistaLoading) vistaLoading = loadVista().finally(() => { vistaLoading = null; });
+  await vistaLoading;
+  if (!$("#vista-root")) return;
+  const before = $("#vista-viewer") && $("#vista-viewer").dataset.path;
+  paintVistaList();
+  const cur = vistaCurrent();
+  if (!$("#vista-viewer").dataset.painted || (cur ? cur.path : "") !== (before || "")) paintVistaViewer();
+}
+function paintVistaList() {
+  const host = $("#vista-list"), countEl = $("#vista-count");
+  if (!host) return;
+  const groups = (S.vista.data && S.vista.data.groups) || [];
+  const seen = vistaSeenAt(), cur = vistaCurrent();
+  const { count, newCount } = V.vistaCounts(groups, seen);
+  countEl.textContent = count ? `${count} para ver · ${newCount} ${newCount === 1 ? "nuevo" : "nuevos"}` : "";
+  const err = S.vista.err ? `<p class="xs muted">No pude leer la lista: ${esc(S.vista.err)}</p>` : "";
+  const rows = groups.map((g) => `<p class="proj">${esc(g.session)}</p>${g.files.map((f) => {
+    const fresh = V.isNew(f, seen);
+    return `<button type="button" class="trow vrow" data-v-sel="${esc(f.path)}" aria-current="${Boolean(cur && cur.path === f.path)}">
+      <span class="row trow-top">${fresh ? `<span class="dot" data-tone="brand" aria-hidden="true"></span><span class="sr-only">Nuevo: </span>` : ""}<span class="handle ellipsis grow">${esc(f.name)}</span><span class="xs muted">${esc(f.ext)}</span></span>
+      <span class="xs muted trow-sub ellipsis">${esc(g.session)} · ${esc(relTime(f.mtime))}</span></button>`;
+  }).join("")}`).join("");
+  host.innerHTML = err + (rows || empty("eye", "Nada para ver hoy", S.vista.session
+    ? `Cuando ${esc(S.vista.session)} haga o cambie un html, svg, imagen, pdf, md o video, aparece acá.`
+    : "Cuando una sesión haga o cambie un html, svg, imagen, pdf, md o video, aparece acá."));
+}
+/** El visor del archivo elegido: barra, estado de publicación (6.2 va en el hueco), escenario y pedido de cambio. */
+function paintVistaViewer() {
+  const host = $("#vista-viewer");
+  if (!host) return;
+  host.dataset.painted = "1";
+  const f = vistaCurrent();
+  vistaWatchStop();
+  if (!f) { host.dataset.path = ""; host.innerHTML = `<div class="vista-none">${empty("eye", "Elegí un archivo", "El visor lo muestra acá y lo recarga cuando la sesión lo cambia.")}</div>`; return; }
+  host.dataset.path = f.path;
+  const codeOk = V.canShowCode(f.kind), code = codeOk && S.vista.code;
+  const asking = S.vista.asking;
+  host.innerHTML = `<div class="vbar">
+      <div class="grow col vbar-title"><h2 class="handle ellipsis" id="vista-name">${esc(f.name)}</h2><span class="xs muted ellipsis" title="${esc(f.path)}">${esc(f.session)} · ${esc(f.rel || f.path)} · se recarga solo</span></div>
+      <div class="row vbar-actions">${segmented("vsize", V.VIEW_SIZES.map((s) => ({ value: s.id, label: s.label })), S.vista.size, "Tamaño del visor", "sm")}
+      ${codeOk ? btn(code ? "Ver diseño" : "Ver código", { variant: "glass", size: "sm", icon: code ? "eye" : "list", attrs: `data-v-code aria-pressed="${code}"` }) : ""}
+      ${btn("Ventana aparte", { variant: "glass", size: "sm", icon: "external", attrs: "data-v-open" })}</div>
+    </div>
+    <div class="row xs vsync">${chip("neutral", "Solo local")}<span class="vslot" data-slot="publish-artifact"></span></div>
+    <div class="vstage" id="vista-stage"><div class="vframe" style="width:${(V.VIEW_SIZES.find((s) => s.id === S.vista.size) || V.VIEW_SIZES[0]).width}">${code ? `<pre class="vcode" id="vista-code" tabindex="0" aria-label="Código de ${esc(f.name)}">Cargando...</pre>` : vistaFrameHtml(f, f.url)}</div></div>
+    <div class="composer vask"><label for="vista-ask" class="vask-pre mono">en ${esc(f.name)},</label><div class="ta-wrap"><input id="vista-ask" type="text" autocomplete="off" placeholder="${esc(V.askPlaceholder(f.session))}" value="${esc(S.vista.draft)}"${asking ? " disabled" : ""}></div>
+    ${btn(asking ? "Pidiendo" : "Pedir cambio", { variant: "primary", icon: "send", busy: asking, attrs: `data-v-ask${asking ? " disabled" : ""}` })}</div>`;
+  bindSegmented(host, "vsize", (v) => { S.vista.size = v; const fr = $(".vframe", host); if (fr) fr.style.width = (V.VIEW_SIZES.find((s) => s.id === v) || V.VIEW_SIZES[0]).width; });
+  requestAnimationFrame(() => placeThumbs(host));
+  if (code) vistaLoadCode(f);
+  vistaWatchStart(f);
+}
+function vistaFrameHtml(f, src) {
+  const fr = V.frameFor(f.kind);
+  if (!fr) return `<p class="xs muted">No se puede mostrar este tipo.</p>`;
+  if (fr.tag === "img") return `<img class="vmedia" src="${esc(src)}" alt="${esc(f.name)}">`;
+  if (fr.tag === "video") return `<video class="vmedia" src="${esc(src)}" controls preload="metadata"></video>`;
+  const sb = fr.sandbox === null ? "" : ` sandbox="${esc(fr.sandbox)}"`;
+  return `<iframe class="vdoc" src="${esc(src)}" title="Vista de ${esc(f.name)}"${sb} referrerpolicy="no-referrer"></iframe>`;
+}
+async function vistaLoadCode(f) {
+  try {
+    const res = await fetch(V.rawUrl(f.url), { cache: "no-store" });
+    if (!res.ok) throw new Error(`Error ${res.status}`);
+    const text = await res.text();
+    const pre = $("#vista-code");
+    if (pre && $("#vista-viewer").dataset.path === f.path) pre.textContent = text; // textContent: texto plano escapado
+  } catch (err) { const pre = $("#vista-code"); if (pre) pre.textContent = `No pude leer el código: ${err.message}`; }
+}
+/** Recarga en vivo: el server avisa por SSE; se cierra al cambiar de archivo, de pantalla o de pestaña. */
+function vistaWatchStart(f) {
+  const url = V.watchUrl(f.url);
+  if (!url || typeof EventSource === "undefined") return;
+  const es = new EventSource(url);
+  S.vista.es = es;
+  es.onmessage = (m) => {
+    let ev; try { ev = JSON.parse(m.data); } catch { return; }
+    if (ev.type !== "change") return;
+    const stage = $("#vista-stage");
+    if (!stage || $("#vista-viewer").dataset.path !== f.path) { vistaWatchStop(); return; }
+    if (S.vista.code) { vistaLoadCode(f); return; }
+    const el = $("iframe, img, video", stage);
+    if (el) el.src = `${f.url}?v=${Date.now()}`;
+  };
+}
+function vistaWatchStop() {
+  if (S.vista.es) { S.vista.es.close(); S.vista.es = null; }
+}
+async function vistaAsk() {
+  const f = vistaCurrent(), inp = $("#vista-ask");
+  if (!f || !inp || S.vista.asking) return;
+  const text = inp.value.trim();
+  if (!text) { inp.focus(); return; }
+  S.vista.asking = true; S.vista.draft = "";
+  paintVistaViewer();
+  let failed = null;
+  try {
+    const res = await fetch("/api/vista/ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session: f.session, path: f.path, text }) });
+    await drainChatStream(res, () => toast(V.sentToast(f.session), "success"));
+  } catch (err) { failed = err; }
+  S.vista.asking = false;
+  if (failed) { S.vista.draft = text; toast(failed.message, "danger"); } // no salió: vuelve al campo
+  if ($("#vista-viewer")) { paintVistaViewer(); const n = $("#vista-ask"); if (n) n.focus(); }
+  await afterChatAsk();
+}
+function vistaClick(e) {
+  const sel = e.target.closest("[data-v-sel]");
+  if (sel) {
+    if (S.vista.sel !== sel.dataset.vSel) { S.vista.sel = sel.dataset.vSel; S.vista.code = false; }
+    $$("[data-v-sel]").forEach((b) => b.setAttribute("aria-current", String(b === sel)));
+    paintVistaViewer();
+    return;
+  }
+  if (e.target.closest("[data-v-seen]")) { store.set(VISTA_SEEN_KEY, String(Date.now())); paintVistaList(); return; }
+  if (e.target.closest("[data-v-code]")) { S.vista.code = !S.vista.code; paintVistaViewer(); return; }
+  if (e.target.closest("[data-v-open]")) { const f = vistaCurrent(); if (f) window.open(f.url, "_blank", "noopener"); return; }
+  if (e.target.closest("[data-v-ask]")) vistaAsk();
 }
 
 // ---------- vista: Ajustes ----------
@@ -2670,7 +2860,7 @@ function showOff(moved = S.closeMoved || 0) {
 // resultado, con las rutas de siempre. Nada llama a claude salvo "Mandar al chat" y la receta (que se
 // confirma en su diálogo). Anotar mejora y marcar respondido van por POST /api/actions, con Deshacer.
 const PAL_ICON = { screen: "sidebar", conv: "chat", recipe: "list", event: "calendar", note: "sparkle", answered: "check", sync: "refresh", close: "power", complete: "plus", chat: "send" };
-const PAL_SCREEN_ICON = { hoy: "sun", sesiones: "agents", calendario: "calendar", ajustes: "sliders" };
+const PAL_SCREEN_ICON = { hoy: "sun", sesiones: "agents", vista: "eye", calendario: "calendar", ajustes: "sliders" };
 // openDialog devuelve el foco al cerrar a los 170 ms: un diálogo que sigue a la paleta abre después.
 const PAL_NEXT_DIALOG_MS = 200;
 // Las recetas por sesión se piden al abrir la paleta, como mucho una vez por minuto.
@@ -2818,6 +3008,11 @@ function connectEvents() {
     else if (ev.type === "sessions") {
       if (S.route === "sesiones") await refreshSesiones();
       else { await loadSessions(); if (onHoy()) paintLeft(); }
+      if ($("#vista-list")) await refreshVista();
+    }
+    else if (ev.type === "agent-reply") {
+      // Una sesión contestó, quizás con "files" para ver (6.1).
+      if ($("#vista-list")) await refreshVista();
     }
     else if (ev.type === "novedad") {
       S.novedades = S.novedades || { items: [] };
@@ -2869,7 +3064,7 @@ function connectEvents() {
 // ---------- router ----------
 // Una pantalla nueva se suma acá y en TABS (barra). "chat" es la ruta vieja: ahora el chat vive en Hoy.
 // "agentes" es la vista vieja de mensajes entre sesiones: sigue andando, pero la pestaña ya lleva a "sesiones".
-const VIEWS = { hoy: renderHoy, sesiones: renderSesiones, calendario: renderCal, agentes: renderAgentes, ajustes: renderAjustes };
+const VIEWS = { hoy: renderHoy, sesiones: renderSesiones, vista: renderVista, calendario: renderCal, agentes: renderAgentes, ajustes: renderAjustes };
 const ALIASES = { chat: "hoy" };
 function render() {
   // En Hoy ya armado, se repintan las partes sin tirar el chat (foco, borrador y scroll quedan).
@@ -2896,7 +3091,7 @@ function route() {
   const prev = S.route;
   S.route = VIEWS[r] ? r : "hoy";
   popOpen = null;
-  if (prev !== S.route) S.cal.sel = null;
+  if (prev !== S.route) { S.cal.sel = null; vistaWatchStop(); }
   renderTopbar();
   if (prev !== S.route) { const o = $("#main"); if (o) o.innerHTML = ""; } // fuerza el armado completo de la vista nueva
   render();
@@ -2942,8 +3137,9 @@ setInterval(async () => {
 // La línea de la hora actual del calendario se mueve sola, como en Teams.
 setInterval(() => { if (S.route === "calendario" && !document.hidden) tickNowLine(); }, 30000);
 setInterval(async () => {
-  if (S.off || document.hidden || !["agentes", "sesiones"].includes(S.route)) return;
-  if (S.route === "sesiones") { if (!S.ses.asking) await refreshSesiones(); return; }
+  if (S.off || document.hidden || !["agentes", "sesiones", "vista"].includes(S.route)) return;
+  if (S.route === "vista") { await refreshVista(); return; }
+  if (S.route === "sesiones") { if (!S.ses.asking) await refreshSesiones(); if ($("#vista-root")) await refreshVista(); return; }
   await loadAgents();
   if (S.route === "agentes") { const y = window.scrollY; render(); window.scrollTo({ top: y }); }
 }, 45000);

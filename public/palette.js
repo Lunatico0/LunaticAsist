@@ -26,6 +26,7 @@ export const NOTE_WORDS = ["nota", "mejora"];
 export const SCREENS = [
   { route: "hoy", label: "Ir a Hoy", keywords: "inicio chat dia" },
   { route: "sesiones", label: "Ir a Sesiones", keywords: "agentes terminales" },
+  { route: "vista", label: "Ir a Vista", keywords: "visor archivos html diseño ver" },
   { route: "calendario", label: "Ir a Calendario", keywords: "agenda semana reuniones" },
   { route: "ajustes", label: "Ir a Ajustes", keywords: "configuracion opciones tema" },
 ];

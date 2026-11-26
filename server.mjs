@@ -3,7 +3,7 @@
 // y el scheduler interno. Lo personal (nombre, zona, carpetas) sale de profile.json.
 import http from "node:http";
 import { readFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, createReadStream } from "node:fs";
 import path from "node:path";
 import {
   ROOT, readJson, writeJsonAtomic, getSettings, saveSettings, getState, updateState,
@@ -57,6 +57,7 @@ import { makeRunner, createGitWatch } from "./lib/gitwatch.mjs";
 import { ghFetch, ghChanges, nextGhDoc, ghForSession, readGh, writeGh } from "./lib/ghwatch.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 import { stuckCandidate, stuckCheck, stuckCard, needsStuckCard, folderActivityMs, focusTerminal, remindStuck } from "./lib/stuck.mjs";
+import { resolveView, resolveAbsolute, contentTypeOf, cspFor, parseRange, isRawable, vistaToday, scanViewable, markdownPage, changeRequestText, createWatchHub, VIEW_PREFIX, VIEW_WATCH_PREFIX } from "./lib/view.mjs";
 import { createRecipeStore, recipeCommand, buildRecipeMessage, recipeChatText, findRecipe, fillRecipe, recipeForPalette, recipesFor, holeDefaults, RECIPES_FILE } from "./lib/recipes.mjs";
 
 const PROFILE = getProfile();
@@ -86,6 +87,7 @@ const STATIC = {
   "/hoy.js": ["hoy.js", "text/javascript; charset=utf-8"],
   "/icons.js": ["icons.js", "text/javascript; charset=utf-8"],
   "/palette.js": ["palette.js", "text/javascript; charset=utf-8"],
+  "/vista.js": ["vista.js", "text/javascript; charset=utf-8"],
   "/icon.svg": ["icon.svg", "image/svg+xml"],
 };
 
@@ -928,6 +930,69 @@ async function recipeTurn(args, convId) {
   return { text: recipeChatText(r.session, built.text) };
 }
 
+// ---------- Vista (6.1): ver lo que hacen las sesiones ----------
+// Markdown más grande que esto se muestra como texto plano: renderizarlo traba el server.
+const VIEW_MD_RENDER_MAX = 2_000_000;
+// Un vigía por carpeta mirada, compartido por las pestañas que miran; se cierra sin nadie.
+const viewHub = createWatchHub();
+/** Lo de hoy para Vista: los "files" de las respuestas de hoy y lo nuevo de git de cada sesión. */
+async function vistaListing(session) {
+  const [agentInbox, sessions] = await Promise.all([readJson("agent-inbox.json"), sessionsWithGit()]);
+  const withFiles = sessions.map((s) => {
+    const g = s.git || {};
+    return { name: s.name, project: s.project, viewFiles: [...(g.viewFiles || []), ...(g.viewDirs || []).flatMap((d) => scanViewable(d))] };
+  });
+  return vistaToday({
+    inbox: (agentInbox && agentInbox.items) || [], sessions: withFiles, session: session || null,
+    today: localDateKey(), dayKey: (v) => localDateKey(new Date(v)),
+  });
+}
+/**
+ * GET /api/view/<raíz>/<ruta>: el archivo tal cual, con su tipo por extensión. La ruta es la CRUDA
+ * del pedido: new URL() ya resolvió los '..' y no se verían. HTML, SVG y Markdown van con CSP
+ * sandbox (origen opaco aunque se abran solos). Sin CORS. El video acepta Range.
+ */
+async function serveView(req, res, rawPath, query) {
+  const r = resolveView(rawPath);
+  if (r.status !== 200) return json(res, r.status, { error: r.error });
+  const wantRaw = query.get("raw") === "1" && isRawable(r.file);
+  let type = contentTypeOf(r.file, { raw: wantRaw });
+  const md = !wantRaw && /\.md$/i.test(r.file);
+  const head = { "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff" };
+  const csp = wantRaw ? "sandbox" : cspFor(r.file);
+  if (csp) head["Content-Security-Policy"] = csp;
+  if (md && r.size <= VIEW_MD_RENDER_MAX) {
+    const body = Buffer.from(markdownPage(await readFile(r.file, "utf8"), path.basename(r.file)), "utf8");
+    res.writeHead(200, { ...head, "Content-Type": type, "Content-Length": body.length });
+    return res.end(req.method === "HEAD" ? undefined : body);
+  }
+  if (md) { type = "text/plain; charset=utf-8"; head["Content-Security-Policy"] = "sandbox"; }
+  head["Accept-Ranges"] = "bytes";
+  const range = parseRange(req.headers.range, r.size);
+  if (range === "invalid") {
+    res.writeHead(416, { ...head, "Content-Range": `bytes */${r.size}` });
+    return res.end();
+  }
+  const { start, end } = range || { start: 0, end: r.size - 1 };
+  const len = r.size ? end - start + 1 : 0;
+  res.writeHead(range ? 206 : 200, { ...head, "Content-Type": type, "Content-Length": len, ...(range ? { "Content-Range": `bytes ${start}-${end}/${r.size}` } : {}) });
+  if (req.method === "HEAD" || !len) return res.end();
+  const stream = createReadStream(r.file, { start, end });
+  stream.on("error", () => res.destroy());
+  req.on("close", () => stream.destroy());
+  stream.pipe(res);
+}
+/** GET /api/vista/watch/<raíz>/<ruta>: avisa por SSE cuando cambia el archivo o su carpeta (recarga en vivo). */
+function serveViewWatch(req, res, rawPath) {
+  const r = resolveView(rawPath, { prefix: VIEW_WATCH_PREFIX });
+  if (r.status !== 200) return json(res, r.status, { error: r.error });
+  res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive" });
+  res.write(`retry: 3000\n\ndata: ${JSON.stringify({ type: "hello" })}\n\n`);
+  const off = viewHub.subscribe(r.file, () => { try { res.write(`data: ${JSON.stringify({ type: "change", at: new Date().toISOString() })}\n\n`); } catch { /* cerrado */ } });
+  const ping = setInterval(() => { try { res.write(": ping\n\n"); } catch { /* cerrado */ } }, 25000);
+  req.on("close", () => { clearInterval(ping); off(); });
+}
+
 async function prepTick(now, settings) {
   if (!assistantStatus(now, settings, await getState()).on) return;
   const [plan, cal, st] = await Promise.all([readJson("plan.json"), readJson("calendar.json"), getState()]);
@@ -1348,6 +1413,14 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, URL_BASE);
     const { pathname } = url;
     const m = req.method;
+
+    // Vista (6.1): la ruta cruda, antes de que new URL() resuelva los '..'.
+    const rawPath = String(req.url || "").split("?")[0];
+    if ((m === "GET" || m === "HEAD") && rawPath.startsWith(VIEW_PREFIX)) return await serveView(req, res, rawPath, url.searchParams);
+    if (m === "GET" && rawPath.startsWith(VIEW_WATCH_PREFIX)) return serveViewWatch(req, res, rawPath);
+    // Una ruta que solo llega a /api/view después de normalizar (barras invertidas, '..') no se sirve.
+    const slashed = rawPath.replace(/\\/g, "/");
+    if ([pathname, slashed].some((p) => p.startsWith(VIEW_PREFIX) || p.startsWith(VIEW_WATCH_PREFIX))) return json(res, 403, { error: "Ruta no permitida." });
 
     if (m === "GET" && STATIC[pathname]) {
       const [file, type] = STATIC[pathname];
@@ -1861,6 +1934,22 @@ const server = http.createServer(async (req, res) => {
       const convId = await resolveConv(null);
       const built = buildRecipeMessage(recipe, filled, { convId, liveName: assistantName(convId), ...(await recipeMemory(session.project)) });
       return chatSend(res, convId, { text: recipeChatText(session.name, built.text), from: "app" });
+    }
+
+    // ----- Vista (6.1) -----
+    if (m === "GET" && pathname === "/api/vista") return json(res, 200, await vistaListing(String(url.searchParams.get("session") || "").trim()));
+    // "Pedir cambio": a la sesión que hizo el archivo, por "Pedile a" como las recetas, con la ruta y cómo contestar.
+    if (m === "POST" && pathname === "/api/vista/ask") {
+      const { session, path: file, text } = await readBody(req);
+      const name = String(session || "").trim();
+      if (!name || name.length > 100) return json(res, 400, { error: "Nombre de sesión inválido." });
+      if (!String(text || "").trim()) return json(res, 400, { error: "Mensaje vacío." });
+      if (String(text).length > 4000) return json(res, 400, { error: "El pedido es demasiado largo (máximo 4000)." });
+      const r = resolveAbsolute(file);
+      if (r.status !== 200) return json(res, r.status, { error: r.error });
+      const convId = await resolveConv(null);
+      const msg = changeRequestText({ file: r.file, text, convId, liveName: assistantName(convId) });
+      return chatSend(res, convId, { text: recipeChatText(name, msg), from: "app" });
     }
 
     // ----- cierre -----

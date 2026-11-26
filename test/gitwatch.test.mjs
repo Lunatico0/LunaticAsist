@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import {
-  parseStatus, parseLog, parseDiffStat, parseRemote, gitSnapshot, activeDirs, createGitWatch, makeRunner,
+  parseStatus, parseLog, parseDiffStat, parseRemote, gitSnapshot, activeDirs, createGitWatch, makeRunner, viewableChanges,
 } from "../lib/gitwatch.mjs";
 
 const ok = (stdout) => ({ ok: true, code: 0, stdout, stderr: "" });
@@ -222,4 +222,24 @@ test("gitSnapshot con git real en un repo temporal: rama, commit de hoy y cambio
   const bare = mkdtempSync(path.join(tmpdir(), "asis-gitwatch-norepo-"));
   const n = await gitSnapshot(bare, { run: makeRunner({ execFile }) });
   assert.equal(n.repo, false);
+});
+
+test("viewableChanges: los visibles para Vista como rutas absolutas, y las carpetas nuevas aparte", () => {
+  const v = viewableChanges(["web/landing.html", "lib/a.mjs", "\"mi web/logo.SVG\"", "docs/", "web/style.css", "informe.md"], "C:\\ws\\demo-web");
+  assert.deepEqual(v.files, ["C:\\ws\\demo-web\\web\\landing.html", "C:\\ws\\demo-web\\mi web\\logo.SVG", "C:\\ws\\demo-web\\informe.md"]);
+  assert.deepEqual(v.dirs, ["C:\\ws\\demo-web\\docs"]);
+  assert.deepEqual(viewableChanges([], "C:\\ws\\x"), { files: [], dirs: [] });
+});
+
+test("gitSnapshot: suma viewFiles y viewDirs sin correr comandos de más", async () => {
+  const calls = [];
+  const run = async (cmd, args) => {
+    calls.push(args[0]);
+    if (args[0] === "status") return ok("## main\n M web/landing.html\n?? capturas/\n M lib/a.mjs\n");
+    return ok("");
+  };
+  const s = await gitSnapshot("C:\\ws\\demo-web", { run });
+  assert.deepEqual(s.viewFiles, ["C:\\ws\\demo-web\\web\\landing.html"]);
+  assert.deepEqual(s.viewDirs, ["C:\\ws\\demo-web\\capturas"]);
+  assert.equal(calls.length, 4);
 });

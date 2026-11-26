@@ -1,7 +1,7 @@
 import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { REPLY_ENDPOINT, replyInstruction, validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey, REPLY_KINDS, LOCAL_OPTION_TYPES, UI_OPTION_TYPES, OPTIONS_MAX, TITLE_MAX, DETAIL_MAX } from "../lib/agentinbox.mjs";
+import { REPLY_ENDPOINT, replyInstruction, validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey, REPLY_KINDS, LOCAL_OPTION_TYPES, UI_OPTION_TYPES, OPTIONS_MAX, TITLE_MAX, DETAIL_MAX, FILES_MAX } from "../lib/agentinbox.mjs";
 
 test("la instrucción para la sesión destino: endpoint, campos, y NO SendMessage", () => {
   assert.equal(REPLY_ENDPOINT, "http://127.0.0.1:4521/api/agent-reply");
@@ -177,4 +177,30 @@ test("validateReply: rechaza kind, options y acciones inválidas, con errores en
   assert.match(err({ options: [{ label: "Ok", action: { type: "open", url: "javascript:alert(1)" } }] }), /https/);
   assert.match(err({ options: [{ label: "Ok", action: { type: "teams-reply", text: "hola" } }] }), /teams-reply/);
   assert.match(err({ options: [{ label: "Ok", action: { type: "teams-reply", url: "https://teams.example.com/x" } }] }), /teams-reply/);
+});
+
+test("validateReply: files opcional, rutas absolutas de Windows, sin UNC ni control, sin repetir", () => {
+  const base = { from: "demo-web", text: "Listo el diseño" };
+  assert.equal("files" in validateReply(base).reply, false, "sin files, reply no cambia");
+  const r = validateReply({ ...base, files: [" C:\\ws\\acme\\web\\landing.html ", "C:\\ws\\acme\\web\\landing.html", "D:/ws/logo.svg"] });
+  assert.equal(r.ok, true, r.errors.join(" "));
+  assert.deepEqual(r.reply.files, ["C:\\ws\\acme\\web\\landing.html", "D:/ws/logo.svg"]);
+  assert.equal(validateReply({ ...base, files: null }).ok, true);
+  const err = (files) => { const v = validateReply({ ...base, files }); assert.equal(v.ok, false, JSON.stringify(files)); return v.errors.join(" "); };
+  assert.match(err("C:\\a.html"), /files/);
+  assert.match(err([""]), /files\[0\]/);
+  assert.match(err([42]), /files\[0\]/);
+  assert.match(err(["web/landing.html"]), /absoluta/);
+  assert.match(err(["\\\\servidor\\compartido\\a.html"]), /files\[0\]/);
+  assert.match(err(["//servidor/compartido/a.html"]), /files\[0\]/);
+  assert.match(err(["C:\\a\u0000.html"]), /files\[0\]/);
+  assert.match(err(["C:\\" + "a".repeat(600)]), /files\[0\]/);
+  assert.match(err(Array.from({ length: FILES_MAX + 1 }, (_, i) => `C:\\ws\\f${i}.png`)), new RegExp(`a lo sumo ${FILES_MAX}`));
+});
+
+test("la instrucción documenta files para Vista", () => {
+  const t = replyInstruction("c1");
+  assert.match(t, /"files"/);
+  assert.match(t, /Vista/);
+  assert.doesNotMatch(t, /[\u2013\u2014]/);
 });

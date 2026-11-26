@@ -547,6 +547,50 @@ mark { background: var(--warning-soft); color: inherit; border-radius: 3px; padd
   .cal { flex: none; height: 85vh; }
 }
 
+/* ---------- Vista (6.1): visor de lo que hacen las sesiones ---------- */
+.vista-body { position: relative; flex: 1; min-height: 0; height: 100%; display: flex; gap: var(--space-3); }
+.vista-body[data-mode="session"] { gap: 0; height: auto; }
+.vista-list-pane { flex: 0 0 300px; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
+.vista-body[data-mode="session"] .vista-list-pane { flex-basis: 240px; border-right: 1px solid var(--glass-edge); }
+.vista-phead { padding-bottom: 4px; }
+.vista-count { margin: 0; padding: 0 16px 6px; font-size: 14px; }
+.vista-list { flex: 1; min-height: 0; overflow-y: auto; padding: 0 6px 10px; scrollbar-width: thin; scrollbar-color: var(--control-edge) transparent; }
+.vista-list .lg-empty { padding: 24px 8px; }
+.vrow .trow-top .handle { font-size: 14px; }
+.vrow .trow-sub { font-size: 13px; }
+.vista-note { margin: 0; padding: 8px 16px 12px; border-top: 1px solid var(--glass-edge); }
+.vista-viewer { flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.vista-none { flex: 1; display: grid; place-items: center; padding: 24px; }
+.vbar { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: 10px 12px 8px 16px; }
+.vbar-title { gap: 2px; min-width: 0; }
+.vbar-title h2 { margin: 0; font-size: 15px; }
+.vbar-actions { gap: var(--space-2); flex-wrap: wrap; }
+.vsync { flex: none; gap: var(--space-2); padding: 0 16px 8px; }
+.vslot:empty { display: none; }
+/* Escenario: damero para ver transparencias, el marco centrado al ancho elegido (Escritorio o Media). */
+.vstage { flex: 1; min-height: 0; overflow: auto; margin: 0 12px; border-radius: var(--radius-sm); border: 1px solid var(--glass-edge);
+  background-color: var(--glass-2);
+  background-image: linear-gradient(45deg, var(--control-edge) 25%, transparent 25%), linear-gradient(-45deg, var(--control-edge) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, var(--control-edge) 75%), linear-gradient(-45deg, transparent 75%, var(--control-edge) 75%);
+  background-size: 20px 20px; background-position: 0 0, 0 10px, 10px -10px, -10px 0; }
+.vframe { height: 100%; min-height: 320px; margin: 0 auto; display: flex; align-items: center; justify-content: center; transition: width var(--dur-base) var(--ease-out); }
+.vdoc { display: block; width: 100%; height: 100%; min-height: 320px; border: 0; background: #fff; }
+.vmedia { display: block; max-width: 100%; max-height: 100%; object-fit: contain; }
+.vcode { align-self: stretch; width: 100%; box-sizing: border-box; margin: 0; padding: 14px 16px; overflow: auto; white-space: pre; font-family: var(--font-mono); font-size: 14px; line-height: 20px; color: var(--ink); background: var(--glass-2); }
+.vcode:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.vask { flex: none; align-items: center; padding: 10px 12px 12px; }
+.vask-pre { flex: none; font-size: 14px; color: var(--ink-muted); max-width: 30%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vask .ta-wrap input { position: relative; z-index: 1; width: 100%; height: 46px; box-sizing: border-box; padding: 0 14px; border-radius: var(--radius-sm); background: transparent; border: 1px solid var(--control-edge); color: var(--ink); font: inherit; font-size: 14px; }
+.vask .ta-wrap input:focus { outline: none; border-color: var(--brand-ink); box-shadow: 0 0 0 4px var(--brand-soft); }
+.vask .ta-wrap input::placeholder { color: var(--ink-muted); }
+.vask .ta-wrap input:disabled { opacity: .6; }
+@media (prefers-reduced-motion: reduce) { .vframe { transition: none; } }
+@media (max-width: 760px) {
+  .vista-body { flex-direction: column; height: auto; }
+  .vista-list-pane, .vista-body[data-mode="session"] .vista-list-pane { flex: none; max-height: 40vh; border-right: 0; }
+  .vista-viewer { flex: none; height: 80vh; }
+  .vbar-actions { width: 100%; }
+}
+
 /* ---------- Medidor de uso de Claude (popover y Ajustes) ---------- */
 .usage { display: flex; flex-direction: column; gap: var(--space-2); }
 .urow { display: flex; flex-direction: column; gap: 4px; }

@@ -46,6 +46,12 @@ test("pantalla: 'calen' va al calendario, 'ajust' a Ajustes", () => {
   assert.equal(first("sesiones").run.route, "sesiones");
 });
 
+test("pantalla: Vista por su nombre y por lo que muestra", () => {
+  assert.deepEqual(first("vista"), { ...first("vista"), kind: "screen", run: { route: "vista" } });
+  assert.equal(first("visor").run.route, "vista");
+  assert.equal(first("ir a vis").run.route, "vista");
+});
+
 test("conversaciones: por título, abre la conversación", () => {
   const it = first("presupuesto");
   assert.equal(it.kind, "conv");
