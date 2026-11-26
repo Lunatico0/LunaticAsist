@@ -1,7 +1,7 @@
 import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { REPLY_ENDPOINT, replyInstruction, validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey } from "../lib/agentinbox.mjs";
+import { REPLY_ENDPOINT, replyInstruction, validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey, REPLY_KINDS, LOCAL_OPTION_TYPES, UI_OPTION_TYPES, OPTIONS_MAX, TITLE_MAX, DETAIL_MAX } from "../lib/agentinbox.mjs";
 
 test("la instrucción para la sesión destino: endpoint, campos, y NO SendMessage", () => {
   assert.equal(REPLY_ENDPOINT, "http://127.0.0.1:4521/api/agent-reply");
@@ -14,6 +14,27 @@ test("la instrucción para la sesión destino: endpoint, campos, y NO SendMessag
   assert.match(t, /"text"/);
   assert.match(t, /curl/);
   assert.match(t, /Invoke-RestMethod/);
+  assert.doesNotMatch(t, /[\u2013\u2014]/);
+});
+
+test("la instrucci\u00f3n documenta los campos de la cola (kind, title, detail, options) con un ejemplo v\u00e1lido", () => {
+  const t = replyInstruction("4afa1abb-8ff1-4d76-ad21-7d0d76187995");
+  for (const f of ["kind", "title", "detail", "options", "label", "action"]) assert.match(t, new RegExp(`"${f}"`), f);
+  for (const k of REPLY_KINDS) assert.ok(t.includes(k), `kind ${k}`);
+  assert.doesNotMatch(t, /"cold"/, "cold no lo mandan las sesiones");
+  for (const a of [...LOCAL_OPTION_TYPES, ...UI_OPTION_TYPES]) assert.ok(t.includes(a), `acci\u00f3n ${a}`);
+  assert.ok(t.includes(`hasta ${OPTIONS_MAX}`), "el tope de opciones");
+  assert.ok(t.includes(String(TITLE_MAX)) && t.includes(String(DETAIL_MAX)), "los topes de title y detail");
+  assert.match(t, /https/);
+  assert.match(t, /msteams:/);
+  // El ejemplo de la instrucci\u00f3n pasa la validaci\u00f3n real del agent-reply.
+  const line = t.split("\n").find((l) => l.startsWith("Ejemplo con opciones: "));
+  assert.ok(line, "hay un ejemplo con opciones");
+  const ex = JSON.parse(line.slice("Ejemplo con opciones: ".length));
+  const v = validateReply(ex);
+  assert.equal(v.ok, true, v.errors.join(" "));
+  assert.ok(v.reply.kind && v.reply.title && v.reply.options.length >= 2);
+  assert.equal(ex.inReplyTo, "4afa1abb-8ff1-4d76-ad21-7d0d76187995");
   assert.doesNotMatch(t, /[\u2013\u2014]/);
 });
 
@@ -95,4 +116,56 @@ test("POST /api/agent-reply guarda la respuesta en la conversación que la pidi�
   } finally {
     server.kill();
   }
+});
+
+test("validateReply: un body viejo sigue igual, sin campos nuevos en reply", () => {
+  const r = validateReply({ from: "acme-api", text: "Listo", extra: 1 });
+  assert.deepEqual(r, { ok: true, errors: [], reply: { from: "acme-api", project: null, inReplyTo: null, text: "Listo" } });
+});
+
+test("validateReply: kind, title, detail y options opcionales para la cola", () => {
+  const body = {
+    from: "acme-api", project: "Acme", text: "¿Migro la tabla hoy o mañana?", kind: "decision",
+    title: " ¿Migro hoy? ", detail: "La migración tarda 10 minutos.",
+    options: [
+      { label: "Hoy", action: { type: "note.add", text: "Migrar Acme hoy", project: "Acme" } },
+      { label: "Mañana", action: { type: "plan.add", date: "2026-11-26", text: "Migrar la tabla de Acme" } },
+      { label: "Copiar", action: { type: "copy", text: "dale, migrá" } },
+      { label: "Abrir", action: { type: "open", url: "https://example.com/pr/1" } },
+    ],
+  };
+  const r = validateReply(body);
+  assert.equal(r.ok, true, r.errors.join(" "));
+  assert.equal(r.reply.kind, "decision");
+  assert.equal(r.reply.title, "¿Migro hoy?");
+  assert.equal(r.reply.detail, "La migración tarda 10 minutos.");
+  assert.equal(r.reply.options.length, 4);
+  assert.deepEqual(r.reply.options[2], { label: "Copiar", action: { type: "copy", text: "dale, migrá" } });
+  // Solo kind: los demás no aparecen.
+  assert.deepEqual(Object.keys(validateReply({ from: "a", text: "x", kind: "question" }).reply).sort(), ["from", "inReplyTo", "kind", "project", "text"]);
+  // teams-reply con link de Teams.
+  assert.equal(validateReply({ from: "a", text: "x", kind: "teams", options: [{ label: "Responder", action: { type: "teams-reply", text: "Hola Ana", url: "msteams:/l/message/1" } }] }).ok, true);
+});
+
+test("validateReply: rechaza kind, options y acciones inválidas, con errores en español", () => {
+  const base = { from: "a", text: "x" };
+  const err = (extra) => { const r = validateReply({ ...base, ...extra }); assert.equal(r.ok, false, JSON.stringify(extra)); return r.errors.join(" "); };
+  assert.match(err({ kind: "urgente" }), /kind/);
+  assert.match(err({ kind: "cold" }), /kind/, "cold lo crea solo el server");
+  assert.match(err({ title: "t".repeat(201) }), /title/);
+  assert.match(err({ title: 5 }), /title/);
+  assert.match(err({ detail: "d".repeat(4001) }), /detail/);
+  assert.match(err({ options: "Hoy" }), /options/);
+  const opt = { label: "Ok", action: { type: "copy", text: "ok" } };
+  assert.match(err({ options: [opt, opt, opt, opt, opt] }), /4/);
+  assert.match(err({ options: [{ action: { type: "copy", text: "ok" } }] }), /label/);
+  assert.match(err({ options: [{ label: "Ok" }] }), /action/);
+  assert.match(err({ options: [{ label: "Ok", action: { type: "session.open", prompt: "x", project: "Acme" } }] }), /no se permite/);
+  assert.match(err({ options: [{ label: "Ok", action: { type: "plan.toggle", date: "2026-11-25", id: "p-1", done: true } }] }), /no se permite/);
+  assert.match(err({ options: [{ label: "Ok", action: { type: "plan.add", text: "sin fecha" } }] }), /plan\.add necesita date/);
+  assert.match(err({ options: [{ label: "Ok", action: { type: "copy" } }] }), /copy necesita text/);
+  assert.match(err({ options: [{ label: "Ok", action: { type: "open", url: "http://example.com" } }] }), /https/);
+  assert.match(err({ options: [{ label: "Ok", action: { type: "open", url: "javascript:alert(1)" } }] }), /https/);
+  assert.match(err({ options: [{ label: "Ok", action: { type: "teams-reply", text: "hola" } }] }), /teams-reply/);
+  assert.match(err({ options: [{ label: "Ok", action: { type: "teams-reply", url: "https://teams.example.com/x" } }] }), /teams-reply/);
 });

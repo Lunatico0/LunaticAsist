@@ -1,7 +1,7 @@
 import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { SessionTurnQueue, sessionTurnDecision, conversationWarm, fallbackContent, sessionFrom } from "../lib/sessionturn.mjs";
+import { SessionTurnQueue, sessionTurnDecision, conversationWarm, fallbackContent, sessionFrom, warmMinutesLeft, coldTurnEstimate, COLD_TURN_USD } from "../lib/sessionturn.mjs";
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -100,6 +100,56 @@ test("sessionTurnDecision: conversación fría (sin vivo y sin uso en 30 min): q
   assert.deepEqual(sessionTurnDecision({ now: NOW, today: TODAY, settings, state: {}, warm: false }), { action: "inbox", reason: "conversación fría" });
   assert.equal(sessionTurnDecision({ now: NOW, today: TODAY, settings, state: { liveWakes: { date: TODAY, count: 40 } }, warm: false }).action, "inbox", "fría no avisa tope");
   assert.deepEqual(sessionTurnDecision({ now: NOW, today: TODAY, settings, state: {}, warm: true }), { action: "run" });
+});
+
+test("sessionTurnDecision: con coldPolicy \"preguntar\", la fría pide permiso en vez de esperar", () => {
+  const settings = { autoWakeDailyMax: 40, coldPolicy: "preguntar" };
+  assert.deepEqual(sessionTurnDecision({ now: NOW, today: TODAY, settings, state: {}, warm: false }), { action: "ask", reason: "conversación fría: preguntar" });
+  assert.deepEqual(sessionTurnDecision({ now: NOW, today: TODAY, settings, state: {}, warm: true }), { action: "run" }, "caliente corre igual");
+  assert.deepEqual(sessionTurnDecision({ now: NOW, today: TODAY, settings: { autoWakeDailyMax: 40, coldPolicy: "esperar" }, state: {}, warm: false }), { action: "inbox", reason: "conversación fría" });
+  assert.equal(sessionTurnDecision({ now: NOW, today: TODAY, settings: { ...settings, active: false }, state: {}, warm: false }).action, "inbox", "apagado no pregunta");
+});
+
+test("warmMinutesLeft: minutos que le quedan caliente; 0 si está fría; null si el vivo está ahí", () => {
+  const ago = (min, role = "user") => ({ role, ts: new Date(NOW.getTime() - min * 60000).toISOString() });
+  assert.equal(warmMinutesLeft({ now: NOW, liveHere: true, messages: [] }), null);
+  assert.equal(warmMinutesLeft({ now: NOW, liveHere: false, messages: [ago(10)] }), 20);
+  assert.equal(warmMinutesLeft({ now: NOW, liveHere: false, messages: [ago(29.5, "assistant")] }), 1, "medio minuto redondea para arriba");
+  assert.equal(warmMinutesLeft({ now: NOW, liveHere: false, messages: [ago(30)] }), 0);
+  assert.equal(warmMinutesLeft({ now: NOW, liveHere: false, messages: [ago(45), ago(1, "agent")] }), 0, "lo de una sesión no calienta");
+  assert.equal(warmMinutesLeft({ now: NOW, liveHere: false, messages: [] }), 0);
+  for (const min of [0, 5, 29.99, 30, 31]) {
+    const args = { now: NOW, liveHere: false, messages: [ago(min)] };
+    assert.equal(warmMinutesLeft(args) > 0, conversationWarm(args), `coherente con conversationWarm a ${min} min`);
+  }
+});
+
+test("coldTurnEstimate: sin turnos fríos guardados usa el rango medido", () => {
+  assert.deepEqual(COLD_TURN_USD, { minUsd: 1.4, maxUsd: 3.5 });
+  assert.deepEqual(coldTurnEstimate([]), { minUsd: 1.4, maxUsd: 3.5, samples: 0, source: "medido" });
+  assert.deepEqual(coldTurnEstimate(null), { minUsd: 1.4, maxUsd: 3.5, samples: 0, source: "medido" });
+});
+
+test("coldTurnEstimate: con turnos fríos reales usa su rango (percentil 20 a 80 de los últimos 20)", () => {
+  const t0 = Date.parse("2026-11-20T12:00:00Z");
+  const at = (min) => new Date(t0 + min * 60000).toISOString();
+  const cold = (base, cost) => [
+    { role: "user", ts: at(base) },
+    { role: "assistant", ts: at(base + 1), cost, usage: { input: 10, cacheCreate: 90000, cacheRead: 5000, output: 400 } },
+  ];
+  const conv = { messages: [
+    { role: "user", ts: at(0) }, { role: "assistant", ts: at(1), cost: 0.9 }, // primer turno: sesión nueva, no es --resume
+    { role: "user", ts: at(5) }, { role: "assistant", ts: at(6), cost: 0.1, usage: { input: 5, cacheCreate: 1000, cacheRead: 80000, output: 100 } }, // caliente
+    ...cold(100, 1.0), ...cold(200, 2.0), ...cold(300, 3.0), ...cold(400, 4.0), ...cold(500, 5.0),
+    { role: "agent", ts: at(700) }, { role: "assistant", ts: at(701), wake: true, cost: 9.0, usage: { input: 1, cacheCreate: 1000, cacheRead: 90000, output: 50 } }, // vivo: lee cache, no es frío
+  ] };
+  const e = coldTurnEstimate([conv]);
+  assert.equal(e.samples, 5);
+  assert.equal(e.source, "datos");
+  assert.deepEqual([e.minUsd, e.maxUsd], [1.8, 4.2]);
+  const few = { messages: [{ role: "user", ts: at(0) }, { role: "assistant", ts: at(1), cost: 0.5 }, ...cold(100, 2.5), ...cold(200, 2.7)] };
+  assert.equal(coldTurnEstimate([few]).source, "medido", "con menos de 3 turnos fríos no alcanza");
+  assert.equal(coldTurnEstimate([few]).samples, 2);
 });
 
 test("conversationWarm: el vivo está ahí, o Ana o el asistente escribieron hace menos de 30 min", () => {

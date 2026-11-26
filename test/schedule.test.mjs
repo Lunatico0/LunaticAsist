@@ -9,6 +9,12 @@ import {
 const at = (iso) => new Date(iso);
 const S = (over = {}) => ({ ...DEFAULT_SETTINGS, ...over });
 
+test("defaults de la UI nueva: fría espera, aviso de uso al 80, uso diario automático", () => {
+  assert.equal(DEFAULT_SETTINGS.coldPolicy, "esperar");
+  assert.equal(DEFAULT_SETTINGS.usageAlertPct, 80);
+  assert.equal(DEFAULT_SETTINGS.dailyUsagePct, null);
+});
+
 test("defaults: activo, L a V, cierre 18:00, proveedor claude", () => {
   assert.equal(DEFAULT_SETTINGS.active, true);
   assert.deepEqual(DEFAULT_SETTINGS.workdays, [1, 2, 3, 4, 5]);

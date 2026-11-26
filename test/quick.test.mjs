@@ -2,7 +2,7 @@ import "./helpers/profile.mjs";
 // Camino barato: /estado y la despedida sin Claude; /teams y /hoy con un one-shot de sonnet.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { teamsQuickPrompt, estadoText, farewellText, costToday, runQuick, recordLocalTurn, quickPendingItem, QUICK_SCHEMA } from "../lib/quick.mjs";
+import { teamsQuickPrompt, estadoText, farewellText, costToday, conversationCost, runQuick, recordLocalTurn, quickPendingItem, QUICK_SCHEMA } from "../lib/quick.mjs";
 import { buildSyncArgs } from "../lib/claude.mjs";
 
 const NOW = new Date("2026-11-23T13:00:00Z"); // 10:00 en Argentina
@@ -52,6 +52,20 @@ test("costToday: suma el costo de los mensajes de hoy (fecha local); sin ninguno
   assert.equal(costToday(convs, NOW), 0.75);
   assert.equal(costToday([{ messages: [{ ts: "2026-11-23T12:10:00Z" }] }], NOW), null);
   assert.equal(costToday([], NOW), null);
+});
+
+test("conversationCost: US$ de toda la conversación y los tokens como detalle (entrada incluye cache)", () => {
+  const c = { messages: [
+    { role: "user", ts: "2026-11-22T12:00:00Z" },
+    { role: "assistant", ts: "2026-11-22T12:01:00Z", cost: 1.25, usage: { input: 10, cacheCreate: 2000, cacheRead: 30000, output: 500 } },
+    { role: "assistant", ts: "2026-11-23T12:01:00Z", cost: 0.5, usage: { input: 5, cacheCreate: 0, cacheRead: 40000, output: 250 } },
+    { role: "assistant", ts: "2026-11-23T12:05:00Z", status: "error" },
+    { role: "agent", ts: "2026-11-23T12:06:00Z", content: "x" },
+  ] };
+  assert.deepEqual(conversationCost(c), { usd: 1.75, inputTokens: 72015, outputTokens: 750 });
+  assert.deepEqual(conversationCost({ messages: [{ role: "user", ts: "2026-11-23T12:00:00Z" }] }), { usd: null, inputTokens: 0, outputTokens: 0 }, "sin costo: null, no inventa 0");
+  assert.deepEqual(conversationCost(null), { usd: null, inputTokens: 0, outputTokens: 0 });
+  assert.equal(costToday([c], NOW), 0.5, "costToday sigue igual");
 });
 
 test("runQuick: one-shot con buildSyncArgs, sonnet, sin herramientas, y limpia guiones largos", async () => {

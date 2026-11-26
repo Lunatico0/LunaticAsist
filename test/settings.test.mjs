@@ -56,3 +56,30 @@ test("widgetSound: prendido por defecto y se guarda como switch", async () => {
   assert.equal((await saveSettings({ widgetSound: true })).ok, true);
   assert.equal((await getSettings()).widgetSound, true);
 });
+
+test("coldPolicy: esperar por defecto; solo esperar o preguntar", async () => {
+  assert.equal((await getSettings()).coldPolicy, "esperar");
+  assert.equal((await saveSettings({ coldPolicy: "preguntar" })).ok, true);
+  assert.equal((await getSettings()).coldPolicy, "preguntar");
+  const bad = await saveSettings({ coldPolicy: "siempre" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.errors.join(" "), /conversación fría/);
+});
+
+test("usageAlertPct: 80 por defecto; entero de 50 a 100", async () => {
+  assert.equal((await getSettings()).usageAlertPct, 80);
+  assert.equal((await saveSettings({ usageAlertPct: 90 })).ok, true);
+  assert.equal((await getSettings()).usageAlertPct, 90);
+  for (const v of [49, 101, 85.5, "x"]) assert.equal((await saveSettings({ usageAlertPct: v })).ok, false, String(v));
+  assert.match((await saveSettings({ usageAlertPct: 10 })).errors.join(" "), /aviso de uso/);
+});
+
+test("dailyUsagePct: null (automático) por defecto; entero de 1 a 100 o vacío para volver a automático", async () => {
+  assert.equal((await getSettings()).dailyUsagePct, null);
+  assert.equal((await saveSettings({ dailyUsagePct: 25 })).ok, true);
+  assert.equal((await getSettings()).dailyUsagePct, 25);
+  assert.equal((await saveSettings({ dailyUsagePct: "" })).ok, true);
+  assert.equal((await getSettings()).dailyUsagePct, null);
+  for (const v of [0, 101, 2.5, "x"]) assert.equal((await saveSettings({ dailyUsagePct: v })).ok, false, String(v));
+  assert.match((await saveSettings({ dailyUsagePct: 0 })).errors.join(" "), /uso diario/);
+});

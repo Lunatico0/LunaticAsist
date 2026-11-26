@@ -7,39 +7,42 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   ROOT, readJson, writeJsonAtomic, getSettings, saveSettings, getState, updateState,
-  listConversations, getConversation, updateConversation, trashConversation, restoreConversation, purgeTrash, CHAT_DIR,
+  listConversations, allConversations, getConversation, updateConversation, trashConversation, restoreConversation, purgeTrash, CHAT_DIR, DATA_DIR,
 } from "./lib/store.mjs";
 import { MAX_ATTACH_BYTES, saveAttachment, resolveAttachment, collectAttachments, contentTypeFor, purgeOrphanAttachments } from "./lib/attachments.mjs";
 import { LiveChat, wakeAllowed, countWake, assistantName, liveDecision, applyWakeCost } from "./lib/livechat.mjs";
 import { extractSuggestions } from "./public/suggest.js";
 import { stripActionBlocks } from "./public/md.js";
 import { assistantStatus, isJobDue, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday } from "./lib/schedule.mjs";
-import { localDateKey, localTime, zonedParts } from "./lib/time.mjs";
+import { localDateKey, localTime, zonedParts, addDays } from "./lib/time.mjs";
 import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs";
 import { TranscriptScanner } from "./lib/transcripts.mjs";
 import { runSync, isSyncRunning, cancelAllSyncs } from "./lib/sync.mjs";
 import { sendChat, stopChat, chatBusy, chatBusyWith, newConversation, undoChatAction, appendAgentReply, setLiveRunner, roleLive, runSessionTurn, contextPrompt } from "./lib/chat.mjs";
-import { SessionTurnQueue, sessionTurnDecision, conversationWarm, clip } from "./lib/sessionturn.mjs";
+import { SessionTurnQueue, sessionTurnDecision, conversationWarm, warmMinutesLeft, coldTurnEstimate, clip } from "./lib/sessionturn.mjs";
 import { validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey } from "./lib/agentinbox.mjs";
 import { projectFromSessionName } from "./lib/transcripts.mjs";
-import { applyAction, readPersonal, readNotes, syncPlanTimes } from "./lib/actions-io.mjs";
-import { dueReminders } from "./lib/prep.mjs";
+import { applyAction, readPersonal, readNotes, syncPlanTimes, runSerialized, onSessionOpened } from "./lib/actions-io.mjs";
+import { EMPTY_QUEUE, normalizeQueueItem, addQueueItem, resolveQueueItem, discardQueueItem, reopenQueueItem, repliesWithoutItem, openItems, closeDay } from "./lib/queue.mjs";
+import { EMPTY_SESSIONS, applySessionEvent, listSessions } from "./lib/sessions.mjs";
+import { prepRemindersDue, snoozePrep, setMeetingPrep, meetingPrepState } from "./lib/prep.mjs";
+import { applyPlan, applyInbox, validateAction } from "./lib/actions.mjs";
 import { findOverlaps, toCalendarEvents } from "./lib/personal.mjs";
 import { NotificationWatcher } from "./lib/notifications.mjs";
 import { classifyImportance, isTruncated, quotaAllows, teamsRunningFrom } from "./lib/importance.mjs";
 import { diffCalendars } from "./lib/caldiff.mjs";
 import { runFullRead } from "./lib/fullread.mjs";
 import { UiaWatcher, logRaw } from "./lib/uiawatch.mjs";
-import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad } from "./lib/widget.mjs";
+import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad, usageAlert, queueNotice } from "./lib/widget.mjs";
 import { summaryFields, summaryOf } from "./lib/summary.mjs";
 import { routeMessage } from "./lib/router.mjs";
 import { launchTerminal } from "./lib/terminal.mjs";
-import { teamsQuickPrompt, runQuick, estadoText, farewellText, costToday, quickPendingItem, recordLocalTurn } from "./lib/quick.mjs";
+import { teamsQuickPrompt, runQuick, estadoText, farewellText, costToday, conversationCost, quickPendingItem, recordLocalTurn } from "./lib/quick.mjs";
 import { randomUUID } from "node:crypto";
 import { soundLevel, soundRepeat, applyMute } from "./lib/sound.mjs";
 import { execFile } from "node:child_process";
 import { resolveClaudeBin, onRateLimitEvent, isTestServer } from "./lib/claude.mjs";
-import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary } from "./lib/usage.mjs";
+import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageView, dailyUsageSnapshot, dailyUsageView, dailyBudgetPct } from "./lib/usage.mjs";
 import { showToast } from "./lib/notify.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 
@@ -67,6 +70,7 @@ const STATIC = {
   "/lg.css": ["lg.css", "text/css; charset=utf-8"],
   "/md.js": ["md.js", "text/javascript; charset=utf-8"],
   "/suggest.js": ["suggest.js", "text/javascript; charset=utf-8"],
+  "/hoy.js": ["hoy.js", "text/javascript; charset=utf-8"],
   "/icons.js": ["icons.js", "text/javascript; charset=utf-8"],
   "/icon.svg": ["icon.svg", "image/svg+xml"],
 };
@@ -117,6 +121,15 @@ function sameOrigin(req) {
   if (!o) return true;
   return o === URL_BASE || o === `http://localhost:${PORT}`;
 }
+
+const httpError = (status, message) => Object.assign(new Error(message), { status });
+/** Un tramo de la ruta decodificado; un % mal formado es un 400, no un 500. */
+function decodeParam(s) {
+  try { return decodeURIComponent(s); } catch { throw httpError(400, "La ruta tiene un % mal formado."); }
+}
+
+// Id corto para items nuevos del plan (mismo formato que lib/actions-io.mjs).
+const shortId = () => randomUUID().slice(0, 8);
 
 const pick = (o, keys) => Object.fromEntries(keys.filter((k) => o && k in o).map((k) => [k, o[k]]));
 
@@ -209,11 +222,18 @@ const sessionTurns = new SessionTurnQueue({
   run: (id) => runSessionFor(id),
   log: (m) => console.log(`${liveStamp()} ${m}`),
 });
-async function sessionDecision(convId) {
+// "Procesar ahora" de la cola: convId -> resolver que espera la ruta. Es una acción explícita del
+// usuario: corre como caliente, no la frena el tope de despertares ni cuenta en él. El resolver
+// recibe { ok: true } justo antes de arrancar el turno, o { ok: false, error } si no corre.
+// Cada entrada es { resolve, itemId }: si el turno falla, el ítem se reabre.
+const explicitTurns = new Map();
+async function sessionDecision(convId, { force = false } = {}) {
   const [settings, state, conv] = await Promise.all([getSettings(), getState(), getConversation(convId)]);
   const now = new Date();
-  const warm = conversationWarm({ now, liveHere: live.alive && live.convId === convId, messages: conv ? conv.messages : [] });
-  return { settings, d: AUTO ? sessionTurnDecision({ now, today: localDateKey(), settings, state, warm }) : { action: "inbox", reason: "server de test" } };
+  const warm = force || conversationWarm({ now, liveHere: live.alive && live.convId === convId, messages: conv ? conv.messages : [] });
+  const d = sessionTurnDecision({ now, today: localDateKey(), settings, state, warm });
+  // El server de test nunca corre claude; "ask" sí queda: solo arma un ítem de la cola.
+  return { settings, d: AUTO || d.action === "ask" ? d : { action: "inbox", reason: "server de test" } };
 }
 const replyNotice = (from, text) => ({ kind: "agent", title: `Respuesta de ${from}`, text: text.length > 240 ? text.slice(0, 240) + "…" : text, open: "#/chat" });
 /** Pasado el tope de despertares: UN aviso por día al widget. */
@@ -225,32 +245,61 @@ async function capNotice(settings) {
   console.log(`${liveStamp()} turno de sesión: tope de ${settings.autoWakeDailyMax} despertares; las respuestas quedan en el buzón`);
   notifyWidget({ kind: "agent", title: "Tope de despertares del día", text: `Llegué a los ${settings.autoWakeDailyMax} despertares de hoy: las respuestas de las sesiones quedan en el buzón y te las paso en tu próximo mensaje.`, open: "#/chat" });
 }
-/** Una respuesta nueva en el buzón: turno de sesión si corresponde; si no, aviso crudo como antes. */
-async function routeReply(item) {
+/**
+ * Una respuesta nueva en el buzón: turno de sesión si corresponde; si no, aviso crudo como antes.
+ * Si la respuesta armó un ítem de la cola (queued), o arma uno frío, el aviso es el del ítem, con sus botones.
+ * Una respuesta con su propio ítem (una pregunta) que llega fría no arma la fría: alcanza con su ítem.
+ */
+async function routeReply(item, queued = null) {
   const { settings, d } = await sessionDecision(item.convId);
-  if (d.action === "run") { sessionTurns.notify(item.convId); return; }
-  notifyWidget(replyNotice(item.from, item.text));
+  if (d.action === "run") { if (queued) notifyWidget(queueNotice(queued)); sessionTurns.notify(item.convId); return; }
+  const reply = { from: item.from, project: item.project || null, content: item.text };
+  const cold = d.action === "ask" ? await addColdItem(item.convId, [reply]).catch((e) => { console.error("cola:", e); return null; }) : null;
+  notifyWidget(cold || queued ? queueNotice(queued || cold) : replyNotice(item.from, item.text));
   if (d.action === "cap") await capNotice(settings);
 }
 /** Corre el turno de sesión de una conversación: resumen en el chat, costo, tope y aviso al widget. */
 async function runSessionFor(convId) {
-  const { settings, d } = await sessionDecision(convId);
-  if (d.action !== "run") {
+  const explicit = explicitTurns.get(convId) || null;
+  if (explicit) explicitTurns.delete(convId);
+  const tell = (out) => explicit.resolve(out);
+  const { settings, d } = await sessionDecision(convId, { force: Boolean(explicit) });
+  if (explicit) {
+    // "cap" es la última condición de sessionTurnDecision: con cap todo lo demás ya dio bien.
+    if (d.action !== "run" && d.action !== "cap") return tell({ ok: false, error: `No pude procesarla ahora (${d.reason || d.action}).` });
+    const conv = await getConversation(convId);
+    if (!conv || !conv.messages.some((m) => m.role === "agent" && !m.delivered)) return tell({ ok: false, empty: true, error: "No hay respuestas pendientes en esa conversación." });
+    if (chatBusy() || live.busy) return tell({ ok: false, error: "Hay una respuesta en curso: probá de nuevo en un rato." });
+    // Sin await entre el aviso y el arranque: nadie se mete en el medio.
+    tell({ ok: true });
+  } else if (d.action !== "run") {
     // Cambió entre que llegó y la ventana: queda para el próximo mensaje, con el aviso crudo.
     const conv = await getConversation(convId);
     const pending = conv ? conv.messages.filter((m) => m.role === "agent" && !m.delivered) : [];
-    if (pending.length) notifyWidget(replyNotice(pending.map((m) => m.from).join(", "), clip(pending.at(-1).content, 240)));
+    const cold = pending.length && d.action === "ask" ? await addColdItem(convId, pending).catch((e) => { console.error("cola:", e); return null; }) : null;
+    if (cold) notifyWidget(queueNotice(cold));
+    else if (pending.length) notifyWidget(replyNotice(pending.map((m) => m.from).join(", "), clip(pending.at(-1).content, 240)));
     if (d.action === "cap") await capNotice(settings);
     return;
   }
-  const r = await runSessionTurn({ convId, settings });
-  if (r.status === "busy") { sessionTurns.notify(convId); return; }
+  let r;
+  try { r = await runSessionTurn({ convId, settings }); } catch (e) { if (explicit) await reopenExplicit(explicit.itemId); throw e; }
+  // "Procesar ahora" que no llegó a procesar (turno con error u ocupado): el ítem vuelve a abrirse.
+  if (explicit && (r.status === "error" || r.status === "busy")) await reopenExplicit(explicit.itemId);
+  if (r.status === "busy") { if (!explicit) sessionTurns.notify(convId); return; }
   if (r.status === "empty") return;
   const today = localDateKey();
-  await updateState((s) => ({ ...s, liveWakes: countWake(s.liveWakes, today) }));
+  if (!explicit) await updateState((s) => ({ ...s, liveWakes: countWake(s.liveWakes, today) }));
   broadcast({ type: "chat-updated", convId, from: "agent" });
   notifyWidget(noticeFromWake(r.msg));
   console.log(`${liveStamp()} turno de sesión: ${r.count} respuesta(s) de ${r.msg.from} por ${r.live ? "el vivo" : "--resume"}, ${r.status}${typeof r.cost === "number" ? `, US$ ${r.cost.toFixed(3)}` : ""}${r.msg.error ? ` (${r.msg.error})` : ""}`);
+}
+/** Reabre el ítem de "Procesar ahora" cuando el turno falló; si ya no está resuelto, no hace nada. */
+async function reopenExplicit(itemId) {
+  await updateQueue((q) => {
+    const it = q.items.find((x) => x.id === itemId);
+    return it && it.status === "resolved" ? reopenQueueItem(q, itemId, new Date()) : null;
+  }).catch((e) => console.error("cola:", e));
 }
 async function ensureWidget() {
   if (NO_DESKTOP) return;
@@ -298,18 +347,22 @@ async function onNovedad(n) {
     }
     return;
   }
-  if (fx.fullRead) fullReadFor(item, settings).catch((e) => console.error("leer completo:", e));
+  if (fx.fullRead) fullReadFor(item, settings).then((r) => r.done).catch((e) => console.error("leer completo:", e));
 }
 
-/** Pide el mensaje completo UNA vez por notificación y con tope diario. */
-async function fullReadFor(item, settings) {
+/**
+ * Pide el mensaje completo UNA vez por notificación y con tope diario. manual (el botón de la
+ * novedad) vuelve a pedirlo aunque ya se haya intentado, con el mismo tope. Devuelve
+ * { status: "repetido" | "cupo" | "leyendo", done } con done la promesa de la lectura.
+ */
+async function fullReadFor(item, settings, { manual = false } = {}) {
   const st = await getState();
   const fr = st.fullReads || {};
-  if ((fr.ids || []).includes(item.id)) return;
+  if (!manual && (fr.ids || []).includes(item.id)) return { status: "repetido", done: Promise.resolve() };
   if (!quotaAllows(fr, new Date(), settings.fullReadDailyMax)) {
     await updateNovedades((doc) => { const x = doc.items.find((i) => i.id === item.id); if (x) x.full = { status: "cupo" }; return doc; });
     broadcast({ type: "novedad-update", id: item.id });
-    return;
+    return { status: "cupo", done: Promise.resolve() };
   }
   const today = localDateKey(new Date());
   await updateState((s) => {
@@ -318,12 +371,15 @@ async function fullReadFor(item, settings) {
   });
   await updateNovedades((doc) => { const x = doc.items.find((i) => i.id === item.id); if (x) x.full = { status: "leyendo" }; return doc; });
   broadcast({ type: "novedad-update", id: item.id });
-  const r = await runFullRead(item, { model: settings.syncModel || undefined });
-  const full = r.ok
-    ? { status: r.found && r.text ? "ok" : "no-encontrado", text: r.text || "", link: r.link || null, cost: r.cost ?? null, usage: r.usage || null, ms: r.ms }
-    : { status: "error", error: r.error, cost: r.cost ?? null, ms: r.ms };
-  await updateNovedades((doc) => { const x = doc.items.find((i) => i.id === item.id); if (x) x.full = full; return doc; });
-  broadcast({ type: "novedad-update", id: item.id });
+  const done = (async () => {
+    const r = await runFullRead(item, { model: settings.syncModel || undefined });
+    const full = r.ok
+      ? { status: r.found && r.text ? "ok" : "no-encontrado", text: r.text || "", link: r.link || null, cost: r.cost ?? null, usage: r.usage || null, ms: r.ms }
+      : { status: "error", error: r.error, cost: r.cost ?? null, ms: r.ms };
+    await updateNovedades((doc) => { const x = doc.items.find((i) => i.id === item.id); if (x) x.full = full; return doc; });
+    broadcast({ type: "novedad-update", id: item.id });
+  })();
+  return { status: "leyendo", done };
 }
 
 /** Después de un sync de calendario: lo que cambió, como novedades legibles. */
@@ -355,10 +411,24 @@ function checkTeams() {
 const scanner = new TranscriptScanner({ days: 7 });
 const jobLog = []; // últimos eventos de jobs, para la UI
 
+/** Opciones del uso del día para usageView y usageSummary: la base de hoy y el presupuesto de Ajustes. */
+const usageOpts = (state, settings) => ({ dailySnap: (state && state.usageDaily) || null, dailyBudgetPct: dailyBudgetPct(settings) });
+
+/** Costo de hoy de todas las conversaciones: { usd, inputTokens, outputTokens } (usd null si no hubo costo). */
+async function costTodayDetail(now) {
+  const today = localDateKey(now);
+  // Corre en cada /api/status: allConversations no relee ni parsea lo que no cambió.
+  const convs = await allConversations();
+  const messages = convs.flatMap((c) => (c.messages || []).filter((m) => m && m.ts && localDateKey(new Date(m.ts)) === today));
+  const { inputTokens, outputTokens } = conversationCost({ messages });
+  return { usd: costToday(convs, now), inputTokens, outputTokens };
+}
+
 async function statusPayload() {
   const now = new Date();
   const [settings, state] = await Promise.all([getSettings(), getState()]);
   const closing = state.closing || {};
+  const today = localDateKey(now);
   return {
     version: VERSION, now: now.toISOString(), today: localDateKey(now), startedAt: startedAt.toISOString(),
     settings, assistant: assistantStatus(now, settings, state),
@@ -368,6 +438,12 @@ async function statusPayload() {
     closing: { pending: closingDecision(now, settings, closing, state) === "pending", ...closing },
     workToday: state.workToday === localDateKey(now),
     chatBusy: chatBusy(), claudeBin: Boolean(resolveClaudeBin()), log: jobLog.slice(-20),
+    // Lo que muestra la UI nueva: el vivo (lo mismo que /api/agents), despertares, costo y uso de hoy.
+    live: { alive: live.alive, name: live.stats.name },
+    wakes: { today: state.liveWakes && state.liveWakes.date === today ? state.liveWakes.count : 0, max: settings.autoWakeDailyMax },
+    costToday: await costTodayDetail(now),
+    usage: dailyUsageView(state.usageDaily, state.usage, dailyBudgetPct(settings), now),
+    dataDir: DATA_DIR,
   };
 }
 
@@ -486,35 +562,54 @@ onRateLimitEvent((ev) => {
   const parsed = parseRateLimitEvent(ev);
   if (!parsed) return;
   (async () => {
-    let usage = null, alertKey = null;
+    const settings = await getSettings();
+    const now = new Date();
+    let usage = null, alertKey = null, st = null;
     await updateState((s) => {
-      usage = mergeUsage(s.usage, parsed, new Date());
-      alertKey = weeklyAlertKey(usage, s.usageWeeklyAlerted || null);
-      return { ...s, usage, ...(alertKey ? { usageWeeklyAlerted: alertKey } : {}) };
+      usage = mergeUsage(s.usage, parsed, now);
+      alertKey = weeklyAlertKey(usage, s.usageWeeklyAlerted || null, settings.usageAlertPct);
+      // La base del uso de hoy: el primer dato semanal del día local (lib/usage.mjs).
+      st = { ...s, usage, usageDaily: dailyUsageSnapshot(s.usageDaily, usage, now), ...(alertKey ? { usageWeeklyAlerted: alertKey } : {}) };
+      return st;
     });
-    broadcast({ type: "usage", usage, summary: usageSummary(usage) });
+    const opts = usageOpts(st, settings);
+    broadcast({ type: "usage", usage, view: usageView(usage, now, opts), summary: usageSummary(usage, now, opts) });
     if (alertKey) {
-      const pct = usage.windows.seven_day.pct;
-      const item = { id: `uso-semanal-${alertKey}`, source: "asistente", kind: "usage", title: "Uso semanal de Claude al ${pct} %", body: "Pasaste el 95 % del uso semanal. Para lo que no sea urgente conviene el proveedor alternativo (Ajustes, Proveedor).", at: new Date().toISOString(), important: true, reason: "uso", seen: false };
+      const { item, notice } = usageAlert({ key: alertKey, pct: usage.windows.seven_day.pct, alertPct: settings.usageAlertPct, now });
       await updateNovedades((doc) => { doc.items.unshift(item); return doc; });
       broadcast({ type: "novedad", item });
-      notifyWidget({ kind: "usage", title: "Uso semanal al " + pct + " %", text: item.body, open: "#/ajustes" });
+      notifyWidget(notice);
     }
   })().catch((e) => console.error("uso:", e));
 });
 
-/** Avisa la preparación antes de una reunión, una vez por item y horario. */
+/**
+ * Avisa la preparación antes de una reunión, una vez por item y horario. Un aviso pospuesto desde
+ * el widget ("Avisame en 10 min", state.prepSnoozed) vuelve cuando vence, si sigue vigente: solo
+ * la burbuja, la novedad ya existe.
+ */
 async function prepTick(now, settings) {
   if (!assistantStatus(now, settings, await getState()).on) return;
   const [plan, cal, st] = await Promise.all([readJson("plan.json"), readJson("calendar.json"), getState()]);
-  const due = dueReminders(plan, (cal && cal.events) || [], now, new Set(st.prepSent || []), settings.prepLeadMinutes);
-  if (!due.length) return;
-  await updateState((s) => ({ ...s, prepSent: [...(s.prepSent || []), ...due.map((d) => d.key)].slice(-200) }));
-  for (const d of due) {
+  const r = prepRemindersDue(plan, (cal && cal.events) || [], now, new Set(st.prepSent || []), st.prepSnoozed || [], settings.prepLeadMinutes);
+  const snoozeChanged = (st.prepSnoozed || []).length !== r.snoozes.length;
+  if (!r.due.length && !snoozeChanged) return;
+  const fresh = r.due.filter((d) => !d.snoozed);
+  // Salen los pospuestos que vencieron en este tick (key y hora); uno pospuesto de nuevo mientras tanto queda.
+  const ripe = (st.prepSnoozed || []).filter((x) => !r.snoozes.some((k) => k.key === x.key));
+  await updateState((s) => ({
+    ...s,
+    prepSent: [...(s.prepSent || []), ...fresh.map((d) => d.key)].slice(-200),
+    prepSnoozed: (s.prepSnoozed || []).filter((x) => !ripe.some((o) => o.key === x.key && o.until === x.until)),
+  }));
+  for (const d of r.due) {
     const item = { id: `prep-${d.key}`, source: "asistente", kind: "prep", title: `Preparación: ${d.meeting}`, body: d.text, at: now.toISOString(), important: true, reason: "preparación", seen: false };
-    await updateNovedades((doc) => { doc.items.unshift(item); return doc; });
-    broadcast({ type: "novedad", item });
-    notifyWidget(noticeFromNovedad(item));
+    if (!d.snoozed) {
+      await updateNovedades((doc) => { doc.items.unshift(item); return doc; });
+      broadcast({ type: "novedad", item });
+    }
+    // El id va en la burbuja para que el widget pueda posponerla (POST /api/widget/snooze).
+    notifyWidget({ ...noticeFromNovedad(item), id: item.id });
   }
 }
 
@@ -531,6 +626,98 @@ function updateInbox(fn) {
   inboxChain = run;
   return run;
 }
+// ---------- cola "Te necesitan" (data/queue.json) ----------
+// Las escrituras van en serie. fn devuelve la cola nueva, o null (o la misma) si no cambia.
+// Cada cambio guardado avisa por SSE { type: "queue" }. Lo que tire fn llega a quien llamó, sin guardar.
+let queueChain = Promise.resolve();
+const QUEUE_CLOSED_MAX = 300;
+function trimQueue(q) {
+  const closed = q.items.filter((i) => i.status === "resolved" || i.status === "discarded");
+  if (closed.length <= QUEUE_CLOSED_MAX) return q;
+  const drop = new Set(closed.slice(0, closed.length - QUEUE_CLOSED_MAX).map((i) => i.id));
+  return { ...q, items: q.items.filter((i) => !drop.has(i.id)) };
+}
+function updateQueue(fn) {
+  const run = queueChain.catch(() => {}).then(async () => {
+    const doc = (await readJson("queue.json")) || EMPTY_QUEUE;
+    const out = await fn(doc);
+    if (!out || out === doc) return doc;
+    await writeJsonAtomic("queue.json", trimQueue(out));
+    broadcast({ type: "queue" });
+    return out;
+  });
+  queueChain = run;
+  return run;
+}
+let queueSeq = 0;
+const newQueueId = () => `q-${Date.now()}-${queueSeq++}`;
+// Crea ítem: question, decision o teams, o cualquier respuesta con opciones. "info" sin opciones no.
+const QUEUE_REPLY_KINDS = ["question", "decision", "teams"];
+const needsQueueItem = (r) => QUEUE_REPLY_KINDS.includes(r.kind) || (Array.isArray(r.options) && r.options.length > 0);
+/** Ítem de la cola para una respuesta del buzón (ya guardada): lleva su conversación y su id. Devuelve el ítem, o null si era repetido. */
+async function addReplyItem(item) {
+  const now = new Date();
+  let added = null;
+  await updateQueue((q) => { const r = addQueueItem(q, { ...normalizeQueueItem(item, { id: newQueueId(), now }), convId: item.convId, replyId: item.id }, now); added = r.item; return r.queue; });
+  return added;
+}
+const usd2 = (n) => `US$ ${n.toFixed(2)}`;
+/**
+ * Respuesta con la conversación fría y coldPolicy "preguntar": ítem kind "cold" con el estimado
+ * (estimateUsd es el máximo del rango). Uno abierto por conversación. Sin opciones: el botón
+ * "Procesar ahora" es POST /api/queue/:id/process (la cola no admite acciones que corran un turno).
+ * pending: las respuestas a cubrir ({ from, project, content }). Solo cuentan las que no tienen su
+ * propio ítem abierto (una pregunta ya lo tiene): si no queda ninguna suelta, no hay fría.
+ */
+async function addColdItem(convId, pending) {
+  let added = null;
+  const est = coldTurnEstimate(await allConversations());
+  const basis = est.source === "datos" ? `según tus últimos ${est.samples} turnos en frío` : "rango medido";
+  const text = `Llegó con la conversación fría. Procesarla ahora cuesta entre ${usd2(est.minUsd)} y ${usd2(est.maxUsd)} (${basis}); si no, la leo con tu próximo mensaje.`;
+  const now = new Date();
+  await updateQueue((q) => {
+    const today = localDateKey(now);
+    const loose = repliesWithoutItem(q, convId, pending, today);
+    if (!loose.length) return null;
+    if (openItems(q, today).some((i) => i.kind === "cold" && i.convId === convId)) return null;
+    const reply = loose.at(-1);
+    const input = { from: reply.from || "otra sesión", project: reply.project || null, kind: "cold", title: `Respuesta de ${reply.from || "otra sesión"}`, detail: clip(reply.content, 600), text, estimateUsd: est.maxUsd };
+    const r = addQueueItem(q, { ...normalizeQueueItem(input, { id: newQueueId(), now }), convId }, now);
+    added = r.item;
+    return r.queue;
+  });
+  return added;
+}
+
+// ---------- registro de sesiones (data/sessions.json) ----------
+// Eventos en serie; guarda (y avisa por SSE { type: "sessions" }) solo si algo cambió. Un evento
+// inválido se loguea y se salta: el registro nunca frena lo que lo dispara.
+let sessionsChain = Promise.resolve();
+function recordSessions(events) {
+  if (!events.length) return Promise.resolve();
+  const run = sessionsChain.catch(() => {}).then(async () => {
+    const doc = (await readJson("sessions.json")) || EMPTY_SESSIONS;
+    let next = doc;
+    for (const e of events) { try { next = applySessionEvent(next, e); } catch (err) { console.error(`sesiones: ${err.message}`); } }
+    if (JSON.stringify(next) === JSON.stringify(doc)) return doc;
+    await writeJsonAtomic("sessions.json", next);
+    broadcast({ type: "sessions" });
+    return next;
+  });
+  sessionsChain = run;
+  return run;
+}
+// session.open (del chat o de POST /api/sessions/open) que salió bien: evento "open".
+onSessionOpened(({ name, dir, project, by }) => {
+  recordSessions([{ type: "open", name, cwd: dir, project, openedBy: by === "user" ? "usuario" : "asistente", at: new Date().toISOString() }]).catch((e) => console.error("sesiones:", e));
+});
+/** Nombres de las sesiones del asistente en el timeline (las de sus conversaciones) y a qué conversación va cada una. */
+function assistantSessions(tl, convs) {
+  const bySession = new Map(convs.map((c) => [c.claudeSessionId, c.id]));
+  const pairs = Object.entries((tl && tl.sessionNames) || {}).filter(([sid]) => bySession.has(sid));
+  return { names: new Set(pairs.map(([, n]) => n)), nameToConv: new Map(pairs.map(([sid, n]) => [n, bySession.get(sid)])) };
+}
+
 /** Conversación destino: la que hizo el pedido, si no la activa, si no la última. */
 async function resolveConv(preferred) {
   if (preferred && (await getConversation(preferred))) return preferred;
@@ -551,21 +738,27 @@ async function receiveReply(reply, source, preferredConv) {
     return doc;
   });
   if (dup) return { duplicate: true };
+  await recordSessions([{ type: "in", name: item.from, project: item.project, at: item.at, summary: item.title || null, text: item.text }]).catch((e) => console.error("sesiones:", e));
+  const queued = needsQueueItem(item) ? await addReplyItem(item).catch((e) => { console.error("cola:", e); return null; }) : null;
   await appendAgentReply(item.convId, item);
   broadcast({ type: "chat-updated", convId: item.convId, from: "agent" });
   broadcast({ type: "agent-reply", item });
-  await routeReply(item).catch((e) => { console.error("turno de sesión:", e); notifyWidget(replyNotice(item.from, item.text)); });
+  await routeReply(item, queued).catch((e) => { console.error("turno de sesión:", e); notifyWidget(replyNotice(item.from, item.text)); });
   return { duplicate: false, item };
 }
 /** Respaldo: respuestas a pedidos del asistente que cayeron en otra sesión (o en la suya, ya muerta). */
 async function importRepliesFromTranscripts() {
   const tl = await scanner.scan();
-  const convs = [];
-  for (const c of await listConversations()) { const full = await getConversation(c.id); if (full) convs.push(full); }
-  const bySession = new Map(convs.map((c) => [c.claudeSessionId, c.id]));
-  const assistantNames = new Set(Object.entries(tl.sessionNames || {}).filter(([sid]) => bySession.has(sid)).map(([, n]) => n));
+  const convs = await allConversations();
+  const { names: assistantNames, nameToConv } = assistantSessions(tl, convs);
   if (!assistantNames.size) return 0;
-  const nameToConv = new Map(Object.entries(tl.sessionNames || {}).filter(([sid]) => bySession.has(sid)).map(([sid, n]) => [n, bySession.get(sid)]));
+  // Registro: lo que entra al asistente es "in"; lo que el asistente le pide a una sesión, "out".
+  const events = [];
+  for (const msg of tl.messages) {
+    if (assistantNames.has(msg.to) && !assistantNames.has(msg.from)) events.push({ type: "in", name: msg.from, project: msg.fromProject, at: msg.ts, summary: msg.summary, text: msg.body });
+    else if (assistantNames.has(msg.from) && msg.to && !assistantNames.has(msg.to)) events.push({ type: "out", name: msg.to, project: msg.toProject, at: msg.ts });
+  }
+  await recordSessions(events).catch((e) => console.error("sesiones:", e));
   const doc = (await readJson("agent-inbox.json")) || { version: 1, items: [] };
   let n = 0;
   for (const r of importRepliesFromTimeline(tl.messages, assistantNames, doc.items)) {
@@ -576,6 +769,126 @@ async function importRepliesFromTranscripts() {
   return n;
 }
 let importTicks = 0;
+
+// ---------- cierre del día ----------
+const TEAMS_OPEN = ["pendiente", "decidido"]; // inbox de Teams sin responder
+const todayPlanOpen = (plan, today) => ((plan && plan.days && plan.days[today]) || []).filter((i) => !i.done);
+const inboxOpen = (inbox) => ((inbox && inbox.items) || []).filter((i) => TEAMS_OPEN.includes(i.status));
+const isToday = (iso, today) => Boolean(iso) && Number.isFinite(Date.parse(iso)) && localDateKey(new Date(iso)) === today;
+
+/**
+ * Resumen para el cierre: lo que hicieron las sesiones hoy (mensajes entrantes del buzón y de los
+ * transcripts, por sesión), los pendientes (cola abierta, plan de hoy sin hacer, inbox de Teams sin
+ * responder), el costo y los despertares de hoy y las notas abiertas.
+ */
+async function closingSummary(now = new Date()) {
+  const today = localDateKey(now);
+  const [queue, plan, inbox, agentInbox, index, notes, settings, state, convs] = await Promise.all([
+    readJson("queue.json"), readJson("plan.json"), readJson("inbox.json"), readJson("agent-inbox.json"), readJson("sessions.json"),
+    readNotes(), getSettings(), getState(), allConversations(),
+  ]);
+  const groups = new Map();
+  const seen = new Set();
+  const push = (from, project, m) => {
+    const key = replyKey(from, m.text);
+    if (!from || seen.has(key)) return;
+    seen.add(key);
+    const k = String(from).trim().toLowerCase();
+    if (!groups.has(k)) groups.set(k, { name: from, project: project || null, messages: [] });
+    groups.get(k).messages.push(m);
+  };
+  for (const it of (agentInbox && agentInbox.items) || []) {
+    if (isToday(it.at, today)) push(it.from, it.project, { at: it.at, text: clip(it.text, 2000), summary: it.title || null, source: "inbox" });
+  }
+  try {
+    const tl = await scanner.scan();
+    const { names } = assistantSessions(tl, convs);
+    for (const msg of tl.messages) {
+      if (names.has(msg.to) && !names.has(msg.from) && isToday(msg.ts, today)) push(msg.from, msg.fromProject, { at: msg.ts, text: clip(msg.body, 2000), summary: msg.summary || null, source: "transcript" });
+    }
+  } catch (e) {
+    console.error("cierre: no pude leer los transcripts:", e.message || e);
+  }
+  const reg = (index && index.sessions) || {};
+  const sessions = [...groups.entries()].map(([k, g]) => {
+    g.messages.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    const last = g.messages.at(-1);
+    return { ...g, project: (reg[k] && reg[k].project) || g.project, summary: (reg[k] && reg[k].lastSummary) || last.summary || clip(last.text, 200) };
+  }).sort((a, b) => Date.parse(b.messages.at(-1).at) - Date.parse(a.messages.at(-1).at));
+  return {
+    date: today,
+    sessions,
+    pending: { queue: openItems(queue, today), plan: todayPlanOpen(plan, today), inbox: inboxOpen(inbox) },
+    costToday: costToday(convs, now),
+    wakes: { count: state.liveWakes && state.liveWakes.date === today ? state.liveWakes.count : 0, max: settings.autoWakeDailyMax },
+    notes: ((notes && notes.notes) || []).filter((n) => !n.doneAt),
+  };
+}
+
+/**
+ * Decisiones del cierre { id: "move" | "discard" } para la cola, el plan de hoy y el inbox de Teams.
+ * Valida todo antes de tocar nada (la cola exige una decisión por cada abierto). Cola: closeDay
+ * (teams que pasa a mañana: plan.add). Plan: plan.move a mañana o plan.remove. Inbox: el que pasa
+ * a mañana es un plan.add de mañana y queda respondido; el descartado, descartado.
+ * Antes de escribir, ensaya todo en memoria: si el plan o el inbox no quedarían válidos, 409 y no
+ * toca nada (si no, un reintento duplicaría los plan.add que ya se habían guardado).
+ */
+async function applyClosingDecisions(decisions, now = new Date()) {
+  if (!decisions || typeof decisions !== "object" || Array.isArray(decisions)) throw httpError(400, "decisions tiene que ser un objeto { id: move | discard }.");
+  const today = localDateKey(now), tomorrow = addDays(today, 1);
+  const [queue, plan, inbox] = await Promise.all([readJson("queue.json"), readJson("plan.json"), readJson("inbox.json")]);
+  const queueIds = new Set(openItems(queue, today).map((i) => i.id));
+  const planIds = new Set(todayPlanOpen(plan, today).map((i) => i.id));
+  const inboxById = new Map(inboxOpen(inbox).map((i) => [i.id, i]));
+  const errors = [], queueDec = {}, actions = [];
+  for (const [id, d] of Object.entries(decisions)) {
+    if (d !== "move" && d !== "discard") { errors.push(`Decisión inválida para ${id}: ${d} (va move o discard).`); continue; }
+    const hits = [queueIds.has(id), planIds.has(id), inboxById.has(id)].filter(Boolean).length;
+    if (!hits) { errors.push(`No hay un pendiente ${id}.`); continue; }
+    if (hits > 1) { errors.push(`El id ${id} está en más de una lista.`); continue; }
+    if (queueIds.has(id)) queueDec[id] = d;
+    else if (planIds.has(id)) actions.push(d === "move" ? { type: "plan.move", date: today, id, toDate: tomorrow } : { type: "plan.remove", date: today, id });
+    else {
+      const it = inboxById.get(id);
+      if (d === "move") actions.push({ type: "plan.add", date: tomorrow, text: clip(`Responder a ${it.from}: ${it.text}`, 200) });
+      actions.push({ type: "inbox.setStatus", id, status: d === "move" ? "respondido" : "descartado" });
+    }
+  }
+  if (errors.length) throw httpError(400, errors.join(" "));
+  let closed;
+  try { closed = closeDay(queue, queueDec, tomorrow, now); } catch (e) { throw httpError(400, e.message); }
+  const all = [...actions, ...closed.planActions];
+  rehearseClosing(all, plan, inbox);
+  for (const a of all) {
+    const r = await applyAction(a, { by: "user" });
+    if (!r.ok) throw httpError(500, `No pude aplicar ${a.type}: ${r.error}`);
+  }
+  // Se escribe en serie sobre la cola guardada: solo cambian los ítems decididos que siguen abiertos.
+  const decided = new Map(closed.queue.items.filter((i) => i.id in queueDec).map((i) => [i.id, i]));
+  if (decided.size) {
+    await updateQueue((q) => {
+      const open = new Set(openItems(q, today).map((i) => i.id));
+      return { ...q, items: q.items.map((i) => (decided.has(i.id) && open.has(i.id) ? decided.get(i.id) : i)) };
+    });
+  }
+  broadcast({ type: "data-changed" });
+}
+
+/** Aplica las acciones del cierre sobre copias del plan y el inbox y valida el resultado. Tira 409 si algo no cierra. */
+function rehearseClosing(actions, plan, inbox) {
+  let planDoc = plan || { version: 1, days: {} }, inboxDoc = inbox || { version: 1, items: [] };
+  try {
+    actions.forEach((raw, n) => {
+      const v = validateAction(raw);
+      if (!v.ok) throw new Error(v.errors.join(" "));
+      if (v.action.type === "inbox.setStatus") inboxDoc = applyInbox(inboxDoc, v.action).doc;
+      else planDoc = applyPlan(planDoc, v.action, { newId: `p-ensayo-${n}` }).doc;
+    });
+  } catch (e) { throw httpError(409, `No pude cerrar, no cambié nada: ${e.message}`); }
+  const vp = validatePlan(planDoc), vi = validateInbox(inboxDoc);
+  if (!vp.ok) throw httpError(409, `No pude cerrar, no cambié nada: el plan no quedaría válido (${vp.errors.join("; ")}).`);
+  if (!vi.ok) throw httpError(409, `No pude cerrar, no cambié nada: el inbox no quedaría válido (${vi.errors.join("; ")}).`);
+}
 
 async function shutdown(reason) {
   shuttingDown = true;
@@ -613,7 +926,11 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" });
       return res.end(await readFile(path.join(ROOT, "lib", "usage.mjs")));
     }
-    if (m === "GET" && pathname === "/api/usage") return json(res, 200, { usage: (await getState()).usage || null });
+    if (m === "GET" && pathname === "/api/usage") {
+      const [st, settings] = await Promise.all([getState(), getSettings()]);
+      const now = new Date(), opts = usageOpts(st, settings);
+      return json(res, 200, { usage: st.usage || null, view: usageView(st.usage, now, opts), summary: usageSummary(st.usage, now, opts) });
+    }
     if (m === "GET" && pathname === "/lib/notes.mjs") {
       res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "Cache-Control": "no-cache" });
       return res.end(await readFile(path.join(ROOT, "lib", "notes.mjs")));
@@ -648,39 +965,80 @@ const server = http.createServer(async (req, res) => {
     if (m === "GET" && pathname === "/api/plan") return json(res, 200, (await readJson("plan.json")) || { version: 1, days: {} });
     if (m === "PATCH" && pathname === "/api/plan/item") {
       const { date, id, done, leadMin } = await readBody(req);
-      const plan = (await readJson("plan.json")) || { version: 1, days: {} };
-      const it = (plan.days[date] || []).find((x) => x.id === id);
-      if (!it) return json(res, 404, { error: "No existe ese item del plan." });
-      if (done !== undefined) it.done = Boolean(done);
-      if (leadMin !== undefined) it.leadMin = leadMin === null ? null : Number(leadMin);
-      const v = validatePlan(plan);
-      if (!v.ok) return json(res, 400, { error: v.errors.join("; ") });
-      await writeJsonAtomic("plan.json", plan);
-      if (leadMin !== undefined) await syncPlanTimes();
-      return json(res, 200, { ok: true, item: it });
+      // Leer y guardar plan.json en la cadena de las acciones (lib/actions-io.mjs): no se pisa con el chat.
+      const [status, out] = await runSerialized(async () => {
+        const plan = (await readJson("plan.json")) || { version: 1, days: {} };
+        const it = (plan.days[date] || []).find((x) => x.id === id);
+        if (!it) return [404, { error: "No existe ese item del plan." }];
+        if (done !== undefined) it.done = Boolean(done);
+        if (leadMin !== undefined) it.leadMin = leadMin === null ? null : Number(leadMin);
+        const v = validatePlan(plan);
+        if (!v.ok) return [400, { error: v.errors.join("; ") }];
+        await writeJsonAtomic("plan.json", plan);
+        return [200, { ok: true, item: it }];
+      });
+      if (status === 200 && leadMin !== undefined) await syncPlanTimes();
+      return json(res, status, out);
     }
 
     // ----- notas de mejora (las cambia el asistente con note.*; la UI solo las lee) -----
     if (m === "GET" && pathname === "/api/notes") return json(res, 200, await readNotes());
 
     // ----- calendario e inbox -----
-    if (m === "GET" && pathname === "/api/calendar") return json(res, 200, (await readJson("calendar.json")) || { version: 1, events: [] });
+    if (m === "GET" && pathname === "/api/calendar") {
+      const [cal, plan, settings] = await Promise.all([readJson("calendar.json"), readJson("plan.json"), getSettings()]);
+      const doc = cal || { version: 1, events: [] };
+      const events = doc.events || [];
+      // Cada reunión trae su preparación (si hay un item del plan ligado, con su anticipación).
+      return json(res, 200, { ...doc, events: events.map((e) => ({ ...e, prep: meetingPrepState(plan, e, settings.prepLeadMinutes, events) })) });
+    }
+    // Preparación por reunión desde el Calendario: prende, ajusta o apaga el item del plan ligado.
+    const cpm = /^\/api\/calendar\/([^/]+)\/prep$/.exec(pathname);
+    if (cpm && m === "POST") {
+      const evId = decodeParam(cpm[1]);
+      const body = await readBody(req);
+      // Leer y guardar plan.json en la cadena de las acciones (lib/actions-io.mjs): no se pisa con el chat.
+      const [status, out] = await runSerialized(async () => {
+        const [cal, plan, settings] = await Promise.all([readJson("calendar.json"), readJson("plan.json"), getSettings()]);
+        const events = (cal && cal.events) || [];
+        const ev = events.find((e) => e.id === evId);
+        if (!ev) return [404, { error: "No existe esa reunión." }];
+        let r;
+        try {
+          r = setMeetingPrep(plan, ev, pick(body, ["enabled", "leadMin", "text"]), { defaultLead: settings.prepLeadMinutes, now: new Date(), events, newId: `p-${shortId()}`, applyPlan });
+        } catch (e) {
+          return [400, { error: e.message }];
+        }
+        if (r.changed) {
+          const v = validatePlan(r.plan);
+          if (!v.ok) return [400, { error: v.errors.join("; ") }];
+          await writeJsonAtomic("plan.json", r.plan);
+          broadcast({ type: "data-changed" });
+        }
+        return [200, { ok: true, prep: meetingPrepState(r.plan, ev, settings.prepLeadMinutes, events), reason: r.reason || null }];
+      });
+      return json(res, status, out);
+    }
     if (m === "GET" && pathname === "/api/inbox") return json(res, 200, (await readJson("inbox.json")) || { version: 1, items: [] });
     if (m === "PATCH" && pathname.startsWith("/api/inbox/")) {
-      const id = decodeURIComponent(pathname.slice("/api/inbox/".length));
+      const id = decodeParam(pathname.slice("/api/inbox/".length));
       const body = await readBody(req);
-      const inbox = (await readJson("inbox.json")) || { version: 1, items: [] };
-      const it = inbox.items.find((x) => x.id === id);
-      if (!it) return json(res, 404, { error: "No existe ese item." });
-      if ("status" in body) {
-        if (!INBOX_STATUSES.includes(body.status)) return json(res, 400, { error: "Estado inválido." });
-        it.status = body.status;
-      }
-      if ("draft" in body) it.draft = String(body.draft || "");
-      const v = validateInbox(inbox);
-      if (!v.ok) return json(res, 400, { error: v.errors.join("; ") });
-      await writeJsonAtomic("inbox.json", inbox);
-      return json(res, 200, { ok: true, item: it });
+      // En la cadena de las acciones: inbox.setStatus del chat y del cierre escribe el mismo archivo.
+      const [status, out] = await runSerialized(async () => {
+        const inbox = (await readJson("inbox.json")) || { version: 1, items: [] };
+        const it = inbox.items.find((x) => x.id === id);
+        if (!it) return [404, { error: "No existe ese item." }];
+        if ("status" in body) {
+          if (!INBOX_STATUSES.includes(body.status)) return [400, { error: "Estado inválido." }];
+          it.status = body.status;
+        }
+        if ("draft" in body) it.draft = String(body.draft || "");
+        const v = validateInbox(inbox);
+        if (!v.ok) return [400, { error: v.errors.join("; ") }];
+        await writeJsonAtomic("inbox.json", inbox);
+        return [200, { ok: true, item: it }];
+      });
+      return json(res, status, out);
     }
 
     // ----- syncs -----
@@ -723,13 +1081,36 @@ const server = http.createServer(async (req, res) => {
       broadcast({ type: "novedades-seen" });
       return json(res, 200, { ok: true });
     }
+    // Una novedad sola: marcarla vista, o pedir su mensaje completo a mano (con el tope diario).
+    const nvm = /^\/api\/novedades\/([^/]+)\/(seen|full)$/.exec(pathname);
+    if (nvm && m === "POST") {
+      const id = decodeParam(nvm[1]);
+      if (nvm[2] === "seen") {
+        let found = false;
+        await updateNovedades((doc) => { const x = doc.items.find((i) => i.id === id); if (x) { found = true; x.seen = true; } return doc; });
+        if (!found) return json(res, 404, { error: "No existe esa novedad." });
+        broadcast({ type: "novedad-update", id });
+        return json(res, 200, { ok: true });
+      }
+      const doc = (await readJson("novedades.json")) || { items: [] };
+      const item = doc.items.find((i) => i.id === id);
+      if (!item) return json(res, 404, { error: "No existe esa novedad." });
+      if (item.source !== "teams" && item.source !== "outlook") return json(res, 400, { error: "Solo se lee completo un mensaje de Teams u Outlook." });
+      if (item.full && item.full.status === "leyendo") return json(res, 409, { error: "Ya lo estoy leyendo." });
+      if (item.full && item.full.status === "ok") return json(res, 200, { ok: true, status: "ok" });
+      const r = await fullReadFor(item, await getSettings(), { manual: true });
+      r.done.catch((e) => console.error("leer completo:", e));
+      if (r.status === "cupo") return json(res, 429, { error: "Llegué al tope de lecturas completas de hoy.", status: "cupo" });
+      return json(res, 202, { ok: true, status: r.status });
+    }
 
     // ----- widget de escritorio -----
     if (m === "GET" && pathname === "/api/widget/state") {
       const st = await getState();
       let convId = st.activeConv && (await getConversation(st.activeConv)) ? st.activeConv : null;
       if (!convId) { const list = await listConversations(); convId = list.length ? list[0].id : (await newConversation()).id; }
-      return json(res, 200, { convId, position: (await readJson("widget.json")) || null, process: widget.stats, usageSummary: usageSummary((await getState()).usage) });
+      const [st2, settings] = await Promise.all([getState(), getSettings()]);
+      return json(res, 200, { convId, position: (await readJson("widget.json")) || null, process: widget.stats, usageSummary: usageSummary(st2.usage, new Date(), usageOpts(st2, settings)) });
     }
     if (m === "POST" && pathname === "/api/widget/position") {
       const { x, y } = await readBody(req);
@@ -749,6 +1130,17 @@ const server = http.createServer(async (req, res) => {
       if (!Number.isInteger(minutes) || minutes < 0 || minutes > 1440) return json(res, 400, { error: "minutes tiene que ser un entero de 0 a 1440." });
       const st = await updateState((s) => applyMute(s, minutes, new Date()));
       return json(res, 200, { ok: true, mutedUntil: st.soundMutedUntil || null });
+    }
+    // "Avisame en 10 min" de la burbuja de preparación: el aviso vuelve cuando vence (lo manda prepTick).
+    if (m === "POST" && pathname === "/api/widget/snooze") {
+      const { id, minutes = 10 } = await readBody(req);
+      const key = typeof id === "string" && id.startsWith("prep-") ? id.slice("prep-".length) : "";
+      if (!Number.isInteger(minutes) || minutes < 1 || minutes > 1440) return json(res, 400, { error: "minutes tiene que ser un entero de 1 a 1440." });
+      const st = await getState();
+      if (!key || !(st.prepSent || []).includes(key)) return json(res, 404, { error: "No existe ese aviso de preparación." });
+      const next = await updateState((s) => ({ ...s, prepSnoozed: snoozePrep(s.prepSnoozed, key, minutes, new Date()) }));
+      const sn = next.prepSnoozed.find((x) => x.key === key);
+      return json(res, 200, { ok: true, until: sn.until });
     }
     if (m === "POST" && pathname === "/api/widget/test") {
       const body = await readBody(req);
@@ -809,10 +1201,70 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, workToday, assistant });
     }
 
+    // ----- cola "Te necesitan": los botones corren acciones locales o devuelven una de UI; nada vuelve a la sesión -----
+    if (m === "GET" && pathname === "/api/queue") return json(res, 200, { items: openItems(await readJson("queue.json"), localDateKey()) });
+    const qm = /^\/api\/queue\/([A-Za-z0-9_-]+)\/(resolve|discard|process)$/.exec(pathname);
+    if (qm && m === "POST") {
+      const [, id, op] = qm;
+      const body = await readBody(req);
+      const now = new Date();
+      if (op === "process") return processColdItem(res, id, now);
+      let effect = null, applied = null;
+      try {
+        await updateQueue(async (q) => {
+          if (op === "discard") return discardQueueItem(q, id, now);
+          const r = resolveQueueItem(q, id, body.option === undefined ? null : body.option, now);
+          effect = r.effect;
+          // Acción local: se aplica antes de guardar; si falla, la cola no cambia.
+          if (effect && effect.kind === "local") {
+            applied = await applyAction(effect.action, { by: "user", startSync: (k, why) => startSync(k, why).catch(() => {}) });
+            if (!applied.ok) throw httpError(400, applied.error);
+          }
+          return r.queue;
+        });
+      } catch (e) {
+        return json(res, e.status || (/No existe/.test(e.message) ? 404 : 400), { error: e.message });
+      }
+      if (applied) { broadcast({ type: "data-changed" }); if (touchesNotes([applied])) broadcast({ type: "notes" }); }
+      if (op !== "resolve") return json(res, 200, { ok: true });
+      return json(res, 200, { ok: true, effect: effect && applied ? { ...effect, summary: applied.summary } : effect });
+    }
+
+    // ----- registro de sesiones -----
+    if (m === "GET" && pathname === "/api/sessions") {
+      const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
+      return json(res, 200, { sessions: listSessions(index, queue, new Date()) });
+    }
+    if (m === "POST" && pathname === "/api/sessions/open") {
+      const { project, text } = await readBody(req);
+      if (!String(project || "").trim() || !String(text || "").trim()) return json(res, 400, { error: "Faltan project y text." });
+      const st = await getState();
+      const convId = st.activeConv && (await getConversation(st.activeConv)) ? st.activeConv : null;
+      const r = await applyAction({ type: "session.open", project: String(project).trim(), prompt: String(text) }, { by: "user", convId });
+      if (!r.ok) return json(res, 400, { error: r.error });
+      return json(res, 200, { ok: true, summary: r.summary, session: r.session || null });
+    }
+    // "Pedile a <sesión>": no le escribe a la sesión; deja el pedido en la conversación activa, como un mensaje del chat.
+    const sam = /^\/api\/sessions\/([^/]+)\/ask$/.exec(pathname);
+    if (sam && m === "POST") {
+      const name = decodeParam(sam[1]).trim();
+      const { text } = await readBody(req);
+      if (!name || name.length > 100) return json(res, 400, { error: "Nombre de sesión inválido." });
+      if (!String(text || "").trim()) return json(res, 400, { error: "Mensaje vacío." });
+      // Sin conversación activa: la más reciente, y si no hay ninguna, una nueva.
+      const convId = await resolveConv(null);
+      return chatSend(res, convId, { text: `Pedile a ${name}: ${String(text).trim()}`, from: "app" });
+    }
+
     // ----- cierre -----
+    if (m === "GET" && pathname === "/api/closing/summary") return json(res, 200, await closingSummary(new Date()));
     if (m === "POST" && pathname === "/api/closing") {
-      const { answer } = await readBody(req);
+      const { answer, decisions } = await readBody(req);
       if (!["snooze", "late", "close", "reopen"].includes(answer)) return json(res, 400, { error: "Respuesta inválida." });
+      // "Cerrar" con decisiones: se aplican antes del shutdown. Si algo falla, no se cierra.
+      if (answer === "close" && decisions !== undefined) {
+        try { await applyClosingDecisions(decisions, new Date()); } catch (e) { return json(res, e.status || 400, { error: e.message }); }
+      }
       const st = await updateState((s) => ({ ...s, closing: applyClosingAnswer(s.closing || {}, answer, new Date()) }));
       broadcast({ type: "closing-answer", answer });
       json(res, 200, { ok: true, closing: st.closing });
@@ -829,7 +1281,18 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ----- chat -----
-    if (m === "GET" && pathname === "/api/chat") return json(res, 200, { conversations: await listConversations(), busy: chatBusy() });
+    if (m === "GET" && pathname === "/api/chat") {
+      // Cada conversación trae su costo y los minutos que le quedan caliente (null: el vivo está en ella).
+      const now = new Date();
+      // listConversations y allConversations salen de la misma cache: no se relee ninguna que no cambió.
+      const byId = new Map((await allConversations()).map((c) => [c.id, c]));
+      const conversations = (await listConversations()).map((c) => {
+        const conv = byId.get(c.id) || null;
+        const messages = conv ? conv.messages : [];
+        return { ...c, cost: conversationCost(conv), warmMin: warmMinutesLeft({ now, liveHere: live.alive && live.convId === c.id, messages }) };
+      });
+      return json(res, 200, { conversations, busy: chatBusy() });
+    }
     if (m === "POST" && pathname === "/api/chat/new") return json(res, 200, await newConversation());
     if (m === "POST" && pathname === "/api/chat/stop") return json(res, 200, { stopped: stopChat() });
     const cm = /^\/api\/chat\/([a-z0-9-]+)(\/send)?$/i.exec(pathname);
@@ -872,38 +1335,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "Content-Type": contentTypeFor(p), "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=31536000, immutable" });
       return res.end(await readFile(p));
     }
-    if (cm && m === "POST" && cm[2]) {
-      const { text, provider, from, attachments } = await readBody(req);
-      await updateState((s2) => ({ ...s2, activeConv: cm[1] }));
-      const att = await collectAttachments(ATTACH_DIR, cm[1], attachments);
-      if (!att.ok) return json(res, 400, { error: att.error });
-      if ((!text || !String(text).trim()) && !att.items.length) return json(res, 400, { error: "Mensaje vacío." });
-      // Las respuestas de sesiones se resumen antes que el mensaje del usuario: se espera el turno
-      // de sesión en curso y se corre ya el pendiente de esta conversación. Mientras, no arranca otro.
-      const release = sessionTurns.hold();
-      try {
-        await sessionTurns.settle(cm[1]);
-        if (chatBusy()) return json(res, 409, { error: "Ya hay una respuesta en curso." });
-        // Sin adjuntos, el router decide si va al vivo o se contesta acá (lib/router.mjs).
-        const route = att.items.length ? { kind: "chat" } : routeMessage(text);
-        if (route.kind === "chat") await ensureLive(cm[1]).catch(() => {});
-        res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive" });
-        const send = (ev) => { try { res.write(`data: ${JSON.stringify(ev)}\n\n`); } catch { /* el navegador se fue */ } };
-        try {
-          const msg = route.kind === "chat"
-            ? await sendChat({ convId: cm[1], text: String(text || ""), attachments: att.items, provider, settings: await getSettings(), send, startSync: (k, r) => startSync(k, r).catch(() => {}) })
-            : await localTurn(route, { convId: cm[1], text: String(text || "").trim(), send });
-          if (from !== "widget") notifyWidget(noticeFromChat(msg));
-          broadcast({ type: "chat-updated", convId: cm[1], from: from || "app" });
-          if (touchesNotes(msg.actions)) broadcast({ type: "notes" });
-        } catch (e) {
-          send({ type: "error", error: String(e.message || e) });
-        }
-        return res.end();
-      } finally {
-        release();
-      }
-    }
+    if (cm && m === "POST" && cm[2]) return chatSend(res, cm[1], await readBody(req));
 
     return json(res, 404, { error: "No existe esa ruta." });
   } catch (err) {
@@ -912,6 +1344,82 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+/**
+ * "Procesar ahora" de una fría: corre el turno de sesión ya, sin mirar ni sumar el tope de
+ * despertares. El ítem se resuelve recién cuando el turno arrancó; si no puede correr, queda
+ * abierto y la respuesta (409) dice por qué.
+ */
+async function processColdItem(res, id, now) {
+  const q0 = (await readJson("queue.json")) || EMPTY_QUEUE;
+  try { resolveQueueItem(q0, id, null, now); } catch (e) { return json(res, /No existe/.test(e.message) ? 404 : 400, { error: e.message }); }
+  const it = q0.items.find((x) => x.id === id);
+  if (it.kind !== "cold") return json(res, 400, { error: "Procesar ahora es solo para una respuesta fría." });
+  if (!it.convId) return json(res, 400, { error: "Ese ítem no tiene conversación." });
+  if (explicitTurns.has(it.convId)) return json(res, 409, { error: "Ya la estoy procesando." });
+  const started = new Promise((resolve) => explicitTurns.set(it.convId, { resolve, itemId: id }));
+  sessionTurns.notify(it.convId);
+  // settle la corre ya (después del turno en curso, si hay). Si por algo no la tomó, el pedido no queda colgado.
+  sessionTurns.settle(it.convId)
+    .catch((e) => console.error("turno de sesión:", e))
+    .finally(() => { const r = explicitTurns.get(it.convId); if (r) { explicitTurns.delete(it.convId); r.resolve({ ok: false, error: "El turno no arrancó." }); } });
+  const out = await started;
+  // Sin respuestas pendientes no hay nada que procesar: el ítem quedó viejo y se cierra.
+  if (!out.ok && !out.empty) return json(res, 409, { error: out.error });
+  const label = out.empty ? "Ya no había respuestas pendientes" : "Procesar ahora";
+  await updateQueue((q) => {
+    const r = resolveQueueItem(q, id, null, new Date());
+    return { ...r.queue, items: r.queue.items.map((x) => (x.id === id ? { ...x, resolution: { option: null, label } } : x)) };
+  }).catch((e) => console.error("cola:", e.message || e));
+  return json(res, 200, out.empty ? { ok: true, empty: true } : { ok: true });
+}
+
+/** Las frías abiertas de una conversación se cierran cuando el usuario le escribe: su turno lee esas respuestas. */
+function resolveColdFor(convId, now = new Date()) {
+  return updateQueue((q) => {
+    const ids = new Set(openItems(q, localDateKey(now)).filter((i) => i.kind === "cold" && i.convId === convId).map((i) => i.id));
+    if (!ids.size) return null;
+    let next = q;
+    for (const id of ids) next = resolveQueueItem(next, id, null, now).queue;
+    return { ...next, items: next.items.map((x) => (ids.has(x.id) ? { ...x, resolution: { option: null, label: "Procesada con tu mensaje" } } : x)) };
+  });
+}
+
+/** Mensaje del usuario al chat con streaming SSE. Lo usan el chat y "Pedile a <sesión>" (POST /api/sessions/:name/ask). */
+async function chatSend(res, convId, { text, provider, from, attachments } = {}) {
+  const cm = [null, convId];
+  await updateState((s2) => ({ ...s2, activeConv: cm[1] }));
+  const att = await collectAttachments(ATTACH_DIR, cm[1], attachments);
+  if (!att.ok) return json(res, 400, { error: att.error });
+  if ((!text || !String(text).trim()) && !att.items.length) return json(res, 400, { error: "Mensaje vacío." });
+  // Las respuestas de sesiones se resumen antes que el mensaje del usuario: se espera el turno
+  // de sesión en curso y se corre ya el pendiente de esta conversación. Mientras, no arranca otro.
+  const release = sessionTurns.hold();
+  try {
+    await sessionTurns.settle(cm[1]);
+    if (chatBusy()) return json(res, 409, { error: "Ya hay una respuesta en curso." });
+    // Sin adjuntos, el router decide si va al vivo o se contesta acá (lib/router.mjs).
+    const route = att.items.length ? { kind: "chat" } : routeMessage(text);
+    if (route.kind === "chat") await ensureLive(cm[1]).catch(() => {});
+    res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive" });
+    const send = (ev) => { try { res.write(`data: ${JSON.stringify(ev)}\n\n`); } catch { /* el navegador se fue */ } };
+    try {
+      const msg = route.kind === "chat"
+        ? await sendChat({ convId: cm[1], text: String(text || ""), attachments: att.items, provider, settings: await getSettings(), send, startSync: (k, r) => startSync(k, r).catch(() => {}) })
+        : await localTurn(route, { convId: cm[1], text: String(text || "").trim(), send });
+      // La fría se cierra solo si el turno leyó las respuestas: si falló o se cortó, sigue abierta.
+      if (route.kind === "chat" && msg.status === "ok") await resolveColdFor(cm[1]).catch((e) => console.error("cola:", e.message || e));
+      if (from !== "widget") notifyWidget(noticeFromChat(msg));
+      broadcast({ type: "chat-updated", convId: cm[1], from: from || "app" });
+      if (touchesNotes(msg.actions)) broadcast({ type: "notes" });
+    } catch (e) {
+      send({ type: "error", error: String(e.message || e) });
+    }
+    return res.end();
+  } finally {
+    release();
+  }
+}
+
 server.on("error", (e) => {
   if (e.code === "EADDRINUSE") {
     console.error(`El puerto ${PORT} ya está en uso: el asistente probablemente ya está corriendo en ${URL_BASE}`);
@@ -919,6 +1427,16 @@ server.on("error", (e) => {
   }
   throw e;
 });
+
+// Una lectura completa cortada por un reinicio quedó "leyendo" para siempre (y el botón da 409):
+// al arrancar pasa a error, así se puede volver a pedir. Por updateNovedades, como toda escritura.
+async function recoverFullReads() {
+  const doc = await readJson("novedades.json");
+  const stuck = (x) => x && x.full && x.full.status === "leyendo";
+  if (!doc || !Array.isArray(doc.items) || !doc.items.some(stuck)) return;
+  await updateNovedades((d) => { for (const x of d.items) if (stuck(x)) x.full = { status: "error", error: "Se cortó la lectura" }; return d; });
+}
+await recoverFullReads().catch((e) => console.error("leer completo:", e));
 
 server.listen(PORT, HOST, () => {
   console.log(`\n  ${APP_NAME}  ->  ${URL_BASE}\n  (Ctrl+C para cerrar)\n`);

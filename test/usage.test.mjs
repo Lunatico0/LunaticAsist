@@ -1,7 +1,7 @@
 import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRateLimitEvent, mergeUsage, usageLevel, usageView, weeklyAlertKey } from "../lib/usage.mjs";
+import { parseRateLimitEvent, mergeUsage, usageLevel, usageView, weeklyAlertKey, usageSummary, dailyBudgetPct, dailyUsageSnapshot, dailyUsageView, DEFAULT_USAGE_ALERT_PCT } from "../lib/usage.mjs";
 
 // Evento real del stream de claude -p (CLI 2.1.280, 18/11 10:05 AR).
 const REAL = {
@@ -68,12 +68,75 @@ test("usageView: textos de reinicio y de actualización, en hora de Argentina", 
   assert.equal(usageView(null, now).updated, "sin datos todavía");
 });
 
-test("weeklyAlertKey: avisa una sola vez por semana cuando pasa el 95%", () => {
+test("weeklyAlertKey: avisa una sola vez por semana cuando pasa el umbral", () => {
   const u = mergeUsage(null, { status: "allowed", windows: { seven_day: { pct: 96, resetsAt: "2026-11-25T07:00:00.000Z" } } }, new Date());
-  assert.equal(weeklyAlertKey(u, null), "2026-11-25T07:00:00.000Z");
-  assert.equal(weeklyAlertKey(u, "2026-11-25T07:00:00.000Z"), null, "ya avisado esta semana");
+  assert.equal(weeklyAlertKey(u, null, 95), "2026-11-25T07:00:00.000Z");
+  assert.equal(weeklyAlertKey(u, "2026-11-25T07:00:00.000Z", 95), null, "ya avisado esta semana");
   const low = mergeUsage(null, { status: "allowed", windows: { seven_day: { pct: 90, resetsAt: "2026-11-25T07:00:00.000Z" } } }, new Date());
-  assert.equal(weeklyAlertKey(low, null), null);
+  assert.equal(weeklyAlertKey(low, null, 95), null);
+});
+
+test("weeklyAlertKey: el umbral es el ajuste usageAlertPct (80 por defecto)", () => {
+  const at = (pct) => mergeUsage(null, { status: "allowed", windows: { seven_day: { pct, resetsAt: "2026-11-25T07:00:00.000Z" } } }, new Date());
+  assert.equal(DEFAULT_USAGE_ALERT_PCT, 80);
+  assert.equal(weeklyAlertKey(at(80), null), "2026-11-25T07:00:00.000Z", "sin umbral usa 80");
+  assert.equal(weeklyAlertKey(at(79), null), null);
+  assert.equal(weeklyAlertKey(at(60), null, 50), "2026-11-25T07:00:00.000Z");
+  assert.equal(weeklyAlertKey(at(99), null, 100), null);
+  assert.equal(weeklyAlertKey(at(100), null, 100), "2026-11-25T07:00:00.000Z");
+});
+
+const weekly = (pct, resetsAt = "2026-11-25T07:00:00.000Z") => mergeUsage(null, { status: "allowed", windows: { seven_day: { pct, resetsAt } } }, new Date("2026-11-23T12:00:00Z"));
+
+test("dailyBudgetPct: automático es 100 dividido los días hábiles, redondeado; un número lo pisa", () => {
+  assert.equal(dailyBudgetPct({ workdays: [1, 2, 3, 4, 5], dailyUsagePct: null }), 20);
+  assert.equal(dailyBudgetPct({ workdays: [1, 2, 3, 4, 5, 6], dailyUsagePct: null }), 17);
+  assert.equal(dailyBudgetPct({ workdays: [], dailyUsagePct: null }), 100, "sin días hábiles no divide por 0");
+  assert.equal(dailyBudgetPct({ workdays: [1, 2, 3, 4, 5], dailyUsagePct: 30 }), 30);
+  assert.equal(dailyBudgetPct({}), 20, "sin ajustes: los defaults (L a V)");
+});
+
+test("dailyUsageSnapshot: guarda la base la primera vez del día local y la conserva en el día", () => {
+  const morning = new Date("2026-11-23T12:00:00Z"); // lun 09:00 AR
+  const a = dailyUsageSnapshot(null, weekly(30), morning);
+  assert.deepEqual(a, { date: "2026-11-23", weeklyStartPct: 30, resetsAt: "2026-11-25T07:00:00.000Z" });
+  const b = dailyUsageSnapshot(a, weekly(41), new Date("2026-11-23T18:00:00Z"));
+  assert.deepEqual(b, a, "más tarde el mismo día no mueve la base");
+  const c = dailyUsageSnapshot(b, weekly(44), new Date("2026-11-24T12:00:00Z"));
+  assert.deepEqual(c, { date: "2026-11-24", weeklyStartPct: 44, resetsAt: "2026-11-25T07:00:00.000Z" }, "día nuevo, base nueva");
+  const late = dailyUsageSnapshot(null, weekly(10), new Date("2026-11-24T02:30:00Z")); // lun 23:30 AR
+  assert.equal(late.date, "2026-11-23", "el día es el local, no el UTC");
+  assert.equal(dailyUsageSnapshot(a, null, morning), a, "sin dato semanal no toca nada");
+  assert.equal(dailyUsageSnapshot(undefined, null, morning), null);
+});
+
+test("dailyUsageSnapshot: si la semanal se reinicia en el día, la base pasa a 0", () => {
+  const a = { date: "2026-11-25", weeklyStartPct: 92, resetsAt: "2026-11-25T07:00:00.000Z" };
+  const now = new Date("2026-11-25T15:00:00Z");
+  assert.deepEqual(dailyUsageSnapshot(a, weekly(4, "2026-12-02T07:00:00.000Z"), now), { date: "2026-11-25", weeklyStartPct: 0, resetsAt: "2026-12-02T07:00:00.000Z" }, "bajó el pct");
+  assert.equal(dailyUsageSnapshot({ ...a, weeklyStartPct: 3 }, weekly(5, "2026-12-02T07:00:00.000Z"), now).weeklyStartPct, 0, "reinicio sin baja visible: cambió resetsAt en una semana");
+});
+
+test("dailyUsageView: usado hoy contra el presupuesto; sin base de hoy, sin dato", () => {
+  const now = new Date("2026-11-23T18:00:00Z");
+  const snap = { date: "2026-11-23", weeklyStartPct: 30, resetsAt: "2026-11-25T07:00:00.000Z" };
+  assert.deepEqual(dailyUsageView(snap, weekly(41), 20, now), { usedTodayPct: 11, budgetPct: 20, over: false });
+  assert.deepEqual(dailyUsageView(snap, weekly(52), 20, now), { usedTodayPct: 22, budgetPct: 20, over: true });
+  assert.deepEqual(dailyUsageView(snap, weekly(50), 20, now), { usedTodayPct: 20, budgetPct: 20, over: false }, "justo en el presupuesto no se pasa");
+  assert.deepEqual(dailyUsageView({ ...snap, date: "2026-11-22" }, weekly(41), 20, now), { usedTodayPct: null, budgetPct: 20, over: false }, "la base es de otro día");
+  assert.deepEqual(dailyUsageView(null, weekly(41), 20, now), { usedTodayPct: null, budgetPct: 20, over: false });
+  assert.equal(dailyUsageView(snap, weekly(41), 20, new Date("2026-11-25T08:00:00Z")).usedTodayPct, null, "dato semanal vencido");
+});
+
+test("usageView y usageSummary: suman el uso de hoy solo si se les pasa la base", () => {
+  const now = new Date("2026-11-23T18:00:00Z");
+  const snap = { date: "2026-11-23", weeklyStartPct: 30, resetsAt: "2026-11-25T07:00:00.000Z" };
+  const u = weekly(41);
+  assert.equal("daily" in usageView(u, now), false, "sin base no cambia nada");
+  assert.deepEqual(usageView(u, now, { dailySnap: snap, dailyBudgetPct: 20 }).daily, { usedTodayPct: 11, budgetPct: 20, over: false });
+  assert.match(usageSummary(u, now, { dailySnap: snap, dailyBudgetPct: 20 }), /\nHoy: 11 % de 20 %\n/);
+  assert.match(usageSummary(u, now, { dailySnap: { ...snap, weeklyStartPct: 10 }, dailyBudgetPct: 20 }), /Hoy: 31 % de 20 % \(pasaste el presupuesto del día\)/);
+  assert.doesNotMatch(usageSummary(u, now), /Hoy:/);
 });
 
 test("usageSummary: una línea para el tooltip del widget", async () => {
