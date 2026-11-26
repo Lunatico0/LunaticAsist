@@ -21,6 +21,7 @@ using System.Text;
 using System.Linq;
 using System.Threading;
 using System.Diagnostics;
+using System.Globalization;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -82,6 +83,12 @@ public class AsistenteWidget {
 
   string baseUrl, iconPath, soundsDir, appTitle;
   Window win, bubbleWin; Border bubble; Grid icon; TextBlock titleTb, bodyTb, summaryTb; TextBox input; Run ghostTyped, ghostRest; Ellipse badge; Button sendBtn; StackPanel copyRow;
+  // Burbuja por tipo: la vista (color, layout y botones) la arma lib/widget.mjs (bubbleView, queueNotice); acá solo se dibuja.
+  Ellipse dot; TextBlock headingTb, noteTb, statusTb; Border quoteBox; Grid inGrid; StackPanel foot; WrapPanel actions; Button openBtn; bool busy = false, noticeLayout = false;
+  // gen: número del aviso en pantalla. Cada Act lo captura y su respuesta se descarta si ya cambió
+  // (llegó otro aviso o se volvió al layout de respuesta). doneTimer: el cierre de 2 s después de una
+  // acción; es uno solo y se cancela con cada aviso nuevo, así no esconde al que vino después.
+  int gen = 0; DispatcherTimer doneTimer;
   double anchorX, anchorY; IntPtr hwnd, bhwnd;
   List<string> sugs = new List<string>(); bool sugOff = false;
   bool streaming = false, pendingSeen = false; string openHash = "#/chat";
@@ -179,17 +186,29 @@ public class AsistenteWidget {
     var close = new Button { Content = "✕", Width = 26, Height = 26, Background = Brushes.Transparent, Foreground = MUTED, BorderThickness = new Thickness(0), Cursor = Cursors.Hand, ToolTip = "Cerrar" };
     close.Click += (s, e) => HideBubble(false);
     DockPanel.SetDock(close, Dock.Right); head.Children.Add(close);
-    titleTb = new TextBlock { Foreground = B("#2DD4BF"), FontWeight = FontWeights.SemiBold, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-    head.Children.Add(titleTb);
+    var headRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+    dot = new Ellipse { Width = 8, Height = 8, Fill = B("#2DD4BF"), Margin = new Thickness(0, 1, 6, 0), VerticalAlignment = VerticalAlignment.Center };
+    headRow.Children.Add(dot);
+    titleTb = new TextBlock { Foreground = B("#2DD4BF"), FontWeight = FontWeights.SemiBold, FontSize = 13, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 270 };
+    headRow.Children.Add(titleTb);
+    head.Children.Add(headRow);
     inner.Children.Add(head);
+    // Layout "notice": título fuerte arriba del texto (quién, qué preparación, qué pide la sesión).
+    headingTb = new TextBlock { Foreground = INK, FontWeight = FontWeights.SemiBold, FontSize = 14, TextWrapping = TextWrapping.Wrap, LineHeight = 20, Margin = new Thickness(0, 0, 0, 6), Visibility = Visibility.Collapsed };
+    inner.Children.Add(headingTb);
     // RESUMEN de la respuesta: arriba, para entender de un vistazo; el resto sigue abajo con scroll.
     summaryTb = new TextBlock { Foreground = INK, FontWeight = FontWeights.SemiBold, FontSize = 15, TextWrapping = TextWrapping.Wrap, LineHeight = 22, Margin = new Thickness(0, 0, 0, 8), Visibility = Visibility.Collapsed };
     inner.Children.Add(summaryTb);
     bodyTb = new TextBlock { Foreground = INK, TextWrapping = TextWrapping.Wrap, LineHeight = 20 };
-    inner.Children.Add(new ScrollViewer { Content = bodyTb, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 260 });
+    // quoteBox: la barra a la izquierda solo aparece cuando el texto es una cita (Teams).
+    quoteBox = new Border { Child = new ScrollViewer { Content = bodyTb, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, MaxHeight = 260 } };
+    inner.Children.Add(quoteBox);
+    // Nota del tipo (la fría: lo que cuesta procesarla ahora), en el color de advertencia.
+    noteTb = new TextBlock { Foreground = B("#FBBF24"), FontSize = 14, TextWrapping = TextWrapping.Wrap, LineHeight = 20, Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed };
+    inner.Children.Add(noteTb);
 
     // Campo con respuesta sugerida como texto fantasma
-    var inGrid = new Grid { Margin = new Thickness(0, 10, 0, 0) };
+    inGrid = new Grid { Margin = new Thickness(0, 10, 0, 0) };
     inGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
     inGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
     var field = new Grid();
@@ -207,14 +226,20 @@ public class AsistenteWidget {
     Grid.SetColumn(sendBtn, 1); inGrid.Children.Add(sendBtn);
     inner.Children.Add(inGrid);
 
-    var foot = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
-    var open = new Button { Content = "Abrir", Padding = new Thickness(10, 4, 10, 4), Background = Brushes.Transparent, Foreground = B("#2DD4BF"), BorderBrush = EDGE, BorderThickness = new Thickness(1), Cursor = Cursors.Hand };
+    foot = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 0) };
+    var open = openBtn = new Button { Content = "Abrir " + appTitle, Padding = new Thickness(10, 4, 10, 4), Background = Brushes.Transparent, Foreground = B("#2DD4BF"), BorderBrush = EDGE, BorderThickness = new Thickness(1), Cursor = Cursors.Hand };
     open.Click += (s, e) => { try { Process.Start(baseUrl + "/" + openHash); } catch { } HideBubble(false); };
     foot.Children.Add(open);
     copyRow = new StackPanel { Orientation = Orientation.Horizontal };
     foot.Children.Add(copyRow);
     foot.Children.Add(new TextBlock { Text = "  Tab completa la sugerencia, Esc la descarta", Foreground = MUTED, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
     inner.Children.Add(foot);
+
+    // Layout "notice": los botones del tipo (opciones de la sesión y fijos) y el resultado de la acción.
+    actions = new WrapPanel { Margin = new Thickness(0, 10, 0, 0), Visibility = Visibility.Collapsed };
+    inner.Children.Add(actions);
+    statusTb = new TextBlock { Foreground = INK, FontSize = 14, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0), Visibility = Visibility.Collapsed };
+    inner.Children.Add(statusTb);
 
     bubble = new Border { Child = inner, Background = B("#FC111C21"), BorderBrush = B("#59FFFFFF"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(18), Padding = new Thickness(14, 10, 10, 12), Width = 340 };
     bubbleWin.Content = bubble;
@@ -270,9 +295,11 @@ public class AsistenteWidget {
 
     closeTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
     closeTimer.Tick += (s, e) => {
-      if (streaming || input.IsKeyboardFocused || input.Text.Length > 0) return; // escribiendo: no se cierra
+      if (busy || streaming || input.IsKeyboardFocused || input.Text.Length > 0) return; // escribiendo o con una acción en curso: no se cierra
       HideBubble(true);
     };
+    doneTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
+    doneTimer.Tick += (s, e) => { doneTimer.Stop(); HideBubble(false); };
 
     var sse = new Thread(ListenEvents) { IsBackground = true };
     sse.Start();
@@ -303,7 +330,18 @@ public class AsistenteWidget {
       return;
     }
     if (bubbleWin.IsVisible) HideBubble(false);
-    else { ShowBubble(); badge.Visibility = Visibility.Collapsed; pendingSeen = false; repeatTimer.Stop(); }
+    else {
+      // Con badge (aviso sin ver) o con una acción en curso se reabre el aviso tal cual, con sus botones.
+      // Si no, abrir el ícono es para escribirle al asistente: vuelve al layout de respuesta.
+      if (badge.Visibility != Visibility.Visible && !busy) ToReply();
+      ShowBubble(); badge.Visibility = Visibility.Collapsed; pendingSeen = false; repeatTimer.Stop();
+    }
+  }
+  // Un aviso "notice" pasa al layout de respuesta: mismo título y texto, con la entrada y Abrir (lo que
+  // muestra un aviso sin vista). ApplyView sube gen y corta doneTimer: lo viejo ya no toca la burbuja.
+  void ToReply() {
+    if (!noticeLayout) return;
+    ApplyView(null, headingTb.Text);
   }
 
   void ShowBubble() {
@@ -314,7 +352,7 @@ public class AsistenteWidget {
     RestartTimer();
   }
   void HideBubble(bool auto) {
-    closeTimer.Stop();
+    closeTimer.Stop(); doneTimer.Stop();
     bubbleWin.Hide();
     if (auto && pendingSeen) badge.Visibility = Visibility.Visible;
     NoActivate();
@@ -383,17 +421,135 @@ public class AsistenteWidget {
   }
 
   void ShowNotice(Dictionary<string, object> n) {
-    titleTb.Text = S(n, "title") ?? appTitle;
     SetSummary(null);
     SetBody(S(n, "text") ?? "");
     openHash = S(n, "open") ?? "#/hoy";
     var list = n.ContainsKey("suggestions") ? n["suggestions"] as object[] : null;
     SetSuggestions(list == null ? new List<string>() : list.Select(x => x.ToString()).ToList());
+    // Sin vista (un server viejo o un aviso que no la trae): lo de siempre, con el color de marca.
+    ApplyView(n.ContainsKey("view") ? n["view"] as Dictionary<string, object> : null, S(n, "title") ?? appTitle);
     pendingSeen = true;
     ShowBubble();
     var level = S(n, "sound");
     Play(level);
     StartRepeat(S(n, "kind"), level, n.ContainsKey("repeat") ? n["repeat"] as Dictionary<string, object> : null);
+  }
+
+  // ---------- Vista por tipo (color, layout y botones de lib/widget.mjs) ----------
+  static readonly Regex HEX = new Regex("^#[0-9A-Fa-f]{6}$");
+  static bool Flag(Dictionary<string, object> d, string k) { object v; return d != null && d.TryGetValue(k, out v) && v is bool && (bool)v; }
+
+  void ApplyView(Dictionary<string, object> view, string title) {
+    gen++; doneTimer.Stop();
+    busy = false; statusTb.Visibility = Visibility.Collapsed; actions.Children.Clear();
+    var color = S(view, "color");
+    var tone = B(color != null && HEX.IsMatch(color) ? color : "#2DD4BF");
+    dot.Fill = tone; titleTb.Foreground = tone; badge.Fill = tone;
+    var notice = noticeLayout = S(view, "layout") == "notice";
+    titleTb.Text = notice ? (S(view, "label") ?? title) : title;
+    headingTb.Text = notice ? title : ""; headingTb.Visibility = notice ? Visibility.Visible : Visibility.Collapsed;
+    var quote = notice && Flag(view, "quote");
+    quoteBox.BorderBrush = tone; quoteBox.BorderThickness = new Thickness(quote ? 3 : 0, 0, 0, 0); quoteBox.Padding = new Thickness(quote ? 10 : 0, 0, 0, 0);
+    var note = notice ? S(view, "note") : null;
+    noteTb.Text = note ?? ""; noteTb.Visibility = string.IsNullOrEmpty(note) ? Visibility.Collapsed : Visibility.Visible;
+    // "reply": input para responderle al asistente y Abrir. "notice": solo los botones del tipo.
+    inGrid.Visibility = notice ? Visibility.Collapsed : Visibility.Visible;
+    foot.Visibility = notice ? Visibility.Collapsed : Visibility.Visible;
+    actions.Visibility = notice ? Visibility.Visible : Visibility.Collapsed;
+    if (!notice) return;
+    SetSuggestions(new List<string>());
+    var buttons = view.ContainsKey("buttons") ? view["buttons"] as object[] : null;
+    if (buttons == null) return;
+    foreach (var o in buttons) {
+      var b = o as Dictionary<string, object>;
+      if (b == null || string.IsNullOrEmpty(S(b, "label"))) continue;
+      var primary = Flag(b, "primary");
+      var btn = new Button {
+        Content = S(b, "label"), Margin = new Thickness(0, 0, 8, 8), Padding = new Thickness(12, 6, 12, 6), Cursor = Cursors.Hand,
+        Background = primary ? BRAND : Brushes.Transparent, Foreground = primary ? ON_BRAND : INK, BorderBrush = primary ? BRAND : EDGE,
+        BorderThickness = new Thickness(1), FontWeight = primary ? FontWeights.SemiBold : FontWeights.Normal
+      };
+      AutomationProperties.SetName(btn, S(b, "label"));
+      btn.Click += (s, e) => Act(b);
+      actions.Children.Add(btn);
+    }
+  }
+
+  // POST que devuelve el JSON de la respuesta, también en un 4xx (trae su "error").
+  Dictionary<string, object> PostJson(string path, object body, out bool ok) {
+    ok = false;
+    try {
+      using (var r = Post(path, body)) using (var sr = new StreamReader(r.GetResponseStream(), Encoding.UTF8)) { ok = true; return Parse(sr.ReadToEnd()); }
+    } catch (WebException ex) {
+      var resp = ex.Response as HttpWebResponse;
+      if (resp == null) return new Dictionary<string, object> { { "error", "No me pude conectar con el server." } };
+      using (resp) using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) return Parse(sr.ReadToEnd());
+    } catch (Exception ex) { return new Dictionary<string, object> { { "error", ex.Message } }; }
+  }
+  Dictionary<string, object> Parse(string s) { try { return json.DeserializeObject(s) as Dictionary<string, object> ?? new Dictionary<string, object>(); } catch { return new Dictionary<string, object>(); } }
+  // Solo https y msteams (lo mismo que valida el server al guardar la opción).
+  static bool SafeUrl(string u) { Uri uri; return u != null && Uri.TryCreate(u, UriKind.Absolute, out uri) && (uri.Scheme == "https" || uri.Scheme == "msteams"); }
+  void OpenUrl(string u) { if (!SafeUrl(u)) { Log("url rechazada: " + u); return; } try { Process.Start(u); } catch (Exception ex) { Log("abrir url: " + ex.Message); } }
+
+  // Resultado de una acción: lo muestra y cierra la burbuja; con error, la deja abierta para reintentar.
+  void Done(string text, bool failed) {
+    busy = false;
+    statusTb.Text = text ?? ""; statusTb.Foreground = failed ? B("#FB7185") : INK;
+    statusTb.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+    foreach (var c in actions.Children.OfType<Button>()) c.IsEnabled = failed;
+    if (failed) { RestartTimer(); return; }
+    doneTimer.Stop(); doneTimer.Start();
+  }
+
+  // Lo que hace cada botón. Nada vuelve a la sesión: resolve y process son de la cola "Te necesitan".
+  void Act(Dictionary<string, object> b) {
+    if (busy) return;
+    var act = S(b, "act"); var id = S(b, "id"); var done = S(b, "done");
+    pendingSeen = false; badge.Visibility = Visibility.Collapsed; repeatTimer.Stop();
+    if (act == "dismiss") { HideBubble(false); return; }
+    if (act == "open") {
+      var hash = S(b, "hash");
+      if (hash != null && hash.StartsWith("#/")) { try { Process.Start(baseUrl + "/" + hash); } catch { } }
+      HideBubble(false); return;
+    }
+    busy = true; foreach (var c in actions.Children.OfType<Button>()) c.IsEnabled = false;
+    if (act == "process") { statusTb.Text = "Procesando…"; statusTb.Foreground = INK; statusTb.Visibility = Visibility.Visible; }
+    object option = b.ContainsKey("option") ? b["option"] : null;
+    var copy = S(b, "copy"); var url = S(b, "url");
+    int minutes = 0; try { minutes = Convert.ToInt32(b.ContainsKey("minutes") ? b["minutes"] : 0); } catch { }
+    var myGen = gen;
+    ThreadPool.QueueUserWorkItem(_ => {
+      bool ok = false; Dictionary<string, object> r = null; string msg = done;
+      try {
+        if (act == "mute") r = PostJson("/api/widget/mute", new { minutes = minutes }, out ok);
+        else if (act == "snooze") {
+          r = PostJson("/api/widget/snooze", new { id = id, minutes = minutes }, out ok);
+          DateTime until;
+          if (ok && msg != null && DateTime.TryParse(S(r, "until"), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out until)) msg = msg.Replace("{hora}", until.ToLocalTime().ToString("HH:mm"));
+          else if (ok) msg = "Listo, te aviso más tarde";
+        } else if (act == "resolve" && id != null) {
+          r = PostJson("/api/queue/" + Uri.EscapeDataString(id) + "/resolve", new Dictionary<string, object> { { "option", option } }, out ok);
+          var eff = r != null && r.ContainsKey("effect") ? r["effect"] as Dictionary<string, object> : null;
+          if (ok && S(eff, "summary") != null) msg = S(eff, "summary");
+        } else if (act == "process" && id != null) {
+          r = PostJson("/api/queue/" + Uri.EscapeDataString(id) + "/process", new Dictionary<string, object>(), out ok);
+          if (ok && Flag(r, "empty")) msg = "Ya no había respuestas pendientes";
+        } else r = new Dictionary<string, object> { { "error", "Ese botón no hace nada en esta versión del widget." } };
+      } catch (Exception ex) { r = new Dictionary<string, object> { { "error", ex.Message } }; }
+      var err = ok ? null : (S(r, "error") ?? "No se pudo.");
+      win.Dispatcher.BeginInvoke(new Action(() => {
+        // La burbuja ya muestra otra cosa: no se le tocan botones, estado ni timers (ni el repeat del aviso nuevo).
+        var stale = myGen != gen;
+        if (err != null) { Log("acción " + act + ": " + err); if (!stale) Done(err, true); return; }
+        if (act == "mute" && !stale) repeatTimer.Stop();
+        // Efecto en el widget de la opción elegida: copiar y abrir (teams-reply hace los dos). Nunca escribe en Teams.
+        // Va aunque llegue tarde: el server ya resolvió el ítem y es lo que pediste con el botón.
+        if (copy != null) { try { Clipboard.SetText(copy); } catch (Exception ex) { Log("copiar: " + ex.Message); } }
+        if (url != null) OpenUrl(url);
+        if (stale) { Log("acción " + act + ": terminó con otro aviso en pantalla, no lo toco"); return; }
+        Done(msg, false);
+      }));
+    });
   }
 
   // ---------- Sugerencias (misma lógica que public/suggest.js) ----------
@@ -421,10 +577,14 @@ public class AsistenteWidget {
   void Send() {
     var text = input.Text.Trim();
     if (text.Length == 0 || streaming) return;
+    ToReply(); // si quedaba un aviso "notice", la respuesta va en el layout de respuesta
     streaming = true; sendBtn.IsEnabled = false; input.Text = ""; SetSuggestions(new List<string>());
     titleTb.Text = "Vos: " + (text.Length > 40 ? text.Substring(0, 40) + "…" : text);
     bodyTb.Text = "Pensando…"; openHash = "#/chat"; SetSummary(null);
     RestartTimer();
+    // Como en Act: si llega otro aviso mientras responde, lo que sigue de esta respuesta no lo pisa.
+    // Queda guardada en la conversación (#/chat de la app): el server la persiste igual.
+    var myGen = gen;
     ThreadPool.QueueUserWorkItem(_ => {
       var acc = new StringBuilder(); string final = null; List<string> next = null; string err = null;
       // El server manda la línea RESUMEN como evento "summary" (nunca cruda); al llegar, se muestra solo eso.
@@ -442,18 +602,18 @@ public class AsistenteWidget {
             if (type == "summary") {
               summary = S(ev, "text");
               var sum = summary;
-              win.Dispatcher.BeginInvoke(new Action(() => { SetSummary(sum); bodyTb.Text = ""; }));
+              win.Dispatcher.BeginInvoke(new Action(() => { if (myGen != gen) return; SetSummary(sum); bodyTb.Text = ""; }));
             } else if (type == "delta") {
               acc.Append(S(ev, "text"));
               if (summary != null) continue;
               var shown = acc.ToString(); int cut = shown.IndexOf("``" + "`asistente-"); if (cut >= 0) shown = shown.Substring(0, cut);
-              win.Dispatcher.BeginInvoke(new Action(() => { bodyTb.Text = shown.Trim(); }));
+              win.Dispatcher.BeginInvoke(new Action(() => { if (myGen != gen) return; bodyTb.Text = shown.Trim(); }));
             } else if (type == "tool") {
               var name = S(ev, "name");
-              win.Dispatcher.BeginInvoke(new Action(() => { if (acc.Length == 0 && summary == null) bodyTb.Text = "Usando " + name + "…"; }));
+              win.Dispatcher.BeginInvoke(new Action(() => { if (myGen != gen) return; if (acc.Length == 0 && summary == null) bodyTb.Text = "Usando " + name + "…"; }));
             } else if (type == "fallback") {
               acc.Clear(); summary = null;
-              win.Dispatcher.BeginInvoke(new Action(() => { SetSummary(null); bodyTb.Text = "Pensando…"; }));
+              win.Dispatcher.BeginInvoke(new Action(() => { if (myGen != gen) return; SetSummary(null); bodyTb.Text = "Pensando…"; }));
             } else if (type == "done") {
               var msg = ev["message"] as Dictionary<string, object>;
               doneSummary = S(ev, "summary");
@@ -467,6 +627,8 @@ public class AsistenteWidget {
       } catch (Exception ex) { err = ex.Message; }
       win.Dispatcher.BeginInvoke(new Action(() => {
         streaming = false; sendBtn.IsEnabled = true;
+        // Descartada: solo se libera el envío y se repinta la sugerencia del aviso nuevo (streaming la ocultaba).
+        if (myGen != gen) { Log("respuesta del chat descartada: hay otro aviso en pantalla (queda en #/chat)"); PaintGhost(); return; }
         titleTb.Text = "El asistente respondió";
         var failed = err != null && string.IsNullOrEmpty(final);
         SetSummary(failed ? null : doneSummary ?? summary);
