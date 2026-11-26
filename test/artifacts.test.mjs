@@ -84,6 +84,9 @@ test("artifactRequestText: ruta, recursos, url si existe, apagar el watch, nunca
   assert.match(first, /"artifact"/);
   assert.match(first, /published/);
   assert.match(first, /conflict/);
+  assert.match(first, /subagente implementer/i, "pide delegar la publicación en el subagente implementer");
+  assert.match(first, /sonnet/i, "menciona el modelo del subagente implementer");
+  assert.match(first, /publicala vos/i, "si no hay implementer con Artifact, que publique la sesión dueña");
   assert.match(first, /"inReplyTo": "c1"/);
   assert.match(first, /NO me contestes por SendMessage/, "el campo artifact solo llega por el inbox HTTP");
   assert.match(first, /files/);
