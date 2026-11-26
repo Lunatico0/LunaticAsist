@@ -84,8 +84,15 @@ const STATIC = {
   "/suggest.js": ["suggest.js", "text/javascript; charset=utf-8"],
   "/hoy.js": ["hoy.js", "text/javascript; charset=utf-8"],
   "/icons.js": ["icons.js", "text/javascript; charset=utf-8"],
+  "/palette.js": ["palette.js", "text/javascript; charset=utf-8"],
   "/icon.svg": ["icon.svg", "image/svg+xml"],
 };
+
+// 5.2 paleta (Ctrl+K): lo que puede aplicar por POST /api/actions, y sus Deshacer (los guarda el
+// server, por id; se pierden al reiniciar). Lo demás de la paleta usa las rutas de siempre.
+const PALETTE_ACTIONS = new Set(["note.add", "inbox.setStatus"]);
+const PALETTE_UNDO_MAX = 50;
+const paletteUndos = new Map();
 
 /** Alguna acción aplicada tocó las notas de mejora: la vista Hoy las recarga. */
 const touchesNotes = (actions) => (actions || []).some((a) => a && a.ok && String(a.type || "").startsWith("note."));
@@ -1355,6 +1362,34 @@ const server = http.createServer(async (req, res) => {
 
     // ----- notas de mejora (las cambia el asistente con note.*; la UI solo las lee) -----
     if (m === "GET" && pathname === "/api/notes") return json(res, 200, await readNotes());
+
+    // ----- acciones de la paleta (5.2): sin claude, con Deshacer -----
+    if (m === "POST" && pathname === "/api/actions") {
+      const { action } = await readBody(req);
+      if (!action || !PALETTE_ACTIONS.has(action.type)) return json(res, 400, { error: "Esa acción no se hace desde la paleta." });
+      const r = await applyAction(action, { by: "user" });
+      if (!r.ok) return json(res, 400, { error: r.error });
+      let undoId = null;
+      if (r.undo) {
+        undoId = randomUUID().slice(0, 8);
+        paletteUndos.set(undoId, r.undo);
+        if (paletteUndos.size > PALETTE_UNDO_MAX) paletteUndos.delete(paletteUndos.keys().next().value);
+      }
+      broadcast({ type: "data-changed" });
+      if (touchesNotes([r])) broadcast({ type: "notes" });
+      return json(res, 200, { ok: true, type: r.type, summary: r.summary, undoId });
+    }
+    const pau = /^\/api\/actions\/([a-z0-9-]+)\/undo$/i.exec(pathname);
+    if (pau && m === "POST") {
+      const undo = paletteUndos.get(pau[1]);
+      if (!undo) return json(res, 404, { error: "Ya no se puede deshacer." });
+      paletteUndos.delete(pau[1]);
+      const r = await applyAction(undo, { by: "user", internal: true });
+      if (!r.ok) return json(res, 400, { error: r.error });
+      broadcast({ type: "data-changed" });
+      if (touchesNotes([r])) broadcast({ type: "notes" });
+      return json(res, 200, { ok: true, summary: r.summary });
+    }
 
     // ----- memoria por proyecto (5.1): data/memory/<proyecto>.md; la UI la ve y la edita en Sesiones -----
     const mpm = /^\/api\/memory\/([^/]+)$/.exec(pathname);

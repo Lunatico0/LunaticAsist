@@ -6,6 +6,7 @@ import * as T from "/lib/time.mjs";
 import { computePrep, describePrep } from "/lib/prep.mjs";
 import { usageView, usageSummary, savingState, savingText, staleText } from "/lib/usage.mjs";
 import * as H from "/hoy.js";
+import { paletteItems } from "/palette.js";
 // Import tolerante: con un server viejo (sin /lib/notes.mjs) la app sigue andando, solo sin el bloque de mejoras.
 const NOTES = await import("/lib/notes.mjs").catch(() => null);
 
@@ -1256,7 +1257,7 @@ function askAboutEvent(ev) {
 
 // ---------- evento personal: crear y editar ----------
 const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
-function openPersonal({ id, date, startMin }) {
+function openPersonal({ id, date, startMin, title = "" }) {
   const ev = id ? ((S.personal && S.personal.events) || []).find((x) => x.id === id) : null;
   if (id && !ev) return;
   const dKey = ev ? T.localDateKey(new Date(ev.start)) : date;
@@ -1264,7 +1265,7 @@ function openPersonal({ id, date, startMin }) {
   const to = ev ? T.localTime(new Date(ev.end)) : hhmm(Math.min(23 * 60 + 59, (startMin ?? 9 * 60) + 30));
   const field = (fid, label, value, type = "text", extra = "") => `<div class="lg-field"><label class="lg-field-label" for="${fid}">${label}</label><input id="${fid}" class="lg-input" type="${type}" value="${esc(value)}" ${extra}></div>`;
   const body = `<form class="form" id="pform" novalidate>
-    ${field("p-title", "Título", ev ? ev.title : "", "text", 'required maxlength="200" placeholder="Gimnasio, médico, llamar a..."')}
+    ${field("p-title", "Título", ev ? ev.title : title, "text", 'required maxlength="200" placeholder="Gimnasio, médico, llamar a..."')}
     <div class="inline">${field("p-date", "Día", dKey, "date")}${field("p-from", "Desde", from, "time")}${field("p-to", "Hasta", to, "time")}</div>
     <div class="lg-field"><label class="lg-field-label" for="p-notes">Notas</label><textarea id="p-notes" class="lg-input lg-textarea" rows="3">${esc(ev ? ev.notes || "" : "")}</textarea></div>
     <p class="help">Solo en tu calendario personal: nunca se manda a Outlook ni a Teams.</p>
@@ -1386,9 +1387,9 @@ async function renderChat(host) {
     <div class="conv-drawer lg-glass" data-level="3" id="conv-drawer" role="dialog" aria-modal="false" aria-labelledby="conv-drawer-ttl" hidden>
       <div class="row between"><span class="strong" id="conv-drawer-ttl">Conversaciones</span>${btn("Nueva", { variant: "glass", size: "sm", icon: "plus", attrs: "data-new" })}</div>
       <div class="conv-scroll">${S.chat.convs.map((c) => { const cost = H.formatUsd(c.cost); return `<div class="conv-row"><button type="button" class="conv" data-conv="${esc(c.id)}" aria-current="${c.id === conv.id}"><span class="ttl">${esc(c.title)}</span><span class="when">${esc(relTime(c.updatedAt))} · ${c.count} mensajes${cost ? ` · ${esc(cost)}` : ""}</span></button>${btn("Eliminar conversación", { variant: "ghost", size: "sm", icon: "trash", iconOnly: true, attrs: `data-del-conv="${esc(c.id)}"` })}</div>`; }).join("")}</div>
-      <p class="xs muted drawer-foot">Esc cierra. Ctrl+K la abre desde cualquier lado.</p>
+      <p class="xs muted drawer-foot">Esc cierra. Ctrl+K abre la paleta, que también las busca.</p>
     </div>
-    <div class="chead"><h2 class="chat-h"><button type="button" class="conv-switch" data-open-drawer aria-haspopup="dialog" aria-expanded="false" aria-controls="conv-drawer" aria-keyshortcuts="Control+K" title="Conversaciones (Ctrl+K)">${icon("list", 18)}<span class="ttl ellipsis">${esc(conv.title)}</span>${icon("chevron-down", 14)}</button></h2>
+    <div class="chead"><h2 class="chat-h"><button type="button" class="conv-switch" data-open-drawer aria-haspopup="dialog" aria-expanded="false" aria-controls="conv-drawer" title="Conversaciones">${icon("list", 18)}<span class="ttl ellipsis">${esc(conv.title)}</span>${icon("chevron-down", 14)}</button></h2>
       <span class="grow"></span>${segmented("provider", PROVIDERS, prov, "Proveedor del chat", "sm")}${btn("Eliminar conversación", { variant: "ghost", size: "sm", icon: "trash", iconOnly: true, attrs: `data-del-conv="${esc(conv.id)}"` })}${btn("Nueva conversación", { variant: "ghost", size: "sm", icon: "plus", iconOnly: true, attrs: "data-new" })}</div>
     <div class="live" id="live" role="status">${liveHtml()}</div>
     <div class="msgs-wrap"><div class="msgs" id="msgs" aria-live="polite" data-conv-id="${esc(conv.id)}" data-count="${conv.messages.length}">${conv.messages.length ? conv.messages.map(msgHtml).join("") : chatEmpty()}</div>
@@ -1479,7 +1480,6 @@ async function renderChat(host) {
     const end = ta.value.length;
     ta.setSelectionRange(caret ? Math.min(caret[0], end) : end, caret ? Math.min(caret[1], end) : end);
   }
-  if (S.chat.openDrawer) { S.chat.openDrawer = false; toggleDrawer(true); }
   if (S.chat.pending) { const t = S.chat.pending; S.chat.pending = null; sendMsg(t); }
 }
 // ----- imágenes en el chat (v6) -----
@@ -1555,7 +1555,7 @@ function setActiveConv(id) {
   store.set("asistente-conv", id);
   api("POST", `/api/chat/${id}/activate`).catch(() => {});
 }
-/** Cajón de conversaciones: se abre desde el título o con Ctrl+K; se cierra al elegir una, con Esc o tocando afuera. */
+/** Cajón de conversaciones: se abre desde el título; se cierra al elegir una, con Esc o tocando afuera. Ctrl+K es la paleta (5.2). */
 function toggleDrawer(open) {
   const d = $("#conv-drawer"), sc = $(".conv-scrim"), b = $("[data-open-drawer]");
   if (!d) return;
@@ -2090,14 +2090,15 @@ const HOLE_LABEL = { pr: "Número de PR", rama: "Rama" };
  * 3.4, Receta: elegís una de data/recipes.json, completás sus huecos (la rama y el PR vienen de la
  * sesión) y la manda el asistente, igual que Pedir. Las recetas se suman o cambian editando ese archivo.
  */
-async function openRecipeDialog(name) {
+async function openRecipeDialog(name, recipeId = null) {
   if (S.ses.asking) return;
   let data;
   try { data = await api("GET", `/api/recipes?session=${encodeURIComponent(name)}`); } catch (err) { toast(err.message, "danger"); return; }
   const list = data.recipes || [];
   if (!list.length) { toast("No hay recetas para esta sesión. Se suman editando data/recipes.json.", "info"); return; }
   const vals = { ...(data.defaults || {}) };
-  let cur = list[0];
+  // recipeId: la que ya elegiste en la paleta (5.2).
+  let cur = list.find((r) => r.id === recipeId) || list[0];
   const d = openDialog({
     title: `Receta para ${name}`, icon: "list",
     description: "Un pedido guardado. Lo manda el asistente, igual que Pedir. Para sumar o cambiar recetas, editá data/recipes.json.",
@@ -2559,8 +2560,135 @@ function showOff(moved = S.closeMoved || 0) {
   document.body.appendChild(el);
 }
 
+// ---------- paleta (Ctrl+K, 5.2) ----------
+// Qué sale para lo que escribís lo decide /palette.js (puro, con tests); acá la UI y lo que hace cada
+// resultado, con las rutas de siempre. Nada llama a claude salvo "Mandar al chat" y la receta (que se
+// confirma en su diálogo). Anotar mejora y marcar respondido van por POST /api/actions, con Deshacer.
+const PAL_ICON = { screen: "sidebar", conv: "chat", recipe: "list", event: "calendar", note: "sparkle", answered: "check", sync: "refresh", close: "power", complete: "plus", chat: "send" };
+const PAL_SCREEN_ICON = { hoy: "sun", sesiones: "agents", calendario: "calendar", ajustes: "sliders" };
+// openDialog devuelve el foco al cerrar a los 170 ms: un diálogo que sigue a la paleta abre después.
+const PAL_NEXT_DIALOG_MS = 200;
+// Las recetas por sesión se piden al abrir la paleta, como mucho una vez por minuto.
+const PAL_RECIPES_TTL = 60000;
+let palRecipes = { at: 0, bySession: {} };
+async function paletteRecipes() {
+  if (Date.now() - palRecipes.at < PAL_RECIPES_TTL) return palRecipes.bySession;
+  const active = (S.sessions || []).filter((s) => s.state !== "inactiva");
+  // Una consulta por proyecto: las recetas dependen del proyecto, no de la sesión.
+  const byProject = new Map();
+  for (const s of active) if (!byProject.has(s.project || s.name)) byProject.set(s.project || s.name, s.name);
+  const got = new Map(await Promise.all([...byProject].map(async ([key, name]) => {
+    try { return [key, (await api("GET", `/api/recipes?session=${encodeURIComponent(name)}`)).recipes || []]; } catch { return [key, []]; }
+  })));
+  palRecipes = { at: Date.now(), bySession: Object.fromEntries(active.map((s) => [s.name, got.get(s.project || s.name) || []])) };
+  return palRecipes.bySession;
+}
+const palDay = (key) => (key === T.localDateKey() ? "hoy" : key === T.addDays(T.localDateKey(), 1) ? "mañana" : `${T.dayShort(key)} ${T.shortDate(key)}`);
+const palMin = (t) => { const [h, m] = String(t).split(":").map(Number); return h * 60 + m; };
+/** Deshacer de una acción de la paleta (el server guarda la inversa por id). */
+const palUndo = (undoId, after) => (undoId ? { label: "Deshacer", ms: 8000, onClick: async () => {
+  try { const u = await api("POST", `/api/actions/${undoId}/undo`); toast(u.summary || "Deshecho"); await after(); } catch (err) { toast(err.message, "danger"); }
+} } : null);
+const palAfterNote = async () => { await loadNotes(); if (onHoy()) paintDay(); };
+const palAfterInbox = async () => { try { S.inbox = await api("GET", "/api/inbox"); } catch { /* sin cambios */ } render(); };
+
+function openPalette() {
+  if ($("#modal-root .lg-scrim")) return;
+  const body = `<div class="pal">
+    <input id="pal-q" class="lg-input pal-input" type="text" role="combobox" aria-expanded="true" aria-controls="pal-list" aria-autocomplete="list" aria-label="Buscar o escribir un comando" autocomplete="off" spellcheck="false" placeholder="Ir a, receta, evento mañana 18 gimnasio, nota: ...">
+    <ul id="pal-list" class="pal-list" role="listbox" aria-label="Resultados"></ul>
+    <p class="pal-foot">Flechas para elegir, Enter para hacerlo, Esc para cerrar. Si no coincide con nada, Enter lo manda al chat.</p>
+    <p class="sr-only" id="pal-live" aria-live="polite"></p></div>`;
+  const d = openDialog({ title: "Paleta", body });
+  const dlg = $(".lg-dialog", d.el);
+  dlg.dataset.palette = "";
+  const input = $("#pal-q", d.el), list = $("#pal-list", d.el), live = $("#pal-live", d.el);
+  let items = [], sel = 0, recipes = palRecipes.bySession, busy = false;
+  const ctx = () => ({ today: T.localDateKey(), convs: S.chat.convs, sessions: S.sessions || [], recipes, inbox: (S.inbox && S.inbox.items) || [] });
+  const paint = () => {
+    items = paletteItems(input.value, ctx());
+    sel = Math.min(sel, items.length - 1);
+    list.innerHTML = items.map((it, i) => `<li role="option" id="pal-o-${i}" class="pal-opt" data-i="${i}" aria-selected="${i === sel}">
+      <span class="pal-ic" aria-hidden="true">${icon(it.kind === "screen" ? PAL_SCREEN_ICON[it.run.route] || PAL_ICON.screen : PAL_ICON[it.kind] || "dot", 16)}</span>
+      <span class="pal-txt"><span class="pal-label">${esc(it.label)}</span>${it.hint ? `<span class="pal-hint">${esc(it.hint)}</span>` : ""}</span></li>`).join("");
+    input.setAttribute("aria-activedescendant", items.length ? `pal-o-${sel}` : "");
+    live.textContent = items.length === 1 && items[0].kind === "chat" ? "Sin coincidencias: Enter lo manda al chat." : `${items.length} resultados.`;
+  };
+  const move = (to) => {
+    if (!items.length) return;
+    sel = (to + items.length) % items.length;
+    $$(".pal-opt", list).forEach((o, i) => o.setAttribute("aria-selected", String(i === sel)));
+    input.setAttribute("aria-activedescendant", `pal-o-${sel}`);
+    const o = $(`#pal-o-${sel}`, list);
+    if (o) o.scrollIntoView({ block: "nearest" });
+  };
+  const then = (fn) => setTimeout(fn, reduced() ? 0 : PAL_NEXT_DIALOG_MS);
+  const run = async (it) => {
+    if (!it || busy) return;
+    const r = it.run;
+    if (it.kind === "complete") { input.value = r.complete; sel = 0; paint(); input.focus(); return; }
+    busy = true;
+    d.close();
+    try {
+      if (it.kind === "screen") { location.hash = `#/${r.route}`; return; }
+      if (it.kind === "conv") {
+        if (S.chat.streaming) { toast("Esperá a que termine la respuesta para cambiar de conversación.", "info"); return; }
+        S.chat.conv = await api("GET", `/api/chat/${r.convId}`); setActiveConv(r.convId); S.chat.forceBottom = true; S.chat.focusTa = true;
+        if (isChatShown()) rerenderChat(); else location.hash = "#/hoy";
+        return;
+      }
+      if (it.kind === "recipe") { then(() => openRecipeDialog(r.session, r.recipeId)); return; }
+      if (it.kind === "event" && r.dialog) { then(() => openPersonal({ date: r.date, startMin: r.from ? palMin(r.from) : undefined, title: r.title })); return; }
+      if (it.kind === "event") {
+        const res = await api("POST", "/api/personal", { title: r.title, start: `${r.date}T${r.from}`, end: `${r.date}T${r.to}`, notes: "" });
+        S.personal = await api("GET", "/api/personal"); render();
+        const over = res.overlaps && res.overlaps.length ? `. Se superpone con: ${res.overlaps.map((o) => o.subject).join(", ")}` : "";
+        const id = res.event && res.event.id;
+        toast(`Evento creado: ${r.title}, ${palDay(r.date)} de ${r.from} a ${r.to}${over}`, over ? "info" : "success", id ? { label: "Deshacer", ms: 8000, onClick: async () => {
+          try { await api("DELETE", `/api/personal/${id}`); S.personal = await api("GET", "/api/personal"); render(); toast("Evento borrado"); } catch (err) { toast(err.message, "danger"); }
+        } } : null);
+        return;
+      }
+      if (it.kind === "note") {
+        const res = await api("POST", "/api/actions", { action: { type: "note.add", text: r.text } });
+        await palAfterNote();
+        toast(res.summary, "success", palUndo(res.undoId, palAfterNote));
+        return;
+      }
+      if (it.kind === "answered") {
+        const res = await api("POST", "/api/actions", { action: { type: "inbox.setStatus", id: r.inboxId, status: "respondido" } });
+        S.hoy.asked.delete(r.inboxId);
+        await palAfterInbox();
+        toast(`Marcado como respondido (${res.summary})`, "success", palUndo(res.undoId, palAfterInbox));
+        return;
+      }
+      if (it.kind === "sync") { await startSync(r.kind); return; }
+      if (it.kind === "close") { then(confirmCloseToday); return; }
+      if (it.kind === "chat") askInChat(r.text);
+    } catch (err) { toast(err.message, "danger"); }
+  };
+  input.addEventListener("input", () => { sel = 0; paint(); });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); move(sel + 1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); move(sel - 1); }
+    else if (e.key === "Home" && e.ctrlKey) { e.preventDefault(); move(0); }
+    else if (e.key === "End" && e.ctrlKey) { e.preventDefault(); move(items.length - 1); }
+    else if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); run(items[sel]); }
+  });
+  // El clic no saca el foco del campo: la paleta sigue manejándose con el teclado.
+  list.addEventListener("mousedown", (e) => e.preventDefault());
+  list.addEventListener("mousemove", (e) => { const o = e.target.closest(".pal-opt"); if (o && +o.dataset.i !== sel) move(+o.dataset.i); });
+  list.addEventListener("click", (e) => { const o = e.target.closest(".pal-opt"); if (o) run(items[+o.dataset.i]); });
+  paint();
+  setTimeout(() => input.focus(), 40);
+  // Lo que falta se trae en segundo plano y la lista se repinta sin perder lo escrito.
+  const refresh = () => { if (!busy && input.isConnected) paint(); };
+  if (!S.chat.convs.length) api("GET", "/api/chat").then((r) => { S.chat.convs = r.conversations || []; refresh(); }).catch(() => {});
+  paletteRecipes().then((r) => { recipes = r; refresh(); }).catch(() => {});
+}
+
 // ---------- eventos del server ----------
-const onHoy = () => S.route === "hoy" && Boolean($("#chat-host"));
+const onHoy =() => S.route === "hoy" && Boolean($("#chat-host"));
 function connectEvents() {
   const es = new EventSource("/api/events");
   es.onmessage = async (m) => {
@@ -2670,12 +2798,12 @@ function route() {
   if (prev !== S.route) { window.scrollTo({ top: 0 }); $("#main").focus({ preventScroll: true }); }
 }
 window.addEventListener("hashchange", route);
-// Atajos: Ctrl+K abre las conversaciones; Esc cierra el popover, el cajón de conversaciones o el de Mi día.
+// Atajos: Ctrl+K abre la paleta (5.2; con otro diálogo abierto no hace nada); Esc cierra el popover, el cajón de conversaciones o el de Mi día.
 document.addEventListener("keydown", (e) => {
   const k = e.key.toLowerCase();
   if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && k === "k") {
     e.preventDefault();
-    if (isChatShown()) toggleDrawer(true); else { S.chat.openDrawer = true; location.hash = "#/hoy"; }
+    if (!S.off) openPalette();
     return;
   }
   if (e.key !== "Escape" || $("#modal-root .lg-scrim")) return;
