@@ -236,3 +236,61 @@ test("chatSendBody: suma full solo cuando pediste Retomar completo", () => {
   assert.deepEqual(H.chatSendBody({ text: "hola", attachments: [], full: true }), { text: "hola", full: true });
   assert.deepEqual(H.chatSendBody({ text: "hola", full: false }), { text: "hola" });
 });
+
+// ----- 2.1: responder en Teams con el borrador ya escrito -----
+test("teamsChatLink: chat 1:1 con el mensaje cargado, todo con encodeURIComponent", () => {
+  assert.equal(H.teamsChatLink("ana@acme.example", "Dale, lo veo"), "https://teams.microsoft.com/l/chat/0/0?users=ana%40acme.example&message=Dale%2C%20lo%20veo");
+  assert.equal(H.teamsChatLink(" beto@acme.example ", ""), "https://teams.microsoft.com/l/chat/0/0?users=beto%40acme.example&message=", "sin texto: abre el chat vacío");
+});
+
+test("teamsChatLink: caracteres especiales (acentos, signos, &, #, %, +, saltos de línea) viajan encodeados", () => {
+  const url = H.teamsChatLink("ana+test@acme.example", "¿Mañana 50% & #1?\nSí");
+  assert.equal(url, `https://teams.microsoft.com/l/chat/0/0?users=${encodeURIComponent("ana+test@acme.example")}&message=${encodeURIComponent("¿Mañana 50% & #1?\nSí")}`);
+  const u = new URL(url);
+  assert.equal(u.searchParams.get("users"), "ana+test@acme.example");
+  assert.equal(u.searchParams.get("message"), "¿Mañana 50% & #1?\nSí");
+});
+
+test("teamsChatLink: sin mail válido no hay link", () => {
+  for (const m of [null, undefined, "", "Ana Torres", "ana@", "@acme.example", "ana @acme.example", "ana@acme.example&message=x"]) assert.equal(H.teamsChatLink(m, "hola"), null, String(m));
+});
+
+test("inboxReply: chat 1:1 con mail y borrador abre Teams con el borrador", () => {
+  const r = H.inboxReply({ id: "teams-1", from: "Ana Torres", chatType: "oneOnOne", email: "ana@acme.example", draft: "Dale", link: "https://teams.microsoft.com/l/message/1" });
+  assert.equal(r.mode, "chat");
+  assert.equal(r.label, "Abrir en Teams con el borrador");
+  assert.equal(r.url, H.teamsChatLink("ana@acme.example", "Dale"));
+  assert.equal(r.copy, null);
+  assert.equal(r.link, "https://teams.microsoft.com/l/message/1", "el mensaje original sigue a mano");
+});
+
+test("inboxReply: sin mail, en grupo o canal, o sin saber el tipo: copia el borrador y abre el mensaje original", () => {
+  const base = { id: "teams-1", from: "Ana Torres", draft: "Dale", link: "https://teams.microsoft.com/l/message/1" };
+  for (const extra of [{ chatType: "oneOnOne", email: null }, { chatType: "group", email: "ana@acme.example" }, { chatType: "channel", email: "ana@acme.example" }, { email: "ana@acme.example" }]) {
+    const r = H.inboxReply({ ...base, ...extra });
+    assert.equal(r.mode, "copy", JSON.stringify(extra));
+    assert.equal(r.label, "Copiar y abrir en Teams");
+    assert.equal(r.copy, "Dale");
+    assert.equal(r.url, "https://teams.microsoft.com/l/message/1");
+  }
+  const noLink = H.inboxReply({ ...base, link: null });
+  assert.deepEqual([noLink.mode, noLink.label, noLink.copy, noLink.url], ["copy", "Copiar borrador", "Dale", null], "sin link: el comportamiento de antes");
+  const bad = H.inboxReply({ ...base, link: "javascript:alert(1)" });
+  assert.equal(bad.url, null, "solo https");
+  assert.equal(bad.link, null);
+});
+
+test("inboxReply: sin borrador no hay botón de responder", () => {
+  const r = H.inboxReply({ id: "teams-1", from: "Ana Torres", chatType: "oneOnOne", email: "ana@acme.example", draft: "", link: null });
+  assert.equal(r.mode, "none");
+  assert.equal(r.label, null);
+});
+
+// ----- 2.3: seguimientos vencidos en Te necesitan -----
+test("buildQueue: un seguimiento vencido es una tarjeta propia", () => {
+  const [c] = H.buildQueue({ queue: [{ id: "q-1", kind: "followup", from: "Beto", title: "Sin respuesta de Beto", text: "El presupuesto", options: [], createdAt: "2026-11-26T12:00:00.000Z" }] });
+  assert.equal(c.label, "Sin respuesta");
+  assert.equal(c.tone, "warning");
+  assert.equal(c.icon, "clock");
+  assert.equal(c.title, "Sin respuesta de Beto");
+});

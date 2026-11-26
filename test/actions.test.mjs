@@ -1,7 +1,8 @@
 import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseActions, validateAction, applyInbox, applyPlan, applyPersonal, applyNotes, ACTION_TYPES } from "../lib/actions.mjs";
+import { parseActions, validateAction, applyInbox, applyPlan, applyPersonal, applyNotes, applyFollowups, ACTION_TYPES } from "../lib/actions.mjs";
+import { ACTIONS_HELP } from "../lib/chat.mjs";
 import { stripActionBlocks } from "../public/md.js";
 
 const now = new Date("2026-11-17T22:00:00Z");
@@ -35,7 +36,7 @@ test("stripActionBlocks oculta bloques completos y el que todavía se está escr
 });
 
 test("validateAction acepta los tipos de la v2 y rechaza lo desconocido", () => {
-  assert.deepEqual(ACTION_TYPES, ["sync.calendar", "sync.inbox", "inbox.setStatus", "plan.toggle", "plan.add", "plan.remove", "plan.move", "plan.update", "personal.add", "personal.update", "personal.remove", "session.open", "note.add", "note.update", "note.done"]);
+  assert.deepEqual(ACTION_TYPES, ["sync.calendar", "sync.inbox", "inbox.setStatus", "plan.toggle", "plan.add", "plan.remove", "plan.move", "plan.update", "personal.add", "personal.update", "personal.remove", "session.open", "note.add", "note.update", "note.done", "followup.add"]);
   assert.equal(validateAction({ type: "sync.calendar" }).ok, true);
   assert.equal(validateAction({ type: "teams.send", text: "hola" }).ok, false);
   assert.equal(validateAction({ type: "plan.restore", date: "2026-11-18", item: { id: "x", text: "y", done: false } }).ok, false, "plan.restore es solo interno (deshacer)");
@@ -266,4 +267,32 @@ test("applyNotes add, update y done con deshacer exacto", () => {
   assert.equal(applyNotes(r.doc, r.undo, { now }).doc.notes[0].doneAt, later.toISOString());
 
   assert.throws(() => applyNotes(a.doc, { type: "note.done", id: "nada", done: true }, { now }), /No existe/);
+});
+
+test("followup.add: valida who, about y minutes; followup.remove es solo interno (deshacer)", () => {
+  assert.equal(validateAction({ type: "followup.add", who: "Beto", about: "El presupuesto" }).ok, true);
+  assert.equal(validateAction({ type: "followup.add", who: "Beto", about: "El presupuesto", minutes: 30 }).ok, true);
+  assert.equal(validateAction({ type: "followup.add", about: "El presupuesto" }).ok, false, "sin who");
+  assert.equal(validateAction({ type: "followup.add", who: "Beto" }).ok, false, "sin about");
+  for (const minutes of [0, 1.5, 10081, "120"]) assert.equal(validateAction({ type: "followup.add", who: "Beto", about: "x", minutes }).ok, false, String(minutes));
+  assert.equal(validateAction({ type: "followup.add", who: "B".repeat(101), about: "x" }).ok, false);
+  assert.equal(validateAction({ type: "followup.add", who: "Beto", about: "x".repeat(301) }).ok, false);
+  assert.equal(validateAction({ type: "followup.remove", id: "f-1" }).ok, false, "el modelo no lo puede pedir");
+  assert.equal(validateAction({ type: "followup.remove", id: "f-1" }, { internal: true }).ok, true);
+});
+
+test("applyFollowups: followup.add suma uno abierto y su deshacer lo saca", () => {
+  const r = applyFollowups(null, { type: "followup.add", who: "Beto", about: "El presupuesto", minutes: 60 }, { newId: "f-1", now });
+  assert.equal(r.doc.items.length, 1);
+  assert.deepEqual(r.undo, { type: "followup.remove", id: "f-1" });
+  assert.equal(r.followup.until, "2026-11-17T23:00:00.000Z");
+  assert.match(r.summary, /Beto/);
+  const u = applyFollowups(r.doc, r.undo, { now });
+  assert.deepEqual(u.doc.items, []);
+  assert.equal(u.undo, null);
+});
+
+test("el chat conoce followup.add (lista de acciones del prompt)", () => {
+  assert.ok(ACTIONS_HELP.includes("followup.add"));
+  assert.equal(ACTIONS_HELP.includes("followup.remove"), false, "el deshacer no se anuncia");
 });

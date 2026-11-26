@@ -30,7 +30,7 @@ const S = {
   status: null, plan: null, calendar: null, inbox: null, agents: null, settings: null,
   route: "hoy", cal: { view: window.innerWidth < 860 ? "day" : "workweek", date: null, keepScroll: false },
   personal: null, novedades: null, notes: null, queue: null, sessions: null,
-  hoy: { open: undefined, dayOpen: false }, // open: tarjeta abierta de Te necesitan (undefined: la primera; null: ninguna)
+  hoy: { open: undefined, dayOpen: false, asked: new Set() }, // asked: mensajes que ya abriste o copiaste y esperan el "¿Lo mandaste?"; open: tarjeta abierta de Te necesitan (undefined: la primera; null: ninguna)
   chat: { convs: [], conv: null, streaming: false, att: [], fullResume: null }, // att: imágenes elegidas para el próximo mensaje (todavía sin subir)
   ag: { project: "all", q: "", showAll: new Set() },
   // Sesiones: hilo elegido (nombre de la sesión), filtros, pedidos mandados con "Pedir" por sesión
@@ -464,11 +464,18 @@ function cardBody(c, em) {
   const p = (label, attrs, ic) => btn(label, { size: "sm", icon: ic, variant: em, attrs: `${attrs} data-primary` }); // la acción primaria de la tarjeta
   const quote = c.quote ? `<p class="quote">${esc(c.quote)}</p>` : "";
   if (c.src === "inbox") {
-    const it = c.item;
-    const link = c.link ? `<a class="lg-btn lg-btn-ghost" data-size="sm" href="${esc(c.link)}" target="_blank" rel="noopener noreferrer">${icon("external")}<span>Abrir en Teams</span></a>` : "";
-    if (!c.draft) return `${quote}<div class="actions">${p("Marcar respondido", `data-inbox="${esc(it.id)}"`, "check")}${link}</div>`;
-    return `${quote}<span class="xs muted row draft-label">${icon("sparkle", 14)}Borrador del asistente</span><p class="reply">${esc(c.draft)}</p>
-      <div class="actions">${p("Copiar borrador", `data-copy="${esc(it.id)}"`, "copy")}${btn("Marcar respondido", { variant: "glass", size: "sm", attrs: `data-inbox="${esc(it.id)}"` })}${link}</div>`;
+    const it = c.item, id = esc(it.id);
+    const r = H.inboxReply(it);
+    const orig = (label) => (r.link ? `<a class="lg-btn lg-btn-ghost" data-size="sm" href="${esc(r.link)}" target="_blank" rel="noopener noreferrer">${icon("external")}<span>${label}</span></a>` : "");
+    const follow = btn("Avisame si no contesta", { variant: "glass", size: "sm", icon: "clock", attrs: `data-inbox-follow="${id}"` });
+    if (r.mode === "none") return `${quote}<div class="actions">${p("Marcar respondido", `data-inbox="${id}"`, "check")}${follow}${orig("Abrir en Teams")}</div>`;
+    const draft = `<span class="xs muted row draft-label">${icon("sparkle", 14)}Borrador del asistente</span><p class="reply">${esc(r.copy || c.draft)}</p>`;
+    if (S.hoy.asked.has(it.id)) {
+      return `${quote}${draft}<p class="sm strong" role="status">¿Lo mandaste?</p>
+      <div class="actions">${p("Sí, lo mandé", `data-inbox="${id}"`, "check")}${follow}${btn("Todavía no", { variant: "ghost", size: "sm", attrs: `data-reply-undo="${id}"` })}</div>`;
+    }
+    return `${quote}${draft}
+      <div class="actions">${p(r.label, `data-reply="${id}"`, r.mode === "chat" ? "external" : "copy")}${btn("Marcar respondido", { variant: "glass", size: "sm", attrs: `data-inbox="${id}"` })}${r.mode === "chat" ? orig("Ver el mensaje original") : ""}</div>`;
   }
   if (c.src === "nov") {
     const n = c.item, isCal = n.source === "calendario";
@@ -731,10 +738,33 @@ async function hoyClick(e) {
     } catch (err) { pr.disabled = false; toast(err.message, "danger"); }
     return;
   }
-  const cp = e.target.closest("[data-copy]");
-  if (cp) {
-    const it = S.inbox.items.find((x) => x.id === cp.dataset.copy);
-    if (it) { await copy(it.draft); toast("Borrador copiado"); }
+  const rp = e.target.closest("[data-reply]");
+  if (rp) {
+    // 2.1: nada se manda solo. Abre Teams con el borrador (1:1 con mail) o lo copia y abre el original;
+    // después la tarjeta pregunta "¿Lo mandaste?".
+    const id = rp.dataset.reply;
+    const it = S.inbox.items.find((x) => x.id === id);
+    if (!it) return;
+    const r = H.inboxReply(it);
+    if (r.copy) await copy(r.copy);
+    if (r.url) window.open(r.url, "_blank", "noopener");
+    toast(r.mode === "chat" ? "Abrí Teams con el borrador: revisalo y mandalo vos" : r.url ? "Borrador copiado: pegalo en Teams" : "Borrador copiado");
+    S.hoy.asked.add(id);
+    paintLeft();
+    return;
+  }
+  const ru = e.target.closest("[data-reply-undo]");
+  if (ru) { S.hoy.asked.delete(ru.dataset.replyUndo); paintLeft(); return; }
+  const fo = e.target.closest("[data-inbox-follow]");
+  if (fo) {
+    const id = fo.dataset.inboxFollow;
+    try {
+      const out = await api("PATCH", `/api/inbox/${encodeURIComponent(id)}`, { status: "respondido", followup: true });
+      const who = (out.followup && out.followup.who) || "esa persona";
+      toast(out.followup ? `Listo: te aviso si ${who} no contesta antes de las ${T.localTime(new Date(out.followup.until))}` : "Marcado como respondido");
+      S.hoy.asked.delete(id);
+      dropCard(`in-${id}`, () => { const it = S.inbox.items.find((x) => x.id === id); if (it) it.status = "respondido"; });
+    } catch (err) { toast(err.message, "danger"); }
     return;
   }
   const ib = e.target.closest("[data-inbox]");
@@ -743,6 +773,7 @@ async function hoyClick(e) {
     try {
       await api("PATCH", `/api/inbox/${encodeURIComponent(id)}`, { status: "respondido" });
       toast("Marcado como respondido");
+      S.hoy.asked.delete(id);
       dropCard(`in-${id}`, () => { const it = S.inbox.items.find((x) => x.id === id); if (it) it.status = "respondido"; });
     } catch (err) { toast(err.message, "danger"); }
     return;

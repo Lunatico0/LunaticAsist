@@ -44,6 +44,7 @@ import { execFile } from "node:child_process";
 import { resolveClaudeBin, onRateLimitEvent, isTestServer } from "./lib/claude.mjs";
 import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageView, dailyUsageSnapshot, dailyUsageView, dailyBudgetPct, savingState, backgroundSettings } from "./lib/usage.mjs";
 import { showToast } from "./lib/notify.mjs";
+import { readFollowups, writeFollowups, dueFollowups, markOverdue, followupCard, closeFollowupsFor, FOLLOWUP_ABOUT_MAX } from "./lib/followups.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 
 const PROFILE = getProfile();
@@ -373,6 +374,10 @@ async function onNovedad(n) {
   });
   if (dup) return;
   broadcast({ type: "novedad", item });
+  // Un mensaje de esa persona cierra sus seguimientos abiertos: por reloj, sin tokens.
+  if (n.source === "teams" && item.sender) {
+    runSerialized(() => closeFollowupsFor([{ from: item.sender, at: n.at || new Date().toISOString() }])).catch((e) => console.error("seguimientos:", e));
+  }
   const fx = effectsForNovedad(item, settings);
   notifyWidget(fx.widget);
   // Modo ahorro: la ventana del sync se duplica y la lectura completa usa Haiku con tope a la mitad.
@@ -593,6 +598,8 @@ async function tick() {
     }
     firstTick = false;
     await prepTick(now, settings).catch((e) => console.error("preparación:", e));
+    // Seguimientos vencidos: solo reloj y archivos (cero tokens), corre también con modo ahorro.
+    await followupTick(now).catch((e) => console.error("seguimientos:", e));
     purgeTrash(now)
       .then(() => purgeOrphanAttachments(ATTACH_DIR, { chatDir: CHAT_DIR, trashDir: path.join(CHAT_DIR, "papelera") }))
       .catch(() => {});
@@ -646,6 +653,30 @@ onRateLimitEvent((ev) => {
  * el widget ("Avisame en 10 min", state.prepSnoozed) vuelve cuando vence, si sigue vigente: solo
  * la burbuja, la novedad ya existe.
  */
+/**
+ * Los seguimientos abiertos cuyo plazo pasó: una tarjeta "Sin respuesta" en Te necesitan cada uno
+ * (y su aviso en el widget), y quedan vencidos con el id de su tarjeta. Cola por fuera, acciones
+ * por dentro (el mismo orden que el cierre del día).
+ */
+async function followupTick(now) {
+  const cards = [];
+  await updateQueue((q) => runSerialized(async () => {
+    const doc = await readFollowups();
+    const due = dueFollowups(doc, now);
+    if (!due.length) return q;
+    let queue = q, next = doc;
+    for (const f of due) {
+      const r = addQueueItem(queue, normalizeQueueItem(followupCard(f), { id: newQueueId(), now }), now);
+      queue = r.queue;
+      if (r.item) cards.push(r.item);
+      next = markOverdue(next, [f.id], r.item ? { queueId: r.item.id } : {});
+    }
+    await writeFollowups(next);
+    return queue;
+  }));
+  for (const c of cards) notifyWidget(queueNotice(c));
+}
+
 async function prepTick(now, settings) {
   if (!assistantStatus(now, settings, await getState()).on) return;
   const [plan, cal, st] = await Promise.all([readJson("plan.json"), readJson("calendar.json"), getState()]);
@@ -1100,7 +1131,8 @@ const server = http.createServer(async (req, res) => {
       const id = decodeParam(pathname.slice("/api/inbox/".length));
       const body = await readBody(req);
       // En la cadena de las acciones: inbox.setStatus del chat y del cierre escribe el mismo archivo.
-      const [status, out] = await runSerialized(async () => {
+      // followup: true ("Avisame si no contesta") va con respondido: deja un seguimiento de 2 horas.
+      const [status, out] = await runSerialized(async ({ apply }) => {
         const inbox = (await readJson("inbox.json")) || { version: 1, items: [] };
         const it = inbox.items.find((x) => x.id === id);
         if (!it) return [404, { error: "No existe ese item." }];
@@ -1109,10 +1141,19 @@ const server = http.createServer(async (req, res) => {
           it.status = body.status;
         }
         if ("draft" in body) it.draft = String(body.draft || "");
+        if ("followup" in body && typeof body.followup !== "boolean") return [400, { error: "followup es true o false." }];
+        if (body.followup && it.status !== "respondido") return [400, { error: "El seguimiento va con el mensaje respondido." }];
         const v = validateInbox(inbox);
         if (!v.ok) return [400, { error: v.errors.join("; ") }];
+        let followup = null;
+        if (body.followup) {
+          const about = clip(it.text, FOLLOWUP_ABOUT_MAX - 3) || clip(`Mensaje en ${it.where || "Teams"}`, FOLLOWUP_ABOUT_MAX - 3);
+          const r = await apply({ type: "followup.add", who: it.from, about, minutes: 120, source: `inbox:${id}` }, { by: "user" });
+          if (!r.ok) return [400, { error: r.error }];
+          followup = r.followup;
+        }
         await writeJsonAtomic("inbox.json", inbox);
-        return [200, { ok: true, item: it }];
+        return [200, { ok: true, item: it, followup }];
       });
       return json(res, status, out);
     }

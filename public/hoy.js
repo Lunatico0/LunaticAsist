@@ -24,6 +24,7 @@ const KINDS = {
   decision: { label: "Decisión pendiente", tone: "warning", icon: "alert" },
   teams: { label: "Para responder en Teams", tone: "warning", icon: "chat" },
   info: { label: "Aviso de una sesión", tone: "info", icon: "info" },
+  followup: { label: "Sin respuesta", tone: "warning", icon: "clock" },
 };
 /** Rótulo, tono (warning, info, brand) e ícono de una tarjeta. source: el de la novedad. */
 export function queueKindMeta(kind, source) {
@@ -96,6 +97,36 @@ export function buildQueue({ queue = [], inbox = [], novedades = [] } = {}) {
 const safeUrl = (u) => {
   try { return ["https:", "msteams:"].includes(new URL(String(u)).protocol); } catch { return false; }
 };
+
+// ----- 2.1: responder en Teams con el borrador ya escrito -----
+// Sin & ni ? en el mail: no puede colar otro parámetro en el link.
+const MAIL_RE = /^[^\s@<>"?&]+@[^\s@<>"?&]+\.[^\s@<>"?&]+$/;
+export const isMail = (s) => typeof s === "string" && MAIL_RE.test(s.trim());
+
+/** Link de Teams que abre el chat 1:1 con el mensaje cargado (no lo manda). Sin mail válido: null. */
+export function teamsChatLink(email, text = "") {
+  if (!isMail(email)) return null;
+  return `https://teams.microsoft.com/l/chat/0/0?users=${encodeURIComponent(email.trim())}&message=${encodeURIComponent(String(text ?? ""))}`;
+}
+
+const httpsOnly = (u) => {
+  try { return new URL(String(u)).protocol === "https:" ? String(u) : null; } catch { return null; }
+};
+
+/**
+ * Cómo se responde un mensaje del inbox. mode "chat": 1:1 con mail, abre el chat con el borrador.
+ * mode "copy": grupo, canal, sin mail o sin saber el tipo (el link no acepta mensaje): copia el
+ * borrador y abre el mensaje original si hay link. mode "none": sin borrador.
+ * Devuelve { mode, label, url, copy, link } (link: el mensaje original, solo https).
+ */
+export function inboxReply(it) {
+  const link = httpsOnly(it && it.link);
+  const draft = String((it && it.draft) || "");
+  if (!draft.trim()) return { mode: "none", label: null, url: null, copy: null, link };
+  const chat = it.chatType === "oneOnOne" ? teamsChatLink(it.email, draft) : null;
+  if (chat) return { mode: "chat", label: "Abrir en Teams con el borrador", url: chat, copy: null, link };
+  return { mode: "copy", label: link ? "Copiar y abrir en Teams" : "Copiar borrador", url: link, copy: draft, link };
+}
 /** Pasos de UI para el efecto de una opción resuelta (copy, open, toast). Nada vuelve a la sesión. */
 export function effectSteps(effect) {
   if (!effect || !effect.action) return [];
