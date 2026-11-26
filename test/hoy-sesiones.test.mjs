@@ -189,3 +189,43 @@ test("sessionKey: igual que keyOf de lib/sessions.mjs (espacios colapsados, sin 
   const th = H.sessionThreads([msg({ ts: "2026-11-26T10:05:00Z", from: "acme  api", to: ME, ...conv(ME, "acme  api") })], { me: ME, sessions: [{ name: "Acme API", state: "te necesita" }] });
   assert.equal(th[0].stateLabel, "Te necesita");
 });
+
+// ----- 3.1 y 3.2: barra de git y estado de gh en Sesiones -----
+test("queueKindMeta: las tarjetas del vigía de GitHub tienen su rótulo", () => {
+  assert.deepEqual(H.queueKindMeta("github"), { label: "GitHub", tone: "info", icon: "external" });
+});
+
+test("gitBar: rama, commits de hoy, sin commitear, PR con checks y CI", () => {
+  const s = { git: { repo: true, branch: "feat/x", commitsToday: 3, uncommitted: 2 }, gh: { pr: { number: 12, checks: "green" }, ci: { status: "completed", conclusion: "failure" } } };
+  assert.deepEqual(H.gitBar(s), [
+    { text: "feat/x", tone: "muted", mono: true },
+    { text: "3 commits hoy", tone: "muted" },
+    { text: "2 sin commitear", tone: "warning" },
+    { text: "PR 12: checks en verde", tone: "success" },
+    { text: "CI en rojo", tone: "danger" },
+  ]);
+});
+
+test("gitBar: singular, todo commiteado, HEAD suelto, checks en rojo o corriendo y CI en curso", () => {
+  const one = H.gitBar({ git: { repo: true, branch: null, commitsToday: 1, uncommitted: 0 }, gh: { pr: { number: 3, checks: "red" }, ci: { status: "in_progress", conclusion: "" } } });
+  assert.deepEqual(one.map((p) => p.text), ["HEAD suelto", "1 commit hoy", "Sin cambios sin commitear", "PR 3: checks en rojo", "CI corriendo"]);
+  assert.equal(one[3].tone, "danger");
+  const none = H.gitBar({ git: { repo: true, branch: "main", commitsToday: 0, uncommitted: 0 }, gh: { pr: { number: 4, checks: "pending" }, ci: { status: "completed", conclusion: "success" } } });
+  assert.deepEqual(none.map((p) => p.text), ["main", "Sin commits hoy", "Sin cambios sin commitear", "PR 4: checks corriendo", "CI en verde"]);
+  assert.deepEqual(H.gitBar({ git: { repo: true, branch: "main", commitsToday: 0, uncommitted: 0 }, gh: { pr: { number: 5, checks: "none" }, ci: null } }).at(-1).text, "PR 5");
+});
+
+test("gitBar: sin datos no muestra nada; carpeta sin repo o git con error, una sola línea", () => {
+  assert.deepEqual(H.gitBar({}), []);
+  assert.deepEqual(H.gitBar(null), []);
+  assert.deepEqual(H.gitBar({ git: { repo: false, error: null } }), [{ text: "La carpeta no es un repo de git", tone: "muted" }]);
+  assert.deepEqual(H.gitBar({ git: { repo: false, error: "timeout" } }), [{ text: "No pude leer git en esta carpeta", tone: "muted" }]);
+});
+
+test("ghStatusText: aviso de gh en Sesiones, nunca pide credenciales", () => {
+  assert.equal(H.ghStatusText({ status: "sin-auth" }), "Conectá gh con gh auth login");
+  assert.equal(H.ghStatusText({ status: "sin-gh" }), "No encontré gh (GitHub CLI): instalalo y conectalo con gh auth login");
+  assert.equal(H.ghStatusText({ status: "error" }), "No pude consultar GitHub con gh; reintento en 5 minutos");
+  assert.equal(H.ghStatusText({ status: "ok" }), "");
+  assert.equal(H.ghStatusText(null), "");
+});

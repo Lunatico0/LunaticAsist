@@ -157,6 +157,17 @@ a.icon-link[aria-current="page"] { color: var(--brand-ink); background: var(--br
 .sstate[data-tone="success"] { color: var(--success); }
 .s-empty { margin: 0; padding: 0 var(--space-2) var(--space-2); }
 .s-foot { flex: none; margin: 0; padding: var(--space-2) var(--space-4) var(--space-3); }
+/* Barra de git y GitHub de cada sesión (3.1 y 3.2) y el aviso de gh. */
+.gitbar { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 13px; line-height: 18px; color: var(--ink-muted); min-width: 0; }
+.srow .gitbar { grid-column: 2 / 4; }
+.gitbar-part { overflow-wrap: anywhere; }
+.gitbar-part[data-tone="warning"], .gh-status[data-tone="warning"] { color: var(--warning); }
+.gitbar-part[data-tone="info"] { color: var(--info); }
+.gitbar-part[data-tone="success"] { color: var(--success); }
+.gitbar-part[data-tone="danger"] { color: var(--danger); }
+.gh-status { display: flex; align-items: center; gap: 6px; margin: 0; padding: var(--space-2) var(--space-4) 0; }
+.ses-git { display: flex; flex-direction: column; gap: 4px; padding: 0 var(--space-4) var(--space-2); }
+.ses-git .gh-status { padding: 0; }
 
 /* ---------- Chat (columna del medio de Hoy) ---------- */
 .chat-loading { padding: var(--space-5); }

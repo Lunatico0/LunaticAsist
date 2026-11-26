@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, utimesSync } fro
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  projectFromFolder, extractRecords, buildTimeline, TranscriptScanner, isSubagentTarget,
+  projectFromFolder, extractRecords, buildTimeline, TranscriptScanner, isSubagentTarget, Extractor,
 } from "../lib/transcripts.mjs";
 
 // ---------- líneas con la forma real de los transcripts ----------
@@ -131,6 +131,23 @@ test("buildTimeline une saliente y entrante por msg_id y resuelve nombres", () =
   assert.deepEqual(tl.sessionNames, { "S-A": "acme-54", "S-B": "kiosko-minipos-e5" }, "id de sesión a nombre (para saber cuáles son del asistente)");
 });
 
+test("Extractor guarda la carpeta (cwd) de la sesión, sin sumarla a los registros (3.2)", () => {
+  const ex = new Extractor();
+  ex.feed(JSON.parse(listAgents("acme-54", "2026-11-17T19:12:00Z")));
+  assert.equal(ex.cwd, null, "esa línea no trae cwd");
+  ex.feed(JSON.parse(sendLine("tu1", "kiosko-minipos-e5", "hola", "", "2026-11-17T19:13:10Z")));
+  assert.equal(ex.cwd, "C:\\ws\\acme");
+  assert.deepEqual(ex.records.map((r) => r.kind), ["self", "out"]);
+});
+
+test("buildTimeline: sessionCwds lleva el nombre de cada sesión a su carpeta (3.2)", () => {
+  const files = [
+    { file: "A.jsonl", sessionId: "S-A", project: { key: "acme", name: "Acme" }, cwd: "C:\\ws\\acme", records: [{ kind: "self", name: "acme-54" }] },
+    { file: "B.jsonl", sessionId: "S-B", project: { key: "acme", name: "Acme" }, cwd: null, records: [{ kind: "self", name: "acme-55" }] },
+  ];
+  assert.deepEqual(buildTimeline(files).sessionCwds, { "acme-54": "C:\\ws\\acme" });
+});
+
 test("buildTimeline filtra por fecha y usa un nombre de respaldo si no hay nombre", () => {
   const files = [{ file: "C.jsonl", sessionId: "abcd1234-0000", project: { key: "acme", name: "Acme" }, records: [
     { kind: "out", to: "kiosko-minipos-e5", body: "viejo", summary: "", msgId: "m-old", ts: "2026-11-01T10:00:00Z" },
@@ -172,6 +189,8 @@ test("TranscriptScanner lee incremental: solo lo nuevo de cada archivo", async (
   // S-B nunca llamó a ListAgents: su nombre sale del msg_id m-1 que le mandaron a "kiosko-minipos-e5"
   assert.equal(tl.messages.find((m) => m.msgId === "m-2").from, "kiosko-minipos-e5");
   assert.equal(tl.messages.find((m) => m.msgId === "m-2").to, "acme-54");
+  // La carpeta de cada sesión sale de la línea del transcript (3.2: git por proyecto)
+  assert.equal(tl.sessionCwds["acme-54"], "C:\\ws\\acme");
 });
 
 test("TranscriptScanner ignora archivos de más de N días", async () => {

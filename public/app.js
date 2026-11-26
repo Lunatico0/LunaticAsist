@@ -401,7 +401,22 @@ async function loadQueue() {
   try { S.queue = (await api("GET", "/api/queue")).items || []; } catch { S.queue = S.queue || []; }
 }
 async function loadSessions() {
-  try { S.sessions = (await api("GET", "/api/sessions")).sessions || []; } catch { S.sessions = S.sessions || []; }
+  try {
+    const r = await api("GET", "/api/sessions");
+    S.sessions = r.sessions || [];
+    S.gh = r.gh || null;
+  } catch { S.sessions = S.sessions || []; }
+}
+/** Barra de git de una sesión (rama, commits de hoy, sin commitear, PR y CI): "" si no hay datos. */
+function gitBarHtml(s) {
+  const parts = H.gitBar(s);
+  if (!parts.length) return "";
+  return `<span class="gitbar">${parts.map((p) => `<span class="gitbar-part${p.mono ? " mono" : ""}" data-tone="${p.tone}">${esc(p.text)}</span>`).join("")}</span>`;
+}
+/** Aviso de gh (sin instalar, sin sesión o con error): "" si anda. */
+function ghStatusHtml() {
+  const t = H.ghStatusText(S.gh);
+  return t ? `<p class="xs gh-status" data-tone="warning">${icon("alert", 14)}<span>${esc(t)}</span></p>` : "";
 }
 async function loadAgents() {
   try { S.agents = await api("GET", "/api/agents"); } catch (e) { S.agents = { messages: [], sessions: [], projects: [], error: e.message }; }
@@ -528,11 +543,11 @@ function sessionsHtml() {
   const rows = list.length ? list.map((s) => {
     const st = H.sessionStateMeta(s.state);
     const what = [s.project, s.lastSummary].filter(Boolean).join(" · ");
-    return `<button type="button" class="srow" data-sess="${esc(s.name)}"><span class="dot" data-tone="${st.tone}" aria-hidden="true"></span><span class="handle ellipsis">${esc(s.name)}</span><span class="xs strong sstate" data-tone="${st.tone}">${esc(st.label)}</span>${what ? `<span class="what">${esc(what)}</span>` : ""}</button>`;
+    return `<button type="button" class="srow" data-sess="${esc(s.name)}"><span class="dot" data-tone="${st.tone}" aria-hidden="true"></span><span class="handle ellipsis">${esc(s.name)}</span><span class="xs strong sstate" data-tone="${st.tone}">${esc(st.label)}</span>${what ? `<span class="what">${esc(what)}</span>` : ""}${gitBarHtml(s)}</button>`;
   }).join("") : S.sessions ? `<p class="sm muted s-empty">No hay sesiones registradas.</p>` : skeleton(3);
   return `<section class="lg-glass panel s-panel" data-level="1" aria-labelledby="t-ses">
     <div class="phead"><h2 class="ptitle" id="t-ses">Sesiones</h2><span class="xs muted">de Claude Code, por proyecto</span><span class="grow"></span>${btn("Abrir", { variant: "ghost", size: "sm", icon: "plus", attrs: "data-sess-open" })}</div>
-    <div class="slist">${rows}<p class="xs muted s-foot">Cada sesión es un Claude Code aparte: no gasta del asistente hasta que le contesta.</p></div></section>`;
+    <div class="slist">${rows}${ghStatusHtml()}<p class="xs muted s-foot">Cada sesión es un Claude Code aparte: no gasta del asistente hasta que le contesta.</p></div></section>`;
 }
 function openSessionDialog() {
   const d = openDialog({
@@ -1876,6 +1891,14 @@ function sesLiveHtml() {
     : `Proceso vivo apagado${lv.enabled === false ? " en Ajustes" : ""}: las sesiones le contestan al buzón del asistente.`;
   return `<div class="live"><span class="dot" data-tone="${lv.running ? "success" : "muted"}" aria-hidden="true"></span><span class="grow">${text}</span><span>Despertares hoy <span class="mono">${esc(w.text)}</span></span></div>`;
 }
+/** Git y GitHub de la sesión abierta (del registro), con el aviso de gh si no anda. */
+function sesGitHtml(name) {
+  const key = String(name || "").toLowerCase();
+  const s = (S.sessions || []).find((x) => String(x.name).toLowerCase() === key);
+  const bar = s ? gitBarHtml(s) : "";
+  const gh = ghStatusHtml();
+  return bar || gh ? `<div class="ses-git">${bar}${gh}</div>` : "";
+}
 function paintSesThread(full) {
   const host = $("#ses-thread");
   if (!host) return;
@@ -1900,7 +1923,7 @@ function paintSesThread(full) {
   const wait = cur.waiting ? `<li class="row xs muted smsg-wait"><span class="lg-spinner" aria-hidden="true"></span>${esc(cur.name)} todavía no contestó. Cuando lo haga, te aparece en Hoy.</li>` : "";
   const none = cur.msgs.length ? "" : `<li class="xs muted smsg-wait">Todavía no hay mensajes con ${esc(cur.name)}.</li>`;
   const last = cur.msgs[cur.msgs.length - 1];
-  const head = `<div class="chead ses-chead"><div class="grow col ses-title"><h2 id="t-thread" class="handle">${esc(cur.name)}</h2><span class="xs muted">${cur.count} ${cur.count === 1 ? "mensaje" : "mensajes"}${last ? ` · el último ${esc(last.pending ? "recién" : relTime(last.ts))}` : ""}</span></div>${cur.projects.map((p) => chip("brand", p)).join("")}</div>${sesLiveHtml()}`;
+  const head = `<div class="chead ses-chead"><div class="grow col ses-title"><h2 id="t-thread" class="handle">${esc(cur.name)}</h2><span class="xs muted">${cur.count} ${cur.count === 1 ? "mensaje" : "mensajes"}${last ? ` · el último ${esc(last.pending ? "recién" : relTime(last.ts))}` : ""}</span></div>${cur.projects.map((p) => chip("brand", p)).join("")}</div>${sesGitHtml(cur.name)}${sesLiveHtml()}`;
   if (full) {
     const asking = S.ses.asking === cur.name;
     host.innerHTML = `<div id="ses-head">${head}</div><ol class="msgs ses-msgs" id="ses-msgs" aria-label="Mensajes con ${esc(cur.name)}">${msgs}${wait}${none}</ol>

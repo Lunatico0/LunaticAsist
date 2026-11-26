@@ -27,6 +27,7 @@ const KINDS = {
   followup: { label: "Sin respuesta", tone: "warning", icon: "clock" },
   mail: { label: "Mail para responder", tone: "warning", icon: "chat" },
   planner: { label: "Tarea de Planner", tone: "info", icon: "list" },
+  github: { label: "GitHub", tone: "info", icon: "external" },
 };
 /** Rótulo, tono (warning, info, brand) e ícono de una tarjeta. source: el de la novedad. */
 export function queueKindMeta(kind, source) {
@@ -209,6 +210,50 @@ const STATES = {
 };
 export function sessionStateMeta(state) {
   return { ...(STATES[state] || STATES["en espera"]) };
+}
+
+const PR_CHECKS = {
+  green: { text: "checks en verde", tone: "success" },
+  red: { text: "checks en rojo", tone: "danger" },
+  pending: { text: "checks corriendo", tone: "info" },
+};
+const CI_RED = new Set(["failure", "timed_out", "startup_failure"]);
+/**
+ * Barra de git de una sesión (3.1 y 3.2): rama, commits de hoy, sin commitear, su PR con los checks
+ * y el último CI de la rama. s: { git (lib/gitwatch), gh: { pr, ci } }. Partes: { text, tone, mono? }.
+ */
+export function gitBar(s) {
+  const git = s && s.git;
+  if (!git) return [];
+  if (!git.repo) return [{ text: git.error ? "No pude leer git en esta carpeta" : "La carpeta no es un repo de git", tone: "muted" }];
+  const n = Number(git.commitsToday) || 0, u = Number(git.uncommitted) || 0;
+  const out = [
+    git.branch ? { text: git.branch, tone: "muted", mono: true } : { text: "HEAD suelto", tone: "muted" },
+    { text: n ? `${n} ${n === 1 ? "commit" : "commits"} hoy` : "Sin commits hoy", tone: "muted" },
+    u ? { text: `${u} sin commitear`, tone: "warning" } : { text: "Sin cambios sin commitear", tone: "muted" },
+  ];
+  const gh = s.gh || {};
+  if (gh.pr && gh.pr.number) {
+    const c = PR_CHECKS[gh.pr.checks];
+    out.push(c ? { text: `PR ${gh.pr.number}: ${c.text}`, tone: c.tone } : { text: `PR ${gh.pr.number}`, tone: "muted" });
+  }
+  if (gh.ci) {
+    if (gh.ci.status !== "completed") out.push({ text: "CI corriendo", tone: "info" });
+    else if (gh.ci.conclusion === "success") out.push({ text: "CI en verde", tone: "success" });
+    else if (CI_RED.has(gh.ci.conclusion)) out.push({ text: "CI en rojo", tone: "danger" });
+    else out.push({ text: "CI sin resultado", tone: "muted" });
+  }
+  return out;
+}
+
+const GH_TEXT = {
+  "sin-auth": "Conectá gh con gh auth login",
+  "sin-gh": "No encontré gh (GitHub CLI): instalalo y conectalo con gh auth login",
+  error: "No pude consultar GitHub con gh; reintento en 5 minutos",
+};
+/** Aviso de gh para Sesiones ("" si anda o todavía no corrió). Nunca pide credenciales. */
+export function ghStatusText(gh) {
+  return (gh && GH_TEXT[gh.status]) || "";
 }
 
 /**

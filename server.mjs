@@ -47,6 +47,8 @@ import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageVie
 import { showToast } from "./lib/notify.mjs";
 import { readFollowups, writeFollowups, dueFollowups, markOverdue, followupCard, closeFollowupsFor, FOLLOWUP_ABOUT_MAX } from "./lib/followups.mjs";
 import { readPlanner, writePlanner, pendingPlanner, markQueued, plannerCard } from "./lib/planner.mjs";
+import { makeRunner, createGitWatch } from "./lib/gitwatch.mjs";
+import { ghFetch, ghChanges, nextGhDoc, ghForSession, readGh, writeGh } from "./lib/ghwatch.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 
 const PROFILE = getProfile();
@@ -728,6 +730,63 @@ async function plannerTick(now) {
   for (const c of cards) notifyWidget(queueNotice(c));
 }
 
+// ---------- vigías locales: git por proyecto (3.2) y GitHub y CI (3.1), cero tokens ----------
+// Cada 5 minutos, solo si hay sesiones activas con carpeta: git en cada carpeta (en serie, con
+// timeout) y después gh. Comandos con execFile y args en lista. ASISTENTE_WATCH_MS acorta el
+// intervalo solo en un server de test; ASISTENTE_FAKE_GH (también solo en test) es un gh falso.
+const WATCH_MS = isTestServer() && Number(process.env.ASISTENTE_WATCH_MS) > 0 ? Number(process.env.ASISTENTE_WATCH_MS) : 5 * 60 * 1000;
+const cmdRunner = makeRunner({ execFile, fakeGh: isTestServer() ? process.env.ASISTENTE_FAKE_GH || null : null });
+const gitWatch = createGitWatch({ run: cmdRunner });
+let watchRunning = null;
+const sessionKey = (name) => String(name || "").replace(/\s+/g, " ").trim().toLowerCase();
+function watchTick() {
+  if (watchRunning) return watchRunning;
+  watchRunning = (async () => {
+    const now = new Date();
+    const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
+    const active = listSessions(index, queue, now).filter((s) => s.state !== "inactiva" && s.cwd);
+    if (!active.length) return;
+    await gitWatch.refresh(active);
+    await ghTick(active, new Date());
+    broadcast({ type: "sessions" });
+  })().catch((e) => console.error("vigías:", e)).finally(() => { watchRunning = null; });
+  return watchRunning;
+}
+/**
+ * gh sobre los repos de las sesiones activas (sacados de su git) y una tarjeta por cada cambio
+ * nuevo (lib/ghwatch.mjs); lo avisado queda en data/gh.json para no repetirlo. Sin gh o sin
+ * sesión: queda el estado y se loguea una sola vez, cuando cambia.
+ */
+async function ghTick(sessions, now) {
+  const repos = new Map();
+  for (const s of sessions) {
+    const g = gitWatch.get(s.cwd);
+    if (!g || !g.repo || !g.repoSlug) continue;
+    const r = repos.get(g.repoSlug) || { slug: g.repoSlug, project: s.project || g.repoSlug.split("/")[1], branches: [] };
+    if (g.branch && !r.branches.includes(g.branch)) r.branches.push(g.branch);
+    repos.set(g.repoSlug, r);
+  }
+  const fresh = await ghFetch({ run: cmdRunner, repos: [...repos.values()] });
+  const prev = await readGh();
+  if (fresh.status !== prev.status && (fresh.status !== "ok" || prev.status)) console.log(`gh: ${fresh.status}${fresh.error ? ` (${fresh.error})` : ""}`);
+  const changes = ghChanges(fresh, prev.seen);
+  if (!changes.length) return writeGh(nextGhDoc(prev, fresh, [], now));
+  const cards = [];
+  await updateQueue(async (q) => {
+    let queue = q;
+    const added = [];
+    for (const c of changes) {
+      const r = addQueueItem(queue, normalizeQueueItem(c.card, { id: newQueueId(), now }), now);
+      queue = r.queue;
+      if (r.item) cards.push(r.item);
+      added.push({ key: c.key, queueId: r.item ? r.item.id : "duplicado" });
+    }
+    await writeGh(nextGhDoc(prev, fresh, added, now));
+    return queue;
+  });
+  for (const c of cards) notifyWidget(queueNotice(c));
+}
+
 async function prepTick(now, settings) {
   if (!assistantStatus(now, settings, await getState()).on) return;
   const [plan, cal, st] = await Promise.all([readJson("plan.json"), readJson("calendar.json"), getState()]);
@@ -887,7 +946,10 @@ async function receiveReply(reply, source, preferredConv) {
     return doc;
   });
   if (dup) return { duplicate: true };
-  await recordSessions([{ type: "in", name: item.from, project: item.project, at: item.at, summary: item.title || null, text: item.text }]).catch((e) => console.error("sesiones:", e));
+  const sdoc = await recordSessions([{ type: "in", name: item.from, project: item.project, at: item.at, summary: item.title || null, text: item.text }]).catch((e) => console.error("sesiones:", e));
+  // La sesión contestó: git en su carpeta (3.2), sin esperar. gh queda para la vuelta de 5 minutos.
+  const sent = sdoc && sdoc.sessions && sdoc.sessions[sessionKey(item.from)];
+  if (sent && sent.cwd) gitWatch.refreshDir(sent.cwd).then(() => broadcast({ type: "sessions" })).catch((e) => console.error("git:", e));
   const queued = needsQueueItem(item) ? await addReplyItem(item).catch((e) => { console.error("cola:", e); return null; }) : null;
   await appendAgentReply(item.convId, item);
   broadcast({ type: "chat-updated", convId: item.convId, from: "agent" });
@@ -902,10 +964,12 @@ async function importRepliesFromTranscripts() {
   const { names: assistantNames, nameToConv } = assistantSessions(tl, convs);
   if (!assistantNames.size) return 0;
   // Registro: lo que entra al asistente es "in"; lo que el asistente le pide a una sesión, "out".
+  // La carpeta de la sesión sale de su transcript (para git por proyecto).
   const events = [];
+  const cwdOf = (name) => (tl.sessionCwds && tl.sessionCwds[name]) || undefined;
   for (const msg of tl.messages) {
-    if (assistantNames.has(msg.to) && !assistantNames.has(msg.from)) events.push({ type: "in", name: msg.from, project: msg.fromProject, at: msg.ts, summary: msg.summary, text: msg.body });
-    else if (assistantNames.has(msg.from) && msg.to && !assistantNames.has(msg.to)) events.push({ type: "out", name: msg.to, project: msg.toProject, at: msg.ts });
+    if (assistantNames.has(msg.to) && !assistantNames.has(msg.from)) events.push({ type: "in", name: msg.from, project: msg.fromProject, cwd: cwdOf(msg.from), at: msg.ts, summary: msg.summary, text: msg.body });
+    else if (assistantNames.has(msg.from) && msg.to && !assistantNames.has(msg.to)) events.push({ type: "out", name: msg.to, project: msg.toProject, cwd: cwdOf(msg.to), at: msg.ts });
   }
   await recordSessions(events).catch((e) => console.error("sesiones:", e));
   const doc = (await readJson("agent-inbox.json")) || { version: 1, items: [] };
@@ -1409,8 +1473,10 @@ const server = http.createServer(async (req, res) => {
 
     // ----- registro de sesiones -----
     if (m === "GET" && pathname === "/api/sessions") {
-      const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
-      return json(res, 200, { sessions: listSessions(index, queue, new Date()) });
+      const [index, queue, gh] = await Promise.all([readJson("sessions.json"), readJson("queue.json"), readGh()]);
+      // Cada sesión con su barra de git (3.2) y el PR y CI de su rama (3.1); arriba, el estado de gh.
+      const sessions = listSessions(index, queue, new Date()).map((s) => { const git = gitWatch.get(s.cwd); return { ...s, git, gh: ghForSession(gh, git) }; });
+      return json(res, 200, { sessions, gh: { status: gh.status, checkedAt: gh.checkedAt } });
     }
     if (m === "POST" && pathname === "/api/sessions/open") {
       const { project, text } = await readBody(req);
@@ -1664,6 +1730,8 @@ server.listen(PORT, HOST, () => {
     console.log(ok ? `  Novedades: vigilando las notificaciones de Windows desde #${watcher.last}` : `  Novedades: ${watcher.stats.error}`);
   });
   if (AUTO) setInterval(tick, 30 * 1000);
+  // Vigías de git y GitHub (3.1 y 3.2): su propio reloj, cada 5 minutos.
+  if (AUTO) { setTimeout(watchTick, 1500); setInterval(watchTick, WATCH_MS); }
 });
 
 process.on("SIGINT", () => shutdown("sigint"));
