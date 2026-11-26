@@ -147,6 +147,15 @@ test("validateReply: kind, title, detail y options opcionales para la cola", () 
   assert.equal(validateReply({ from: "a", text: "x", kind: "teams", options: [{ label: "Responder", action: { type: "teams-reply", text: "Hola Ana", url: "msteams:/l/message/1" } }] }).ok, true);
 });
 
+test("validateReply: una opción con acción local no conserva campos extra que mande el agente", () => {
+  const r = validateReply({
+    from: "a", text: "x",
+    options: [{ label: "Ok", action: { type: "note.add", text: "Nota", project: "Acme", extra: "no debería quedar", foo: { bar: 1 } } }],
+  });
+  assert.equal(r.ok, true, r.errors.join(" "));
+  assert.deepEqual(r.reply.options[0].action, { type: "note.add", text: "Nota", project: "Acme" });
+});
+
 test("validateReply: rechaza kind, options y acciones inválidas, con errores en español", () => {
   const base = { from: "a", text: "x" };
   const err = (extra) => { const r = validateReply({ ...base, ...extra }); assert.equal(r.ok, false, JSON.stringify(extra)); return r.errors.join(" "); };

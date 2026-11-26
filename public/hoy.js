@@ -123,7 +123,18 @@ export function laterOutcome(item) {
 }
 
 /** Resultado de "Procesar ahora" (POST /api/queue/:id/process). done: la tarjeta sale de la lista. */
+/**
+ * Un ítem que ya estaba cerrado (409 con closed, al resolver, descartar, procesar o posponer):
+ * cuenta como hecho, se saca la tarjeta y se avisa en tono info. null si no es ese caso.
+ */
+export function closedOutcome(status, body = {}) {
+  if (status === 409 && body && body.closed) return { done: true, tone: "info", text: body.error || "Esto ya estaba resuelto." };
+  return null;
+}
+
 export function processOutcome(status, body = {}) {
+  const closed = closedOutcome(status, body);
+  if (closed) return closed;
   if (status === 200 && body.empty) return { done: true, tone: "info", text: "Ya no había respuestas pendientes" };
   if (status === 200) return { done: true, tone: "success", text: "Procesando la respuesta: aparece en el chat" };
   if (status === 409) return { done: false, tone: "info", text: body.error || "Ya la estoy procesando." };
@@ -235,8 +246,8 @@ function threadState(reg, lastFromMe, waiting) {
   return lastFromMe ? { tone: "muted", stateLabel: "Le escribió el asistente" } : { tone: "info", stateLabel: "Escribió la sesión" };
 }
 
-/** Clave de una sesión, la misma que lib/sessions.mjs (keyOf): sin espacios a los costados y en minúsculas. */
-export const sessionKey = (name) => String(name || "").trim().toLowerCase();
+/** Clave de una sesión, la misma que lib/sessions.mjs (keyOf): espacios colapsados, sin bordes y en minúsculas. */
+export const sessionKey = (name) => String(name || "").replace(/\s+/g, " ").trim().toLowerCase();
 
 /**
  * Hilos de /api/agents: uno por conversación, el más reciente primero. me: el nombre del proceso

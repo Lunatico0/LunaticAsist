@@ -120,6 +120,17 @@ test("processOutcome: Procesar ahora según la respuesta del server", () => {
   assert.deepEqual(H.processOutcome(409, { error: "Ya la estoy procesando." }), { done: false, tone: "info", text: "Ya la estoy procesando." });
   assert.deepEqual(H.processOutcome(404, { error: "No existe" }), { done: true, tone: "info", text: "Ya no estaba en la lista" });
   assert.deepEqual(H.processOutcome(500, {}), { done: false, tone: "danger", text: "Error 500" });
+  // Ya estaba cerrado (por ejemplo, tu mensaje ya la procesó): cuenta como hecho, en tono info.
+  assert.deepEqual(H.processOutcome(409, { error: "Ya se procesó con tu mensaje.", closed: true }), { done: true, tone: "info", text: "Ya se procesó con tu mensaje." });
+  assert.deepEqual(H.processOutcome(400, { error: "El ítem q-1 ya no está abierto (resolved)." }).tone, "danger", "un 400 sigue siendo error");
+});
+
+test("closedOutcome: resolver o descartar un ítem que ya estaba cerrado cuenta como hecho", () => {
+  assert.deepEqual(H.closedOutcome(409, { error: "Esto ya estaba resuelto.", closed: true }), { done: true, tone: "info", text: "Esto ya estaba resuelto." });
+  assert.deepEqual(H.closedOutcome(409, { closed: true }), { done: true, tone: "info", text: "Esto ya estaba resuelto." });
+  assert.equal(H.closedOutcome(409, { error: "Ya la estoy procesando." }), null, "un 409 sin closed no es eso");
+  assert.equal(H.closedOutcome(404, { error: "No existe el ítem q-1 en la cola." }), null);
+  assert.equal(H.closedOutcome(200, { ok: true }), null);
 });
 
 test("sessionStateMeta: rótulo y tono por estado", () => {

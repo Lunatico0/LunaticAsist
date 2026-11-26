@@ -74,7 +74,7 @@ test("server: la cola nace de agent-reply y de la fría; resolver, descartar y p
     assert.equal(okBody.effect.action.type, "note.add");
     const notes = await (await fetch(`${base}/api/notes`)).json();
     assert.ok(notes.notes.some((n) => n.text === "Migrar la tabla de Acme"), "la nota quedó anotada");
-    assert.equal((await post(`/api/queue/${question.id}/resolve`, { option: 0 })).status, 400, "ya no está abierto");
+    assert.equal((await post(`/api/queue/${question.id}/resolve`, { option: 0 })).status, 409, "ya estaba resuelto: 409 con closed");
     assert.equal((await post("/api/queue/q-nada/resolve", { option: 0 })).status, 404);
 
     // teams-reply: el server resuelve y devuelve la acción de UI; nada vuelve a la sesión.

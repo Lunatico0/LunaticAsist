@@ -18,6 +18,13 @@ test("renderMarkdown no deja pasar links javascript:", () => {
   assert.doesNotMatch(renderMarkdown("[x](javascript:alert(1))"), /href="javascript/);
 });
 
+test("renderMarkdown escapa la comilla simple, igual que el esc de la UI", () => {
+  const html = renderMarkdown("O'Brien [x](https://acme.example.com/a'b)");
+  assert.doesNotMatch(html, /'/);
+  assert.match(html, /O&#39;Brien/);
+  assert.match(html, /href="https:\/\/acme\.example\.com\/a&#39;b"/);
+});
+
 test("renderMarkdown: bloques de código, títulos y tablas simples", () => {
   const html = renderMarkdown("## Plan\n\n```\nlínea <1>\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |");
   assert.match(html, /<h3>Plan<\/h3>/);

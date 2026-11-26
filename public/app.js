@@ -653,12 +653,20 @@ async function hoyClick(e) {
     paintLeft();
     return;
   }
+  const dropQueued = (ref) => dropCard(`q-${ref}`, () => { S.queue = (S.queue || []).filter((x) => x.id !== ref); });
+  // Ya estaba cerrado (otra pestaña, el widget, tu mensaje): cuenta como hecho, sale la tarjeta y avisa en info.
+  const closedDone = (r, ref) => { const c = H.closedOutcome(r.status, r.body); if (c) { toast(c.text, c.tone); dropQueued(ref); } return Boolean(c); };
   const opt = e.target.closest("[data-q-opt]");
   if (opt) {
     const [ref, i] = opt.dataset.qOpt.split("|");
     opt.disabled = true;
-    try { const r = await api("POST", `/api/queue/${encodeURIComponent(ref)}/resolve`, { option: Number(i) }); await runEffect(r.effect); dropCard(`q-${ref}`, () => { S.queue = (S.queue || []).filter((x) => x.id !== ref); }); }
-    catch (err) { opt.disabled = false; toast(err.message, "danger"); }
+    try {
+      const r = await apiRaw("POST", `/api/queue/${encodeURIComponent(ref)}/resolve`, { option: Number(i) });
+      if (closedDone(r, ref)) return;
+      if (r.status !== 200) throw new Error(r.body.error || `Error ${r.status}`);
+      await runEffect(r.body.effect);
+      dropQueued(ref);
+    } catch (err) { opt.disabled = false; toast(err.message, "danger"); }
     return;
   }
   const later = e.target.closest("[data-q-later]");
@@ -669,9 +677,11 @@ async function hoyClick(e) {
     if (o.collapse) { S.hoy.open = null; paintLeft(); toast(o.text, o.tone); return; }
     later.disabled = true;
     try {
-      await api("POST", `/api/queue/${encodeURIComponent(ref)}/resolve`, {});
+      const r = await apiRaw("POST", `/api/queue/${encodeURIComponent(ref)}/resolve`, {});
+      if (closedDone(r, ref)) return;
+      if (r.status !== 200) throw new Error(r.body.error || `Error ${r.status}`);
       toast(o.text, o.tone);
-      dropCard(`q-${ref}`, () => { S.queue = (S.queue || []).filter((x) => x.id !== ref); });
+      dropQueued(ref);
     } catch (err) { later.disabled = false; toast(err.message, "danger"); }
     return;
   }
@@ -679,8 +689,13 @@ async function hoyClick(e) {
   if (dis) {
     const ref = dis.dataset.qDiscard;
     dis.disabled = true;
-    try { await api("POST", `/api/queue/${encodeURIComponent(ref)}/discard`); toast("Descartado", "info"); dropCard(`q-${ref}`, () => { S.queue = (S.queue || []).filter((x) => x.id !== ref); }); }
-    catch (err) { dis.disabled = false; toast(err.message, "danger"); }
+    try {
+      const r = await apiRaw("POST", `/api/queue/${encodeURIComponent(ref)}/discard`);
+      if (closedDone(r, ref)) return;
+      if (r.status !== 200) throw new Error(r.body.error || `Error ${r.status}`);
+      toast("Descartado", "info");
+      dropQueued(ref);
+    } catch (err) { dis.disabled = false; toast(err.message, "danger"); }
     return;
   }
   const pr = e.target.closest("[data-q-process]");
@@ -691,7 +706,7 @@ async function hoyClick(e) {
       const r = await apiRaw("POST", `/api/queue/${encodeURIComponent(ref)}/process`);
       const o = H.processOutcome(r.status, r.body);
       toast(o.text, o.tone);
-      if (o.done) dropCard(`q-${ref}`, () => { S.queue = (S.queue || []).filter((x) => x.id !== ref); });
+      if (o.done) dropQueued(ref);
       else pr.disabled = false;
     } catch (err) { pr.disabled = false; toast(err.message, "danger"); }
     return;

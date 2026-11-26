@@ -23,7 +23,7 @@ import { SessionTurnQueue, sessionTurnDecision, conversationWarm, warmMinutesLef
 import { validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey } from "./lib/agentinbox.mjs";
 import { projectFromSessionName } from "./lib/transcripts.mjs";
 import { applyAction, readPersonal, readNotes, syncPlanTimes, runSerialized, onSessionOpened } from "./lib/actions-io.mjs";
-import { EMPTY_QUEUE, normalizeQueueItem, addQueueItem, resolveQueueItem, discardQueueItem, reopenQueueItem, repliesWithoutItem, openItems, closeDay } from "./lib/queue.mjs";
+import { EMPTY_QUEUE, normalizeQueueItem, addQueueItem, resolveQueueItem, discardQueueItem, reopenQueueItem, repliesWithoutItem, openItems, isOpenOn, closeDay } from "./lib/queue.mjs";
 import { EMPTY_SESSIONS, applySessionEvent, listSessions } from "./lib/sessions.mjs";
 import { prepRemindersDue, snoozePrep, setMeetingPrep, meetingPrepState } from "./lib/prep.mjs";
 import { applyPlan, applyInbox, validateAction } from "./lib/actions.mjs";
@@ -263,16 +263,26 @@ async function runSessionFor(convId) {
   const explicit = explicitTurns.get(convId) || null;
   if (explicit) explicitTurns.delete(convId);
   const tell = (out) => explicit.resolve(out);
-  const { settings, d } = await sessionDecision(convId, { force: Boolean(explicit) });
-  if (explicit) {
-    // "cap" es la última condición de sessionTurnDecision: con cap todo lo demás ya dio bien.
-    if (d.action !== "run" && d.action !== "cap") return tell({ ok: false, error: `No pude procesarla ahora (${d.reason || d.action}).` });
-    const conv = await getConversation(convId);
-    if (!conv || !conv.messages.some((m) => m.role === "agent" && !m.delivered)) return tell({ ok: false, empty: true, error: "No hay respuestas pendientes en esa conversación." });
-    if (chatBusy() || live.busy) return tell({ ok: false, error: "Hay una respuesta en curso: probá de nuevo en un rato." });
-    // Sin await entre el aviso y el arranque: nadie se mete en el medio.
-    tell({ ok: true });
-  } else if (d.action !== "run") {
+  let settings, d;
+  try {
+    ({ settings, d } = await sessionDecision(convId, { force: Boolean(explicit) }));
+    if (explicit) {
+      // "cap" es la última condición de sessionTurnDecision: con cap todo lo demás ya dio bien.
+      if (d.action !== "run" && d.action !== "cap") return tell({ ok: false, error: `No pude procesarla ahora (${d.reason || d.action}).` });
+      const conv = await getConversation(convId);
+      if (!conv || !conv.messages.some((m) => m.role === "agent" && !m.delivered)) return tell({ ok: false, empty: true, error: "No hay respuestas pendientes en esa conversación." });
+      // Chat o vivo ocupados, o un mensaje del usuario retiene la cola (puede estar entre su
+      // settle y sendChat): este turno le sacaría el chat y su mensaje fallaría ya con el 200 mandado.
+      if (sessionTurns.blocked()) return tell({ ok: false, error: "Hay una respuesta en curso: probá de nuevo en un rato." });
+      // Sin await entre el aviso y el arranque: nadie se mete en el medio.
+      tell({ ok: true });
+    }
+  } catch (e) {
+    // La entrada de explicitTurns ya se borró: si no se contesta acá, el pedido de "Procesar ahora" queda colgado.
+    if (explicit) { tell({ ok: false, error: String((e && e.message) || e) }); await reopenResolved(explicit.itemId); }
+    throw e;
+  }
+  if (!explicit && d.action !== "run") {
     // Cambió entre que llegó y la ventana: queda para el próximo mensaje, con el aviso crudo.
     const conv = await getConversation(convId);
     const pending = conv ? conv.messages.filter((m) => m.role === "agent" && !m.delivered) : [];
@@ -283,19 +293,21 @@ async function runSessionFor(convId) {
     return;
   }
   let r;
-  try { r = await runSessionTurn({ convId, settings }); } catch (e) { if (explicit) await reopenExplicit(explicit.itemId); throw e; }
+  try { r = await runSessionTurn({ convId, settings }); } catch (e) { if (explicit) await reopenResolved(explicit.itemId); throw e; }
   // "Procesar ahora" que no llegó a procesar (turno con error u ocupado): el ítem vuelve a abrirse.
-  if (explicit && (r.status === "error" || r.status === "busy")) await reopenExplicit(explicit.itemId);
+  if (explicit && (r.status === "error" || r.status === "busy")) await reopenResolved(explicit.itemId);
   if (r.status === "busy") { if (!explicit) sessionTurns.notify(convId); return; }
-  if (r.status === "empty") return;
+  // "Procesar ahora" que encontró todo ya leído (otro turno se las llevó entre el chequeo y este):
+  // el ítem se cierra como "Ya no había respuestas pendientes", no como procesado.
+  if (r.status === "empty") { if (explicit) await closeColdAs(explicit.itemId, COLD_EMPTY); return; }
   const today = localDateKey();
   if (!explicit) await updateState((s) => ({ ...s, liveWakes: countWake(s.liveWakes, today) }));
   broadcast({ type: "chat-updated", convId, from: "agent" });
   notifyWidget(noticeFromWake(r.msg));
   console.log(`${liveStamp()} turno de sesión: ${r.count} respuesta(s) de ${r.msg.from} por ${r.live ? "el vivo" : "--resume"}, ${r.status}${typeof r.cost === "number" ? `, US$ ${r.cost.toFixed(3)}` : ""}${r.msg.error ? ` (${r.msg.error})` : ""}`);
 }
-/** Reabre el ítem de "Procesar ahora" cuando el turno falló; si ya no está resuelto, no hace nada. */
-async function reopenExplicit(itemId) {
+/** Reabre un ítem resuelto cuando lo que lo resolvió falló ("Procesar ahora", acción local); si ya no está resuelto, no hace nada. */
+async function reopenResolved(itemId) {
   await updateQueue((q) => {
     const it = q.items.find((x) => x.id === itemId);
     return it && it.status === "resolved" ? reopenQueueItem(q, itemId, new Date()) : null;
@@ -664,7 +676,8 @@ async function addReplyItem(item) {
 const usd2 = (n) => `US$ ${n.toFixed(2)}`;
 /**
  * Respuesta con la conversación fría y coldPolicy "preguntar": ítem kind "cold" con el estimado
- * (estimateUsd es el máximo del rango). Uno abierto por conversación. Sin opciones: el botón
+ * (estimateUsd es el máximo del rango). Uno abierto por conversación: otra respuesta lo actualiza
+ * (devuelve el ítem actualizado; null si no cambió nada). Sin opciones: el botón
  * "Procesar ahora" es POST /api/queue/:id/process (la cola no admite acciones que corran un turno).
  * pending: las respuestas a cubrir ({ from, project, content }). Solo cuentan las que no tienen su
  * propio ítem abierto (una pregunta ya lo tiene): si no queda ninguna suelta, no hay fría.
@@ -679,9 +692,17 @@ async function addColdItem(convId, pending) {
     const today = localDateKey(now);
     const loose = repliesWithoutItem(q, convId, pending, today);
     if (!loose.length) return null;
-    if (openItems(q, today).some((i) => i.kind === "cold" && i.convId === convId)) return null;
     const reply = loose.at(-1);
     const input = { from: reply.from || "otra sesión", project: reply.project || null, kind: "cold", title: `Respuesta de ${reply.from || "otra sesión"}`, detail: clip(reply.content, 600), text, estimateUsd: est.maxUsd };
+    const open = openItems(q, today).find((i) => i.kind === "cold" && i.convId === convId);
+    if (open) {
+      // Ya hay una fría abierta: la misma tarjeta pasa a mostrar la respuesta más nueva (y su
+      // estimado). Conserva id, createdAt y su lugar; la clave de dedupe es la de lo que muestra.
+      const fresh = normalizeQueueItem(input, { id: open.id, now });
+      if (fresh.key === open.key && fresh.text === open.text && fresh.project === open.project) return null;
+      added = { ...open, from: fresh.from, project: fresh.project, title: fresh.title, detail: fresh.detail, text: fresh.text, estimateUsd: fresh.estimateUsd, key: fresh.key, updatedAt: fresh.updatedAt };
+      return { ...q, items: q.items.map((x) => (x.id === open.id ? added : x)) };
+    }
     const r = addQueueItem(q, { ...normalizeQueueItem(input, { id: newQueueId(), now }), convId }, now);
     added = r.item;
     return r.queue;
@@ -832,11 +853,27 @@ async function closingSummary(now = new Date()) {
  * a mañana es un plan.add de mañana y queda respondido; el descartado, descartado.
  * Antes de escribir, ensaya todo en memoria: si el plan o el inbox no quedarían válidos, 409 y no
  * toca nada (si no, un reintento duplicaría los plan.add que ya se habían guardado).
+ * Leer, ensayar y escribir van en UNA sección: dentro de la cadena de la cola y, adentro, la de las
+ * acciones (plan e inbox). Nadie escribe esos archivos en el medio, y un ítem que se resolvió antes
+ * ya no está abierto en la foto. Un segundo cierre mientras corre uno: 409.
  */
+let closingNow = false;
 async function applyClosingDecisions(decisions, now = new Date()) {
   if (!decisions || typeof decisions !== "object" || Array.isArray(decisions)) throw httpError(400, "decisions tiene que ser un objeto { id: move | discard }.");
+  if (closingNow) throw httpError(409, "Ya estoy cerrando el día.");
+  closingNow = true;
+  try {
+    await updateQueue((queue) => runSerialized(({ apply }) => closeInChain(decisions, now, queue, apply)));
+  } finally {
+    closingNow = false;
+  }
+  broadcast({ type: "data-changed" });
+}
+
+/** El cierre ya dentro de las dos cadenas: devuelve la cola nueva (o la misma si no había abiertos). */
+async function closeInChain(decisions, now, queue, apply) {
   const today = localDateKey(now), tomorrow = addDays(today, 1);
-  const [queue, plan, inbox] = await Promise.all([readJson("queue.json"), readJson("plan.json"), readJson("inbox.json")]);
+  const [plan, inbox] = await Promise.all([readJson("plan.json"), readJson("inbox.json")]);
   const queueIds = new Set(openItems(queue, today).map((i) => i.id));
   const planIds = new Set(todayPlanOpen(plan, today).map((i) => i.id));
   const inboxById = new Map(inboxOpen(inbox).map((i) => [i.id, i]));
@@ -860,18 +897,11 @@ async function applyClosingDecisions(decisions, now = new Date()) {
   const all = [...actions, ...closed.planActions];
   rehearseClosing(all, plan, inbox);
   for (const a of all) {
-    const r = await applyAction(a, { by: "user" });
+    const r = await apply(a, { by: "user" });
     if (!r.ok) throw httpError(500, `No pude aplicar ${a.type}: ${r.error}`);
   }
-  // Se escribe en serie sobre la cola guardada: solo cambian los ítems decididos que siguen abiertos.
-  const decided = new Map(closed.queue.items.filter((i) => i.id in queueDec).map((i) => [i.id, i]));
-  if (decided.size) {
-    await updateQueue((q) => {
-      const open = new Set(openItems(q, today).map((i) => i.id));
-      return { ...q, items: q.items.map((i) => (decided.has(i.id) && open.has(i.id) ? decided.get(i.id) : i)) };
-    });
-  }
-  broadcast({ type: "data-changed" });
+  // La cola es la misma que se leyó: nadie la escribió en el medio.
+  return closed.queue;
 }
 
 /** Aplica las acciones del cierre sobre copias del plan y el inbox y valida el resultado. Tira 409 si algo no cierra. */
@@ -1211,19 +1241,26 @@ const server = http.createServer(async (req, res) => {
       if (op === "process") return processColdItem(res, id, now);
       let effect = null, applied = null;
       try {
-        await updateQueue(async (q) => {
+        await updateQueue((q) => {
+          // Ya cerrado (otra pestaña, el widget, tu mensaje): 409 con closed, la UI lo da por hecho.
+          const closed = closedError(q, id, now);
+          if (closed) throw closed;
           if (op === "discard") return discardQueueItem(q, id, now);
           const r = resolveQueueItem(q, id, body.option === undefined ? null : body.option, now);
           effect = r.effect;
-          // Acción local: se aplica antes de guardar; si falla, la cola no cambia.
-          if (effect && effect.kind === "local") {
-            applied = await applyAction(effect.action, { by: "user", startSync: (k, why) => startSync(k, why).catch(() => {}) });
-            if (!applied.ok) throw httpError(400, applied.error);
-          }
           return r.queue;
         });
       } catch (e) {
-        return json(res, e.status || (/No existe/.test(e.message) ? 404 : 400), { error: e.message });
+        return json(res, e.status || (/No existe/.test(e.message) ? 404 : 400), e.closed ? { error: e.message, closed: true } : { error: e.message });
+      }
+      // Acción local: recién con el ítem resuelto guardado (si no se pudo guardar, no se aplica y un
+      // segundo click no la repite). Si la acción falla, el ítem vuelve a abrirse.
+      if (effect && effect.kind === "local") {
+        applied = await applyAction(effect.action, { by: "user", startSync: (k, why) => startSync(k, why).catch(() => {}) });
+        if (!applied.ok) {
+          await reopenResolved(id);
+          return json(res, 400, { error: applied.error });
+        }
       }
       if (applied) { broadcast({ type: "data-changed" }); if (touchesNotes([applied])) broadcast({ type: "notes" }); }
       if (op !== "resolve") return json(res, 200, { ok: true });
@@ -1351,6 +1388,8 @@ const server = http.createServer(async (req, res) => {
  */
 async function processColdItem(res, id, now) {
   const q0 = (await readJson("queue.json")) || EMPTY_QUEUE;
+  const closed = closedError(q0, id, now);
+  if (closed) return json(res, 409, { error: closed.message, closed: true });
   try { resolveQueueItem(q0, id, null, now); } catch (e) { return json(res, /No existe/.test(e.message) ? 404 : 400, { error: e.message }); }
   const it = q0.items.find((x) => x.id === id);
   if (it.kind !== "cold") return json(res, 400, { error: "Procesar ahora es solo para una respuesta fría." });
@@ -1365,12 +1404,40 @@ async function processColdItem(res, id, now) {
   const out = await started;
   // Sin respuestas pendientes no hay nada que procesar: el ítem quedó viejo y se cierra.
   if (!out.ok && !out.empty) return json(res, 409, { error: out.error });
-  const label = out.empty ? "Ya no había respuestas pendientes" : "Procesar ahora";
-  await updateQueue((q) => {
-    const r = resolveQueueItem(q, id, null, new Date());
-    return { ...r.queue, items: r.queue.items.map((x) => (x.id === id ? { ...x, resolution: { option: null, label } } : x)) };
-  }).catch((e) => console.error("cola:", e.message || e));
+  await closeColdAs(id, out.empty ? COLD_EMPTY : COLD_PROCESSED).catch((e) => console.error("cola:", e.message || e));
   return json(res, 200, out.empty ? { ok: true, empty: true } : { ok: true });
+}
+
+// Cómo se cerró una fría (resolution.label). El turno de "Procesar ahora" corre aparte de la ruta:
+// si encuentra todo ya leído, corrige COLD_PROCESSED por COLD_EMPTY, llegue antes o después.
+const COLD_PROCESSED = "Procesar ahora";
+const COLD_EMPTY = "Ya no había respuestas pendientes";
+const COLD_BY_MESSAGE = "Procesada con tu mensaje";
+/** Cierra una fría con su etiqueta: si sigue abierta la resuelve; si ya se cerró como procesada y era vacía, corrige la etiqueta; si no, nada. */
+function closeColdAs(id, label) {
+  return updateQueue((q) => {
+    const it = q.items.find((x) => x.id === id);
+    if (!it) return null;
+    const now = new Date();
+    if (isOpenOn(it, localDateKey(now))) {
+      const r = resolveQueueItem(q, id, null, now);
+      return { ...r.queue, items: r.queue.items.map((x) => (x.id === id ? { ...x, resolution: { option: null, label } } : x)) };
+    }
+    const wasProcessed = it.status === "resolved" && it.resolution && it.resolution.label === COLD_PROCESSED;
+    if (label !== COLD_EMPTY || !wasProcessed) return null;
+    return { ...q, items: q.items.map((x) => (x.id === id ? { ...x, resolution: { ...x.resolution, label } } : x)) };
+  });
+}
+
+/**
+ * Ítem que ya no está abierto: error 409 con closed (la UI lo da por hecho) y un texto según cómo
+ * se cerró. null si está abierto o no existe (eso lo contesta la validación de siempre: 404).
+ */
+function closedError(q, id, now) {
+  const it = ((q && q.items) || []).find((x) => x.id === id);
+  if (!it || isOpenOn(it, localDateKey(now))) return null;
+  const byMessage = it.status === "resolved" && it.resolution && it.resolution.label === COLD_BY_MESSAGE;
+  return Object.assign(new Error(byMessage ? "Ya se procesó con tu mensaje." : "Esto ya estaba resuelto."), { status: 409, closed: true });
 }
 
 /** Las frías abiertas de una conversación se cierran cuando el usuario le escribe: su turno lee esas respuestas. */
@@ -1380,7 +1447,7 @@ function resolveColdFor(convId, now = new Date()) {
     if (!ids.size) return null;
     let next = q;
     for (const id of ids) next = resolveQueueItem(next, id, null, now).queue;
-    return { ...next, items: next.items.map((x) => (ids.has(x.id) ? { ...x, resolution: { option: null, label: "Procesada con tu mensaje" } } : x)) };
+    return { ...next, items: next.items.map((x) => (ids.has(x.id) ? { ...x, resolution: { option: null, label: COLD_BY_MESSAGE } } : x)) };
   });
 }
 

@@ -3,13 +3,14 @@
 // cursiva, código y links seguros.
 // Módulo compartido: lo usa la UI y lo prueban los tests de node.
 
-const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 
 function inline(text) {
   const codes = [];
   let s = esc(text).replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
-    const u = url.replace(/&amp;/g, "&");
+    // Deshace esc (lo que ya escapó el texto) para volver a escapar una sola vez en el href.
+    const u = url.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
     if (!/^(https?:|mailto:)/i.test(u)) return label;
     return `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
   });

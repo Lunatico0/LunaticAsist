@@ -536,6 +536,10 @@ public class AsistenteWidget {
           if (ok && Flag(r, "empty")) msg = "Ya no había respuestas pendientes";
         } else r = new Dictionary<string, object> { { "error", "Ese botón no hace nada en esta versión del widget." } };
       } catch (Exception ex) { r = new Dictionary<string, object> { { "error", ex.Message } }; }
+      // Ítem de la cola que ya estaba cerrado (409 con closed): cuenta como hecho, con el texto del server
+      // en tono normal. No copia ni abre nada: esa opción no se aplicó ahora.
+      bool closed = !ok && (act == "resolve" || act == "process") && Flag(r, "closed");
+      if (closed) { ok = true; msg = S(r, "error") ?? "Esto ya estaba resuelto."; copy = null; url = null; }
       var err = ok ? null : (S(r, "error") ?? "No se pudo.");
       win.Dispatcher.BeginInvoke(new Action(() => {
         // La burbuja ya muestra otra cosa: no se le tocan botones, estado ni timers (ni el repeat del aviso nuevo).

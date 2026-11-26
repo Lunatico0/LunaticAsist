@@ -57,6 +57,18 @@ test("SessionTurnQueue.hold: mientras Ana manda no arranca otro turno; settle co
   assert.deepEqual(runs, ["c1", "c2"]);
 });
 
+test("SessionTurnQueue.blocked: retenida por un mensaje del usuario u ocupada, igual que la ventana", () => {
+  let busy = false;
+  const q = new SessionTurnQueue({ windowMs: 5, retryMs: 5, isBusy: () => busy, run: async () => {} });
+  assert.equal(q.blocked(), false);
+  const release = q.hold();
+  assert.equal(q.blocked(), true, "un mensaje del usuario la retiene: \"Procesar ahora\" no se mete en el medio");
+  release();
+  assert.equal(q.blocked(), false);
+  busy = true;
+  assert.equal(q.blocked(), true, "chat o vivo ocupado");
+});
+
 test("SessionTurnQueue.settle: espera el turno que está corriendo", async () => {
   let done = false;
   const q = new SessionTurnQueue({ windowMs: 1, retryMs: 5, run: async () => { await wait(40); done = true; } });

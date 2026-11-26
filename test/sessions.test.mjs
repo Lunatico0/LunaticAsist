@@ -79,6 +79,17 @@ test("sessionState: te necesita, respondió, trabajando, inactiva y en espera, e
   assert.equal(sessionState(entry(null, null), queueOf(), now), "inactiva", "sin actividad registrada");
 });
 
+test("sessionState: un nombre con espacios de más igual matchea el ítem de su sesión", () => {
+  const now = new Date(t("15:00"));
+  // El registro guarda el nombre con los espacios colapsados; la cola guarda el from tal cual (solo trim).
+  const idx = applySessionEvent(EMPTY_SESSIONS, { type: "in", name: "Acme  API", at: t("14:00") });
+  const [entry] = Object.values(idx.sessions);
+  assert.equal(entry.name, "Acme API");
+  assert.equal(sessionState(entry, queueOf(qi("acme  api")), now), "te necesita");
+  assert.equal(sessionState({ ...entry, name: "Acme   API " }, queueOf(qi("Acme API")), now), "te necesita");
+  assert.equal(validateSessions(idx).ok, true, validateSessions(idx).errors.join("; "));
+});
+
 test("listSessions: cada sesión con su estado, la de actividad más reciente primero", () => {
   let idx = EMPTY_SESSIONS;
   idx = applySessionEvent(idx, { type: "in", name: "acme-api", at: t("14:00"), summary: "Listo" });

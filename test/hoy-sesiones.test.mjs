@@ -180,3 +180,12 @@ test("popPlace: el popover del evento queda al costado del evento y adentro del 
   // No entra a ningún costado: queda pegado al borde izquierdo.
   assert.deepEqual(H.popPlace({ left: 10, top: 20, right: 950, bottom: 60 }, { left: 0, top: 0, width: 960, height: 800 }, { w: 320, h: 300 }), { left: 12, top: 20 });
 });
+
+test("sessionKey: igual que keyOf de lib/sessions.mjs (espacios colapsados, sin bordes, minúsculas)", () => {
+  assert.equal(H.sessionKey("  Acme   API "), "acme api");
+  assert.equal(H.sessionKey("acme-api"), "acme-api");
+  assert.equal(H.sessionKey(null), "");
+  // Un nombre con doble espacio encuentra su sesión en el registro (que guarda el nombre colapsado).
+  const th = H.sessionThreads([msg({ ts: "2026-11-26T10:05:00Z", from: "acme  api", to: ME, ...conv(ME, "acme  api") })], { me: ME, sessions: [{ name: "Acme API", state: "te necesita" }] });
+  assert.equal(th[0].stateLabel, "Te necesita");
+});
