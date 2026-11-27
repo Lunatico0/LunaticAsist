@@ -2448,7 +2448,7 @@ function paintVistaLocalViewer() {
     const link = it ? `<p class="xs"><a href="${esc(it.url)}" target="_blank" rel="noopener">Abrir en claude.ai</a></p>` : "";
     const [title, sub] = !it ? ["Elegí un artifact", "El visor lo muestra acá."]
       : it.dataOnly ? ["Se ve solo en claude.ai", "Es un diseño o una presentación de claude.ai: en la PC solo quedan sus datos."]
-      : ["Ya no está en esta PC", "El HTML local ya no está en la PC (estaba en una carpeta temporal)."];
+      : ["Ya no está en esta PC", "El HTML ya no está en esta PC. En claude.ai sigue."];
     host.innerHTML = `<div class="vista-none">${empty("eye", title, sub)}${link}</div>`;
     return;
   }
@@ -2459,13 +2459,32 @@ function paintVistaLocalViewer() {
       <div class="row vbar-actions">${segmented("vsize", V.VIEW_SIZES.map((s) => ({ value: s.id, label: s.label })), S.vista.size, "Tamaño del visor", "sm")}
       ${btn(code ? "Ver diseño" : "Ver código", { variant: "glass", size: "sm", icon: code ? "eye" : "list", attrs: `data-v-local-code aria-pressed="${code}"` })}
       ${btn("Ventana aparte", { variant: "glass", size: "sm", icon: "external", attrs: "data-v-local-window" })}
-      <a class="lg-btn lg-btn-ghost" data-size="sm" href="${esc(it.url)}" target="_blank" rel="noopener">${icon("external")}<span>Abrir en claude.ai</span></a></div>
+      <a class="lg-btn lg-btn-ghost" data-size="sm" href="${esc(it.url)}" target="_blank" rel="noopener">${icon("external")}<span>Abrir en claude.ai</span></a>
+      ${btn("Borrar de esta PC", { variant: "ghost", size: "sm", icon: "trash", attrs: "data-v-local-delete" })}</div>
     </div>
     <div class="vstage" id="vista-stage"><div class="vframe" style="width:${(V.VIEW_SIZES.find((s) => s.id === S.vista.size) || V.VIEW_SIZES[0]).width}">${code ? `<pre class="vcode" id="vista-code" tabindex="0" aria-label="Código de ${esc(it.title)}">Cargando...</pre>` : vistaFrameHtml({ kind: "html", name: it.title }, it.view)}</div></div>`;
   bindSegmented(host, "vsize", (v) => { S.vista.size = v; const fr = $(".vframe", host); if (fr) fr.style.width = (V.VIEW_SIZES.find((s) => s.id === v) || V.VIEW_SIZES[0]).width; });
   requestAnimationFrame(() => placeThumbs(host));
   if (code) vistaLocalLoadCode(it);
   vistaLocalWatchStart(it);
+}
+/** "Borrar de esta PC": confirma y borra solo la copia local (nunca el artifact de claude.ai). */
+function confirmDeleteLocalCopy(it) {
+  const id = String(it.url || "").replace(/\/+$/, "").split("/").pop();
+  const d = openDialog({
+    title: "¿Borrar de esta PC?", icon: "trash",
+    description: "Se borra solo la copia de esta PC. En claude.ai sigue.",
+    actions: `${btn("Cancelar", { variant: "ghost", attrs: "data-close" })}${btn("Borrar", { variant: "danger", solid: true, icon: "trash", attrs: "data-yes" })}`,
+  });
+  $("[data-close]", d.el).addEventListener("click", d.close);
+  $("[data-yes]", d.el).addEventListener("click", async () => {
+    try {
+      await api("DELETE", `/api/vista/local-artifacts/${encodeURIComponent(id)}`);
+      d.close();
+      toast("Copia borrada de esta PC", "info");
+      await refreshVistaLocal();
+    } catch (err) { toast(err.message, "danger"); }
+  });
 }
 async function vistaLocalLoadCode(it) {
   try {
@@ -2635,6 +2654,7 @@ function vistaClick(e) {
   }
   if (e.target.closest("[data-v-local-code]")) { S.vista.code = !S.vista.code; paintVistaLocalViewer(); return; }
   if (e.target.closest("[data-v-local-window]")) { const it = vistaLocalCurrent(); if (it && it.view) window.open(it.view, "_blank", "noopener"); return; }
+  if (e.target.closest("[data-v-local-delete]")) { const it = vistaLocalCurrent(); if (it) confirmDeleteLocalCopy(it); return; }
   const f = vistaCurrent();
   if (f && e.target.closest("[data-v-publish]")) { vistaArtifact("/api/vista/artifact", { path: f.path, session: f.session }, `Le pedí a ${f.session} que lo publique como artifact`); return; }
   if (f && e.target.closest("[data-v-sync]")) vistaArtifact("/api/vista/artifact/sync", { path: f.path }, `Le pedí a ${f.session} que sincronice el artifact`);

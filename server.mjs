@@ -60,7 +60,7 @@ import { getProfile, publicProfile } from "./lib/profile.mjs";
 import { stuckCandidate, stuckCheck, stuckCard, needsStuckCard, folderActivityMs, focusTerminal, remindStuck } from "./lib/stuck.mjs";
 import { resolveView, resolveLocalArtifact, resolveAbsolute, contentTypeOf, cspFor, parseRange, isRawable, vistaToday, scanViewable, markdownPage, changeRequestText, createWatchHub, viewKind, VIEW_PREFIX, VIEW_WATCH_PREFIX } from "./lib/view.mjs";
 import { createArtifactSync, artifactHash, artifactRequestText, ARTIFACTS_FILE, ARTIFACT_TICK_MS } from "./lib/artifacts.mjs";
-import { LocalArtifactIndex, claudeProjectsRoot, lastUrlSegment, localArtifactLink, LOCAL_VIEW_PREFIX, LOCAL_WATCH_PREFIX } from "./lib/localartifacts.mjs";
+import { LocalArtifactIndex, claudeProjectsRoot, lastUrlSegment, localArtifactLink, localArtifactCandidates, LOCAL_VIEW_PREFIX, LOCAL_WATCH_PREFIX } from "./lib/localartifacts.mjs";
 import { createRecipeStore, recipeCommand, buildRecipeMessage, recipeChatText, findRecipe, fillRecipe, recipeForPalette, recipesFor, holeDefaults, RECIPES_FILE } from "./lib/recipes.mjs";
 
 const PROFILE = getProfile();
@@ -1101,11 +1101,18 @@ function artifactResult(res, r) {
 // ---------- Vista > Artifacts: los publicados desde esta PC por cualquier sesión de Claude Code ----------
 // Se encuentran solos leyendo los transcripts (lib/localartifacts.mjs), sin que nadie los registre.
 const LOCAL_ARTIFACTS_REFRESH_MS = 60 * 1000;
-const localArtifacts = new LocalArtifactIndex({ root: claudeProjectsRoot(), cacheFile: path.join(DATA_DIR, "local-artifacts.json") });
+const localArtifacts = new LocalArtifactIndex({ root: claudeProjectsRoot(), cacheFile: path.join(DATA_DIR, "local-artifacts.json"), copiesDir: path.join(DATA_DIR, "artifacts") });
 localArtifacts.scan().catch((e) => console.error("local-artifacts:", e.message || e));
-/** El artifact de la lista cuyo último tramo de url es ese id, o null. Para resolveLocalArtifact. */
+/**
+ * El artifact de la lista cuyo último tramo de url es ese id, con su path apuntando al archivo que
+ * hay que servir (la copia de esta PC si existe, si no el original), o null si ninguno existe o si
+ * se borró la copia local. Para resolveLocalArtifact.
+ */
 function findLocalArtifact(id) {
-  return localArtifacts.list().find((it) => lastUrlSegment(it.url) === id) || null;
+  const it = localArtifacts.list().find((x) => lastUrlSegment(x.url) === id);
+  if (!it) return null;
+  const resolved = localArtifactCandidates(it).find((p) => existsSync(p));
+  return resolved ? { ...it, path: resolved } : null;
 }
 
 async function prepTick(now, settings) {
@@ -2118,14 +2125,25 @@ const server = http.createServer(async (req, res) => {
         }
         const after = localArtifacts.state();
         const items = await Promise.all(localArtifacts.list().map(async (it) => {
-          let exists = false;
-          if (it.path) { try { exists = (await stat(it.path)).isFile(); } catch { exists = false; } }
-          return localArtifactLink(it, exists);
+          let resolvedPath = null;
+          for (const candidate of localArtifactCandidates(it)) {
+            try { if ((await stat(candidate)).isFile()) { resolvedPath = candidate; break; } } catch { /* probar el siguiente */ }
+          }
+          return localArtifactLink({ ...it, path: resolvedPath }, Boolean(resolvedPath));
         }));
         return json(res, 200, { items, scanning: after.scanning, scannedAt: after.scannedAt });
       } catch (e) {
         return json(res, 200, { items: [], scanning: false, scannedAt: null, error: String((e && e.message) || e) });
       }
+    }
+    // Borrar de esta PC: borra solo la copia local, nunca el original ni nada en claude.ai.
+    if (m === "DELETE" && pathname.startsWith("/api/vista/local-artifacts/")) {
+      let id;
+      try { id = decodeURIComponent(pathname.slice("/api/vista/local-artifacts/".length)); } catch { return json(res, 400, { error: "La ruta tiene un % mal formado." }); }
+      const r = await localArtifacts.deleteCopy(id);
+      if (!r.ok && r.reason === "bad-id") return json(res, 400, { error: "Id inválido." });
+      if (!r.ok && r.reason === "not-found") return json(res, 404, { error: "No existe ese artifact." });
+      return json(res, 200, { ok: true });
     }
 
     // ----- cierre -----

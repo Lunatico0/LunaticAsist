@@ -3,10 +3,13 @@
 // la lista agrupando por url.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, realpathSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, realpathSync, existsSync, statSync, utimesSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { claudeProjectsRoot, artifactFromLine, LocalArtifactIndex, lastUrlSegment, localArtifactLink, LOCAL_VIEW_PREFIX, LOCAL_WATCH_PREFIX } from "../lib/localartifacts.mjs";
+import {
+  claudeProjectsRoot, artifactFromLine, LocalArtifactIndex, lastUrlSegment, localArtifactLink, LOCAL_VIEW_PREFIX, LOCAL_WATCH_PREFIX,
+  localArtifactCandidates, isLocalCopyDeleted,
+} from "../lib/localartifacts.mjs";
 
 function mkRoot() {
   return realpathSync.native(mkdtempSync(path.join(tmpdir(), "asis-locart-")));
@@ -231,4 +234,150 @@ test("localArtifactLink: un artifact de tipo (su archivo local es un json de dat
   assert.equal(localArtifactLink({ ...item, path: "C:\\ws\\demo\\logo.SVG" }, true).dataOnly, false);
   assert.equal(localArtifactLink({ ...item, path: "C:\\ws\\demo\\notas.md" }, true).exists, true);
   assert.equal(localArtifactLink(item, false).dataOnly, false);
+});
+
+// ---------- Copias locales: la PC guarda su propia copia del HTML apenas lo ve ----------
+function mkDemo(root) {
+  const dir = path.join(root, "demo-app");
+  mkdirSync(path.join(dir, "scratchpad"), { recursive: true });
+  return dir;
+}
+
+test("scan con copiesDir: copia el HTML a copiesDir/<id>/<nombre> si todavia no hay copia", async () => {
+  const root = mkRoot();
+  const dir = mkDemo(root);
+  const html = path.join(dir, "scratchpad", "panel.html");
+  writeFileSync(html, "<h1>v1</h1>");
+  writeFileSync(path.join(dir, "s1.jsonl"), line({
+    timestamp: "2026-11-20T10:00:00.000Z", cwd: dir, sessionId: "s1",
+    toolUseResult: { url: "https://claude.ai/artifact/aaa", path: html, title: "Panel", seq: 1 },
+  }));
+  const copiesDir = path.join(root, "copias");
+  const idx = new LocalArtifactIndex({ root, cacheFile: path.join(root, "cache.json"), copiesDir });
+  await idx.scan();
+  const it = idx.list()[0];
+  assert.ok(it.copy && it.copy.path, "quedo con una copia");
+  assert.equal(path.dirname(it.copy.path), path.join(copiesDir, "aaa"));
+  assert.equal(path.basename(it.copy.path), "panel.html");
+  assert.equal(existsSync(it.copy.path), true);
+});
+
+test("scan con copiesDir: recopia cuando el original cambio (tamano o mtime)", async () => {
+  const root = mkRoot();
+  const dir = mkDemo(root);
+  const html = path.join(dir, "scratchpad", "panel.html");
+  writeFileSync(html, "<h1>v1</h1>");
+  writeFileSync(path.join(dir, "s1.jsonl"), line({
+    timestamp: "t1", cwd: dir, sessionId: "s1",
+    toolUseResult: { url: "https://claude.ai/artifact/aaa", path: html, title: "Panel", seq: 1 },
+  }));
+  const copiesDir = path.join(root, "copias");
+  const idx = new LocalArtifactIndex({ root, cacheFile: path.join(root, "cache.json"), copiesDir });
+  await idx.scan();
+  const copyPath = idx.list()[0].copy.path;
+  const firstMtime = statSync(copyPath).mtimeMs;
+
+  writeFileSync(html, "<h1>version mas larga, cambio de tamano</h1>");
+  const future = new Date(Date.now() + 5000);
+  utimesSync(html, future, future);
+  await idx.scan();
+  assert.notEqual(statSync(copyPath).mtimeMs, firstMtime, "la copia se reescribio");
+  assert.equal(readFileSync(copyPath, "utf8"), "<h1>version mas larga, cambio de tamano</h1>");
+});
+
+test("scan con copiesDir: nunca copia un artifact de tipo (su archivo local es un json de datos)", async () => {
+  const root = mkRoot();
+  const dir = mkDemo(root);
+  const json = path.join(dir, "scratchpad", "canvas.json");
+  writeFileSync(json, "{}");
+  writeFileSync(path.join(dir, "s1.jsonl"), line({
+    timestamp: "t1", cwd: dir, sessionId: "s1",
+    toolUseResult: { url: "https://claude.ai/artifact/def", path: json, title: "Diseño", seq: 1 },
+  }));
+  const copiesDir = path.join(root, "copias");
+  const idx = new LocalArtifactIndex({ root, cacheFile: path.join(root, "cache.json"), copiesDir });
+  await idx.scan();
+  assert.equal(idx.list()[0].copy, null);
+  assert.equal(existsSync(path.join(copiesDir, "def")), false);
+});
+
+test("localArtifactCandidates: copia primero, el original si no hay copia, vacio si esta borrado localmente", () => {
+  const withCopy = { lastAt: "t2", path: "C:\\orig\\x.html", copy: { path: "C:\\copias\\abc\\x.html" } };
+  assert.deepEqual(localArtifactCandidates(withCopy), ["C:\\copias\\abc\\x.html", "C:\\orig\\x.html"]);
+  const noCopy = { lastAt: "t2", path: "C:\\orig\\x.html", copy: null };
+  assert.deepEqual(localArtifactCandidates(noCopy), ["C:\\orig\\x.html"]);
+  const deleted = { lastAt: "t2", localDeletedAt: "t2", path: "C:\\orig\\x.html", copy: null };
+  assert.deepEqual(localArtifactCandidates(deleted), []);
+  assert.equal(isLocalCopyDeleted(deleted), true);
+  // Un publish nuevo cambia lastAt: la marca de borrado vieja ya no aplica.
+  const revivido = { lastAt: "t3", localDeletedAt: "t2", path: "C:\\orig\\x.html", copy: null };
+  assert.deepEqual(localArtifactCandidates(revivido), ["C:\\orig\\x.html"]);
+  assert.equal(isLocalCopyDeleted(revivido), false);
+});
+
+test("deleteCopy: borra la copia pero nunca el original, y marca localDeletedAt con el lastAt actual", async () => {
+  const root = mkRoot();
+  const dir = mkDemo(root);
+  const html = path.join(dir, "scratchpad", "panel.html");
+  writeFileSync(html, "<h1>v1</h1>");
+  writeFileSync(path.join(dir, "s1.jsonl"), line({
+    timestamp: "2026-11-20T10:00:00.000Z", cwd: dir, sessionId: "s1",
+    toolUseResult: { url: "https://claude.ai/artifact/aaa", path: html, title: "Panel", seq: 1 },
+  }));
+  const copiesDir = path.join(root, "copias");
+  const idx = new LocalArtifactIndex({ root, cacheFile: path.join(root, "cache.json"), copiesDir });
+  await idx.scan();
+  const copyPath = idx.list()[0].copy.path;
+  assert.equal(existsSync(copyPath), true);
+
+  const r = await idx.deleteCopy("aaa");
+  assert.equal(r.ok, true);
+  assert.equal(existsSync(copyPath), false, "la copia se borro");
+  assert.equal(existsSync(path.join(copiesDir, "aaa")), false, "su subcarpeta tambien");
+  assert.equal(existsSync(html), true, "el original nunca se toca");
+  const it = idx.list()[0];
+  assert.equal(it.copy, null);
+  assert.equal(it.localDeletedAt, it.lastAt);
+});
+
+test("deleteCopy: un id con '..' o '/' se rechaza sin tocar nada", async () => {
+  const root = mkRoot();
+  mkDemo(root);
+  const copiesDir = path.join(root, "copias");
+  const idx = new LocalArtifactIndex({ root, cacheFile: path.join(root, "cache.json"), copiesDir });
+  for (const bad of ["../otra", "a/b", "a\\b", "..", ""]) {
+    const r = await idx.deleteCopy(bad);
+    assert.equal(r.ok, false, bad);
+    assert.equal(r.reason, "bad-id", bad);
+  }
+});
+
+test("deleteCopy + scan: mientras no cambie lastAt no se repone la copia; con un publish nuevo si", async () => {
+  const root = mkRoot();
+  const dir = mkDemo(root);
+  const html = path.join(dir, "scratchpad", "panel.html");
+  writeFileSync(html, "<h1>v1</h1>");
+  const file = path.join(dir, "s1.jsonl");
+  writeFileSync(file, line({
+    timestamp: "2026-11-20T10:00:00.000Z", cwd: dir, sessionId: "s1",
+    toolUseResult: { url: "https://claude.ai/artifact/aaa", path: html, title: "Panel", seq: 1 },
+  }));
+  const copiesDir = path.join(root, "copias");
+  const idx = new LocalArtifactIndex({ root, cacheFile: path.join(root, "cache.json"), copiesDir });
+  await idx.scan();
+  await idx.deleteCopy("aaa");
+
+  await idx.scan(); // sin publish nuevo: no se repone
+  let it = idx.list()[0];
+  assert.equal(it.copy, null);
+  assert.deepEqual(localArtifactCandidates(it), [], "no se sirve mientras no haya un publish nuevo");
+
+  appendFileSync(file, line({
+    timestamp: "2026-11-20T15:00:00.000Z", cwd: dir, sessionId: "s1",
+    toolUseResult: { url: "https://claude.ai/artifact/aaa", path: html, title: "Panel v2", seq: 2 },
+  }));
+  await idx.scan();
+  it = idx.list()[0];
+  assert.ok(it.copy && it.copy.path, "el publish nuevo repone la copia");
+  assert.notDeepEqual(localArtifactCandidates(it), []);
 });
