@@ -60,6 +60,7 @@ import { getProfile, publicProfile } from "./lib/profile.mjs";
 import { stuckCandidate, stuckCheck, stuckCard, needsStuckCard, folderActivityMs, focusTerminal, remindStuck } from "./lib/stuck.mjs";
 import { resolveView, resolveAbsolute, contentTypeOf, cspFor, parseRange, isRawable, vistaToday, scanViewable, markdownPage, changeRequestText, createWatchHub, viewKind, VIEW_PREFIX, VIEW_WATCH_PREFIX } from "./lib/view.mjs";
 import { createArtifactSync, artifactHash, artifactRequestText, ARTIFACTS_FILE, ARTIFACT_TICK_MS } from "./lib/artifacts.mjs";
+import { LocalArtifactIndex, claudeProjectsRoot } from "./lib/localartifacts.mjs";
 import { createRecipeStore, recipeCommand, buildRecipeMessage, recipeChatText, findRecipe, fillRecipe, recipeForPalette, recipesFor, holeDefaults, RECIPES_FILE } from "./lib/recipes.mjs";
 
 const PROFILE = getProfile();
@@ -1080,6 +1081,12 @@ function artifactResult(res, r) {
   return json(res, code, { error, reason: r.reason, link: r.link ? artifactView(r.link) : null });
 }
 
+// ---------- Vista > Artifacts: los publicados desde esta PC por cualquier sesión de Claude Code ----------
+// Se encuentran solos leyendo los transcripts (lib/localartifacts.mjs), sin que nadie los registre.
+const LOCAL_ARTIFACTS_REFRESH_MS = 60 * 1000;
+const localArtifacts = new LocalArtifactIndex({ root: claudeProjectsRoot(), cacheFile: path.join(DATA_DIR, "local-artifacts.json") });
+localArtifacts.scan().catch((e) => console.error("local-artifacts:", e.message || e));
+
 async function prepTick(now, settings) {
   if (!assistantStatus(now, settings, await getState()).on) return;
   const [plan, cal, st] = await Promise.all([readJson("plan.json"), readJson("calendar.json"), getState()]);
@@ -2066,6 +2073,19 @@ const server = http.createServer(async (req, res) => {
       if (r.status !== 200) return json(res, r.status, { error: r.error });
       if (viewKind(r.file) !== "html") return json(res, 400, { error: "Solo un HTML se publica como artifact." });
       return artifactResult(res, await artifactSync.publish(r.file, name));
+    }
+    // ----- Vista > Artifacts (los de cualquier sesión de Claude Code en esta PC) -----
+    if (m === "GET" && pathname === "/api/vista/local-artifacts") {
+      try {
+        const st = localArtifacts.state();
+        if (!st.scanning && (!st.scannedAt || Date.now() - st.scannedAt > LOCAL_ARTIFACTS_REFRESH_MS)) {
+          localArtifacts.scan().catch((e) => console.error("local-artifacts:", e.message || e));
+        }
+        const after = localArtifacts.state();
+        return json(res, 200, { items: localArtifacts.list(), scanning: after.scanning, scannedAt: after.scannedAt });
+      } catch (e) {
+        return json(res, 200, { items: [], scanning: false, scannedAt: null, error: String((e && e.message) || e) });
+      }
     }
 
     // ----- cierre -----

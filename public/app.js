@@ -41,7 +41,10 @@ const S = {
   ses: { sel: null, project: "all", q: "", pending: {}, drafts: {}, asking: null, open: false, openProject: "", openText: "", tab: "mensajes" },
   // Vista (6.1): lista de hoy (dataFor: la sesión con la que se pidió, null = todas), archivo elegido
   // (ruta), tamaño del visor, código o diseño, y el pedido de cambio.
-  vista: { data: null, dataFor: undefined, session: null, sel: null, size: "escritorio", code: false, asking: false, draft: "", err: null, es: null, art: { links: [], autoHeld: null, error: null }, publishing: false },
+  vista: { data: null, dataFor: undefined, session: null, sel: null, size: "escritorio", code: false, asking: false, draft: "", err: null, es: null, art: { links: [], autoHeld: null, error: null }, publishing: false,
+    // Pestaña elegida en la pantalla Vista ("hoy" o "local") y lo de la pestaña Artifacts: los
+    // artifacts de claude.ai publicados desde esta PC por cualquier sesión de Claude Code (lib/localartifacts.mjs).
+    tab: "hoy", local: { items: [], scanning: false, scannedAt: null, error: null, q: "", loaded: false } },
   off: false, closingOpen: false, closeMoved: 0,
   weekly: null, weeklyOpen: false, // repaso del viernes más reciente (GET /api/weekly) y su diálogo
   // Lo que la UI necesita del perfil (GET /api/profile). Hasta que llega, valores genéricos.
@@ -2283,22 +2286,37 @@ function renderVista(main) {
 /** Arma Vista en root. session: la de la pestaña de Sesiones (filtra) o null (la pantalla, todas). */
 function mountVista(root, session) {
   vistaWatchStop();
+  clearVistaLocalTimer();
   if (S.vista.session !== session) { S.vista.session = session; S.vista.data = null; S.vista.dataFor = undefined; S.vista.sel = null; S.vista.code = false; S.vista.draft = ""; }
+  const showTabs = session === null;
+  const tab = showTabs ? (S.vista.tab || "hoy") : "hoy";
+  root.dataset.vtab = tab;
   const glass = root.dataset.mode === "screen" ? ` lg-glass panel" data-level="1"` : `"`;
+  const tabsHtml = showTabs ? `<div class="vista-tabs">${segmented("vtab", [{ value: "hoy", label: "Hoy" }, { value: "local", label: "Artifacts" }], tab, "Qué mostrar", "sm")}</div>` : "";
+  const searchHtml = tab === "local" ? `<div class="vista-search"><label for="vista-local-q" class="sr-only">Buscar artifacts por título o proyecto</label><div class="ta-wrap"><input id="vista-local-q" type="text" autocomplete="off" placeholder="Buscar por título o proyecto" value="${esc(S.vista.local.q)}"></div></div>` : "";
+  const note = tab === "local"
+    ? "Salen de las sesiones de Claude Code de esta PC. Verlos no usa Claude."
+    : "Salen de lo que las sesiones te mandan y de los archivos nuevos de cada proyecto. Verlos no usa Claude.";
   root.innerHTML = `<section class="vista-list-pane${glass} aria-labelledby="vista-t">
-      <div class="phead vista-phead"><h1 class="ptitle" id="vista-t">Lo que hicieron hoy</h1><span class="grow"></span>${btn("Marcar visto", { variant: "ghost", size: "sm", icon: "check", attrs: "data-v-seen" })}</div>
+      <div class="phead vista-phead"><h1 class="ptitle" id="vista-t">${tab === "local" ? "Artifacts de esta PC" : "Lo que hicieron hoy"}</h1><span class="grow"></span>${tab === "local" ? "" : btn("Marcar visto", { variant: "ghost", size: "sm", icon: "check", attrs: "data-v-seen" })}</div>
+      ${tabsHtml}${searchHtml}
       <p class="xs muted vista-count" id="vista-count" aria-live="polite"></p>
       <div class="vista-list" id="vista-list"></div>
-      <p class="xs muted vista-note">Salen de lo que las sesiones te mandan y de los archivos nuevos de cada proyecto. Verlos no usa Claude.</p>
+      <p class="xs muted vista-note">${note}</p>
     </section>
     <section class="vista-viewer${root.dataset.mode === "screen" ? ` lg-glass panel" data-level="1"` : `"`} id="vista-viewer" aria-label="Visor"></section>`;
   root.addEventListener("click", vistaClick);
-  root.addEventListener("input", (e) => { if (e.target.id === "vista-ask") S.vista.draft = e.target.value; });
+  root.addEventListener("input", (e) => {
+    if (e.target.id === "vista-ask") S.vista.draft = e.target.value;
+    if (e.target.id === "vista-local-q") { S.vista.local.q = e.target.value; paintVistaLocalList(); }
+  });
   root.addEventListener("keydown", (e) => {
     if (e.target.id === "vista-ask" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.stopPropagation(); vistaAsk(); }
   });
+  if (showTabs) { bindSegmented(root, "vtab", (v) => { S.vista.tab = v; mountVista(root, session); }); requestAnimationFrame(() => placeThumbs(root)); }
   if (S.vista.data && S.vista.dataFor === session) { paintVistaList(); paintVistaViewer(); }
   else { $("#vista-list", root).innerHTML = skeleton(4); $("#vista-viewer", root).innerHTML = skeleton(6); }
+  if (tab === "local") { paintVistaLocalList(); refreshVistaLocal(); }
   refreshVista();
 }
 /** Recarga la lista (SSE, reloj o al entrar) y repinta; el visor solo si cambió el archivo elegido. */
@@ -2314,6 +2332,8 @@ async function refreshVista() {
   else paintVistaSync();
 }
 function paintVistaList() {
+  const root = $("#vista-root");
+  if (root && root.dataset.vtab === "local") return; // la pestaña Artifacts pinta aparte, esto no la pisa
   const host = $("#vista-list"), countEl = $("#vista-count");
   if (!host) return;
   const groups = (S.vista.data && S.vista.data.groups) || [];
@@ -2330,6 +2350,56 @@ function paintVistaList() {
   host.innerHTML = err + (rows || empty("eye", "Nada para ver hoy", S.vista.session
     ? `Cuando ${esc(S.vista.session)} haga o cambie un html, svg, imagen, pdf, md o video, aparece acá.`
     : "Cuando una sesión haga o cambie un html, svg, imagen, pdf, md o video, aparece acá."));
+}
+
+// ---------- vista: pestaña Artifacts (los de claude.ai publicados desde esta PC) ----------
+// Se encuentran solos leyendo los transcripts de Claude Code (lib/localartifacts.mjs); no hace
+// falta que nadie los registre a mano. Cada fila abre el artifact en una pestaña nueva.
+let vistaLocalTimer = null;
+function clearVistaLocalTimer() { if (vistaLocalTimer) { clearTimeout(vistaLocalTimer); vistaLocalTimer = null; } }
+const normText = (s) => String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+async function loadLocalArtifacts() {
+  try {
+    const data = await api("GET", "/api/vista/local-artifacts");
+    S.vista.local.items = data.items || [];
+    S.vista.local.scanning = Boolean(data.scanning);
+    S.vista.local.scannedAt = data.scannedAt || null;
+    S.vista.local.error = data.error || null;
+  } catch (err) { S.vista.local.error = err.message; }
+  S.vista.local.loaded = true;
+}
+/** Carga y pinta la pestaña Artifacts; mientras busca y no encontró nada, reintenta cada 3s. */
+async function refreshVistaLocal() {
+  await loadLocalArtifacts();
+  const root = $("#vista-root");
+  if (!root || root.dataset.vtab !== "local") return;
+  paintVistaLocalList();
+  clearVistaLocalTimer();
+  if (S.vista.local.scanning && !S.vista.local.items.length) {
+    vistaLocalTimer = setTimeout(() => {
+      const r = $("#vista-root");
+      if (r && r.dataset.vtab === "local") refreshVistaLocal();
+    }, 3000);
+  }
+}
+function paintVistaLocalList() {
+  const host = $("#vista-list"), countEl = $("#vista-count");
+  if (!host) return;
+  if (countEl) countEl.textContent = "";
+  const err = S.vista.local.error ? `<p class="xs muted">No pude leer los artifacts: ${esc(S.vista.local.error)}</p>` : "";
+  const all = S.vista.local.items || [];
+  if (!all.length) {
+    if (!S.vista.local.loaded || S.vista.local.scanning) { host.innerHTML = err + empty("eye", "Buscando artifacts en la PC…"); return; }
+    host.innerHTML = err + empty("eye", "No hay artifacts publicados desde esta PC");
+    return;
+  }
+  const q = normText(S.vista.local.q);
+  const items = q ? all.filter((it) => normText(it.title).includes(q) || normText(it.project).includes(q)) : all;
+  const rows = items.map((it) => `<a class="trow vrow" href="${esc(it.url)}" target="_blank" rel="noopener">
+      <span class="row trow-top"><span class="handle ellipsis grow">${esc(it.title)}</span></span>
+      <span class="xs muted trow-sub ellipsis">${esc(it.project || "")}${it.project ? " · " : ""}${esc(relTime(it.lastAt))}${it.versions > 1 ? ` · ${it.versions} versiones` : ""}</span>
+    </a>`).join("");
+  host.innerHTML = err + (rows || empty("eye", "No hay artifacts publicados desde esta PC"));
 }
 /** El visor del archivo elegido: barra, estado de publicación (6.2 va en el hueco), escenario y pedido de cambio. */
 function paintVistaViewer() {
