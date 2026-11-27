@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, appendFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { claudeProjectsRoot, artifactFromLine, LocalArtifactIndex } from "../lib/localartifacts.mjs";
+import { claudeProjectsRoot, artifactFromLine, LocalArtifactIndex, lastUrlSegment, localArtifactLink, LOCAL_VIEW_PREFIX, LOCAL_WATCH_PREFIX } from "../lib/localartifacts.mjs";
 
 function mkRoot() {
   return realpathSync.native(mkdtempSync(path.join(tmpdir(), "asis-locart-")));
@@ -194,4 +194,29 @@ test("sin cwd: project queda vacio", async () => {
   const idx = new LocalArtifactIndex({ root, cacheFile: path.join(root, "cache.json") });
   await idx.scan();
   assert.equal(idx.list()[0].project, "");
+});
+
+test("lastUrlSegment: el ultimo tramo de la url del artifact, sin la barra final", () => {
+  assert.equal(lastUrlSegment("https://claude.ai/artifact/abc123"), "abc123");
+  assert.equal(lastUrlSegment("https://claude.ai/code/artifact/xyz-999/"), "xyz-999");
+  assert.equal(lastUrlSegment(""), "");
+});
+
+test("localArtifactLink: con el HTML en la PC arma view y watch; sin el HTML, ambos quedan null", () => {
+  const item = { url: "https://claude.ai/artifact/abc123", path: "C:\\ws\\demo\\scratchpad\\landing.html", title: "Landing" };
+  const found = localArtifactLink(item, true);
+  assert.equal(found.exists, true);
+  assert.equal(found.view, `${LOCAL_VIEW_PREFIX}abc123/${encodeURIComponent("landing.html")}`);
+  assert.equal(found.watch, `${LOCAL_WATCH_PREFIX}abc123/${encodeURIComponent("landing.html")}`);
+  assert.equal(found.url, item.url);
+  assert.equal(found.title, item.title);
+
+  const missing = localArtifactLink(item, false);
+  assert.equal(missing.exists, false);
+  assert.equal(missing.view, null);
+  assert.equal(missing.watch, null);
+
+  const sinPath = localArtifactLink({ ...item, path: null }, false);
+  assert.equal(sinPath.view, null);
+  assert.equal(sinPath.watch, null);
 });

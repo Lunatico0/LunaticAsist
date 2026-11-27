@@ -2,7 +2,11 @@
 // las URLs de código y del vigía, el texto del pedido). El DOM lo arma app.js.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, writeFileSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { frameFor, isNew, vistaCounts, rawUrl, watchUrl, canShowCode, askPlaceholder, sentToast, artifactChip, autoHeldText, VIEW_HALF_WIDTH, VIEW_SIZES } from "../public/vista.js";
+import { resolveLocalArtifact } from "../lib/view.mjs";
 
 test("frameFor: HTML con scripts en sandbox, SVG y Markdown sin scripts, PDF sin sandbox; nunca allow-same-origin", () => {
   assert.deepEqual(frameFor("html"), { tag: "iframe", sandbox: "allow-scripts" });
@@ -71,4 +75,47 @@ test("autoHeldText (6.2): el modo ahorro frena el automático y Vista lo dice; e
   assert.match(autoHeldText("saving", "auto"), /Sincronizar ahora/);
   assert.equal(autoHeldText("saving", "manual"), null);
   assert.equal(autoHeldText(null, "auto"), null);
+});
+
+// ---------- resolveLocalArtifact: el HTML de un artifact local, solo dentro de su propia carpeta ----------
+const PREFIX = "/api/vista/local/";
+
+function localTree() {
+  const base = realpathSync.native(mkdtempSync(path.join(tmpdir(), "asis-locview-")));
+  const carpeta = path.join(base, "scratchpad"), sub = path.join(carpeta, "img"), fuera = path.join(base, "fuera");
+  mkdirSync(sub, { recursive: true });
+  mkdirSync(fuera, { recursive: true });
+  writeFileSync(path.join(carpeta, "landing.html"), "<h1>Hola</h1>");
+  writeFileSync(path.join(carpeta, "style.css"), "h1 { color: green; }");
+  writeFileSync(path.join(sub, "logo.png"), "png");
+  writeFileSync(path.join(fuera, "secreto.png"), "secreto");
+  return { base, carpeta, fuera, html: path.join(carpeta, "landing.html") };
+}
+
+test("resolveLocalArtifact: sirve el HTML del artifact y un CSS o imagen de su misma carpeta", () => {
+  const t = localTree();
+  const findItem = (id) => (id === "abc123" ? { url: "https://claude.ai/artifact/abc123", path: t.html } : null);
+  const r1 = resolveLocalArtifact(`${PREFIX}abc123/landing.html`, findItem, { prefix: PREFIX });
+  assert.equal(r1.status, 200);
+  assert.equal(r1.file.toLowerCase(), t.html.toLowerCase());
+  const r2 = resolveLocalArtifact(`${PREFIX}abc123/style.css`, findItem, { prefix: PREFIX });
+  assert.equal(r2.status, 200);
+  const r3 = resolveLocalArtifact(`${PREFIX}abc123/img/logo.png`, findItem, { prefix: PREFIX });
+  assert.equal(r3.status, 200);
+});
+
+test("resolveLocalArtifact: rechaza .., % mal formado, id desconocido, artifact sin path y archivo de otra carpeta", () => {
+  const t = localTree();
+  const findItem = (id) => {
+    if (id === "abc123") return { url: "https://claude.ai/artifact/abc123", path: t.html };
+    if (id === "sinpath") return { url: "https://claude.ai/artifact/sinpath", path: null };
+    return null;
+  };
+  assert.equal(resolveLocalArtifact(`${PREFIX}abc123/../../fuera/secreto.png`, findItem, { prefix: PREFIX }).status, 403);
+  assert.equal(resolveLocalArtifact(`${PREFIX}abc123/%E0%A4%A`, findItem, { prefix: PREFIX }).status, 400);
+  assert.equal(resolveLocalArtifact(`${PREFIX}noexiste/landing.html`, findItem, { prefix: PREFIX }).status, 404);
+  assert.equal(resolveLocalArtifact(`${PREFIX}sinpath/landing.html`, findItem, { prefix: PREFIX }).status, 404);
+  // Pide un archivo real pero fuera de la carpeta del artifact, armando los tramos como si fuera relativo.
+  const relOut = path.relative(path.dirname(t.html), path.join(t.fuera, "secreto.png")).split(/[\\/]/).map(encodeURIComponent).join("/");
+  assert.equal(resolveLocalArtifact(`${PREFIX}abc123/${relOut}`, findItem, { prefix: PREFIX }).status, 403);
 });

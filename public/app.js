@@ -44,7 +44,7 @@ const S = {
   vista: { data: null, dataFor: undefined, session: null, sel: null, size: "escritorio", code: false, asking: false, draft: "", err: null, es: null, art: { links: [], autoHeld: null, error: null }, publishing: false,
     // Pestaña elegida en la pantalla Vista ("hoy" o "local") y lo de la pestaña Artifacts: los
     // artifacts de claude.ai publicados desde esta PC por cualquier sesión de Claude Code (lib/localartifacts.mjs).
-    tab: "hoy", local: { items: [], scanning: false, scannedAt: null, error: null, q: "", loaded: false } },
+    tab: "hoy", local: { items: [], scanning: false, scannedAt: null, error: null, q: "", loaded: false, sel: null } },
   off: false, closingOpen: false, closeMoved: 0,
   weekly: null, weeklyOpen: false, // repaso del viernes más reciente (GET /api/weekly) y su diálogo
   // Lo que la UI necesita del perfil (GET /api/profile). Hasta que llega, valores genéricos.
@@ -2278,6 +2278,11 @@ function vistaCurrent() {
   const all = vistaFiles();
   return all.find((f) => f.path === S.vista.sel) || all[0] || null;
 }
+/** El elegido en la pestaña Artifacts, por url (no hay path cuando el HTML ya no está en la PC). */
+function vistaLocalCurrent() {
+  const all = S.vista.local.items || [];
+  return all.find((it) => it.url === S.vista.local.sel) || null;
+}
 function renderVista(main) {
   document.body.dataset.fit = "1";
   main.innerHTML = `<div class="vista-body" id="vista-root" data-mode="screen"></div>`;
@@ -2314,9 +2319,15 @@ function mountVista(root, session) {
     if (e.target.id === "vista-ask" && e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); e.stopPropagation(); vistaAsk(); }
   });
   if (showTabs) { bindSegmented(root, "vtab", (v) => { S.vista.tab = v; mountVista(root, session); }); requestAnimationFrame(() => placeThumbs(root)); }
-  if (S.vista.data && S.vista.dataFor === session) { paintVistaList(); paintVistaViewer(); }
-  else { $("#vista-list", root).innerHTML = skeleton(4); $("#vista-viewer", root).innerHTML = skeleton(6); }
-  if (tab === "local") { paintVistaLocalList(); refreshVistaLocal(); }
+  // Mutuamente excluyente: la pestaña Artifacts pinta su propia lista y su propio visor, nunca los de Hoy.
+  if (tab === "local") {
+    paintVistaLocalList();
+    refreshVistaLocal();
+  } else if (S.vista.data && S.vista.dataFor === session) {
+    paintVistaList(); paintVistaViewer();
+  } else {
+    $("#vista-list", root).innerHTML = skeleton(4); $("#vista-viewer", root).innerHTML = skeleton(6);
+  }
   refreshVista();
 }
 /** Recarga la lista (SSE, reloj o al entrar) y repinta; el visor solo si cambió el archivo elegido. */
@@ -2324,7 +2335,9 @@ async function refreshVista() {
   if (!$("#vista-root")) return;
   if (!vistaLoading) vistaLoading = Promise.all([loadVista(), loadArtifacts()]).finally(() => { vistaLoading = null; });
   await vistaLoading;
-  if (!$("#vista-root")) return;
+  const root = $("#vista-root");
+  if (!root) return;
+  if (root.dataset.vtab === "local") return; // la pestaña Artifacts se actualiza con refreshVistaLocal, no acá
   const before = $("#vista-viewer") && $("#vista-viewer").dataset.path;
   paintVistaList();
   const cur = vistaCurrent();
@@ -2389,17 +2402,78 @@ function paintVistaLocalList() {
   const err = S.vista.local.error ? `<p class="xs muted">No pude leer los artifacts: ${esc(S.vista.local.error)}</p>` : "";
   const all = S.vista.local.items || [];
   if (!all.length) {
-    if (!S.vista.local.loaded || S.vista.local.scanning) { host.innerHTML = err + empty("eye", "Buscando artifacts en la PC…"); return; }
-    host.innerHTML = err + empty("eye", "No hay artifacts publicados desde esta PC");
+    if (!S.vista.local.loaded || S.vista.local.scanning) { host.innerHTML = err + empty("eye", "Buscando artifacts en la PC…"); }
+    else host.innerHTML = err + empty("eye", "No hay artifacts publicados desde esta PC");
+    paintVistaLocalViewer();
     return;
+  }
+  // Al entrar sin nada elegido, el primero que todavía tenga el HTML en la PC.
+  if (!S.vista.local.sel) {
+    const first = all.find((it) => it.exists);
+    if (first) S.vista.local.sel = first.url;
   }
   const q = normText(S.vista.local.q);
   const items = q ? all.filter((it) => normText(it.title).includes(q) || normText(it.project).includes(q)) : all;
-  const rows = items.map((it) => `<a class="trow vrow" href="${esc(it.url)}" target="_blank" rel="noopener">
+  const rows = items.map((it) => `<button type="button" class="trow vrow" data-v-local="${esc(it.url)}" aria-current="${Boolean(S.vista.local.sel === it.url)}">
       <span class="row trow-top"><span class="handle ellipsis grow">${esc(it.title)}</span></span>
-      <span class="xs muted trow-sub ellipsis">${esc(it.project || "")}${it.project ? " · " : ""}${esc(relTime(it.lastAt))}${it.versions > 1 ? ` · ${it.versions} versiones` : ""}</span>
-    </a>`).join("");
+      <span class="xs muted trow-sub ellipsis">${esc(it.project || "")}${it.project ? " · " : ""}${esc(relTime(it.lastAt))}${it.versions > 1 ? ` · ${it.versions} versiones` : ""}${it.exists ? "" : " · solo en claude.ai"}</span>
+    </button>`).join("");
   host.innerHTML = err + (rows || empty("eye", "No hay artifacts publicados desde esta PC"));
+  paintVistaLocalViewer();
+}
+/** El visor de un artifact local: el mismo visor de Hoy (barra, tamaños, código, ventana aparte y
+ * recarga en vivo), sin lo que depende de una sesión (el pedido de cambio y la fila de publicación 6.2). */
+function paintVistaLocalViewer() {
+  const host = $("#vista-viewer");
+  if (!host) return;
+  host.dataset.painted = "1";
+  host.dataset.path = "";
+  const it = vistaLocalCurrent();
+  vistaWatchStop();
+  if (!it || !it.exists) {
+    host.dataset.localSel = "";
+    const link = it ? `<p class="xs"><a href="${esc(it.url)}" target="_blank" rel="noopener">Abrir en claude.ai</a></p>` : "";
+    host.innerHTML = `<div class="vista-none">${empty("eye", it ? "Ya no está en esta PC" : "Elegí un artifact", it ? "El HTML local ya no está en la PC (estaba en una carpeta temporal)." : "El visor lo muestra acá.")}${link}</div>`;
+    return;
+  }
+  host.dataset.localSel = it.url;
+  const code = S.vista.code;
+  host.innerHTML = `<div class="vbar">
+      <div class="grow col vbar-title"><h2 class="handle ellipsis" id="vista-name">${esc(it.title)}</h2><span class="xs muted ellipsis">${esc(it.project || "")}${it.project ? " · " : ""}se recarga solo</span></div>
+      <div class="row vbar-actions">${segmented("vsize", V.VIEW_SIZES.map((s) => ({ value: s.id, label: s.label })), S.vista.size, "Tamaño del visor", "sm")}
+      ${btn(code ? "Ver diseño" : "Ver código", { variant: "glass", size: "sm", icon: code ? "eye" : "list", attrs: `data-v-local-code aria-pressed="${code}"` })}
+      ${btn("Ventana aparte", { variant: "glass", size: "sm", icon: "external", attrs: "data-v-local-window" })}
+      <a class="lg-btn lg-btn-ghost" data-size="sm" href="${esc(it.url)}" target="_blank" rel="noopener">${icon("external")}<span>Abrir en claude.ai</span></a></div>
+    </div>
+    <div class="vstage" id="vista-stage"><div class="vframe" style="width:${(V.VIEW_SIZES.find((s) => s.id === S.vista.size) || V.VIEW_SIZES[0]).width}">${code ? `<pre class="vcode" id="vista-code" tabindex="0" aria-label="Código de ${esc(it.title)}">Cargando...</pre>` : vistaFrameHtml({ kind: "html", name: it.title }, it.view)}</div></div>`;
+  bindSegmented(host, "vsize", (v) => { S.vista.size = v; const fr = $(".vframe", host); if (fr) fr.style.width = (V.VIEW_SIZES.find((s) => s.id === v) || V.VIEW_SIZES[0]).width; });
+  requestAnimationFrame(() => placeThumbs(host));
+  if (code) vistaLocalLoadCode(it);
+  vistaLocalWatchStart(it);
+}
+async function vistaLocalLoadCode(it) {
+  try {
+    const res = await fetch(V.rawUrl(it.view), { cache: "no-store" });
+    if (!res.ok) throw new Error(`Error ${res.status}`);
+    const text = await res.text();
+    const pre = $("#vista-code");
+    if (pre && $("#vista-viewer").dataset.localSel === it.url) pre.textContent = text;
+  } catch (err) { const pre = $("#vista-code"); if (pre) pre.textContent = `No pude leer el código: ${err.message}`; }
+}
+/** Recarga en vivo de un artifact local: watch ya viene armado del server, no hace falta derivarlo. */
+function vistaLocalWatchStart(it) {
+  if (!it.watch || typeof EventSource === "undefined") return;
+  const es = new EventSource(it.watch);
+  S.vista.es = es;
+  es.onmessage = (m) => {
+    let ev; try { ev = JSON.parse(m.data); } catch { return; }
+    if (ev.type !== "change") return;
+    const stage = $("#vista-stage");
+    if (!stage || $("#vista-viewer").dataset.localSel !== it.url) { vistaWatchStop(); return; }
+    if (S.vista.code) { vistaLocalLoadCode(it); return; }
+    const el = $("iframe, img, video", stage);
+    if (el) el.src = `${it.view}?v=${Date.now()}`;
+  };
 }
 /** El visor del archivo elegido: barra, estado de publicación (6.2 va en el hueco), escenario y pedido de cambio. */
 function paintVistaViewer() {
@@ -2536,6 +2610,15 @@ function vistaClick(e) {
   if (e.target.closest("[data-v-code]")) { S.vista.code = !S.vista.code; paintVistaViewer(); return; }
   if (e.target.closest("[data-v-open]")) { const f = vistaCurrent(); if (f) window.open(f.url, "_blank", "noopener"); return; }
   if (e.target.closest("[data-v-ask]")) { vistaAsk(); return; }
+  const vloc = e.target.closest("[data-v-local]");
+  if (vloc) {
+    S.vista.local.sel = vloc.dataset.vLocal;
+    $$("[data-v-local]").forEach((b) => b.setAttribute("aria-current", String(b === vloc)));
+    paintVistaLocalViewer();
+    return;
+  }
+  if (e.target.closest("[data-v-local-code]")) { S.vista.code = !S.vista.code; paintVistaLocalViewer(); return; }
+  if (e.target.closest("[data-v-local-window]")) { const it = vistaLocalCurrent(); if (it && it.view) window.open(it.view, "_blank", "noopener"); return; }
   const f = vistaCurrent();
   if (f && e.target.closest("[data-v-publish]")) { vistaArtifact("/api/vista/artifact", { path: f.path, session: f.session }, `Le pedí a ${f.session} que lo publique como artifact`); return; }
   if (f && e.target.closest("[data-v-sync]")) vistaArtifact("/api/vista/artifact/sync", { path: f.path }, `Le pedí a ${f.session} que sincronice el artifact`);

@@ -2,7 +2,7 @@
 // Sirve la UI, expone la data de data/, el chat con streaming (SSE), los syncs
 // y el scheduler interno. Lo personal (nombre, zona, carpetas) sale de profile.json.
 import http from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { existsSync, createReadStream } from "node:fs";
 import path from "node:path";
 import {
@@ -58,9 +58,9 @@ import { makeRunner, createGitWatch } from "./lib/gitwatch.mjs";
 import { ghFetch, ghChanges, nextGhDoc, ghForSession, readGh, writeGh } from "./lib/ghwatch.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 import { stuckCandidate, stuckCheck, stuckCard, needsStuckCard, folderActivityMs, focusTerminal, remindStuck } from "./lib/stuck.mjs";
-import { resolveView, resolveAbsolute, contentTypeOf, cspFor, parseRange, isRawable, vistaToday, scanViewable, markdownPage, changeRequestText, createWatchHub, viewKind, VIEW_PREFIX, VIEW_WATCH_PREFIX } from "./lib/view.mjs";
+import { resolveView, resolveLocalArtifact, resolveAbsolute, contentTypeOf, cspFor, parseRange, isRawable, vistaToday, scanViewable, markdownPage, changeRequestText, createWatchHub, viewKind, VIEW_PREFIX, VIEW_WATCH_PREFIX } from "./lib/view.mjs";
 import { createArtifactSync, artifactHash, artifactRequestText, ARTIFACTS_FILE, ARTIFACT_TICK_MS } from "./lib/artifacts.mjs";
-import { LocalArtifactIndex, claudeProjectsRoot } from "./lib/localartifacts.mjs";
+import { LocalArtifactIndex, claudeProjectsRoot, lastUrlSegment, localArtifactLink, LOCAL_VIEW_PREFIX, LOCAL_WATCH_PREFIX } from "./lib/localartifacts.mjs";
 import { createRecipeStore, recipeCommand, buildRecipeMessage, recipeChatText, findRecipe, fillRecipe, recipeForPalette, recipesFor, holeDefaults, RECIPES_FILE } from "./lib/recipes.mjs";
 
 const PROFILE = getProfile();
@@ -955,9 +955,7 @@ async function vistaListing(session) {
  * del pedido: new URL() ya resolvió los '..' y no se verían. HTML, SVG y Markdown van con CSP
  * sandbox (origen opaco aunque se abran solos). Sin CORS. El video acepta Range.
  */
-async function serveView(req, res, rawPath, query) {
-  const r = resolveView(rawPath);
-  if (r.status !== 200) return json(res, r.status, { error: r.error });
+async function serveResolved(req, res, r, query) {
   const wantRaw = query.get("raw") === "1" && isRawable(r.file);
   let type = contentTypeOf(r.file, { raw: wantRaw });
   const md = !wantRaw && /\.md$/i.test(r.file);
@@ -985,15 +983,33 @@ async function serveView(req, res, rawPath, query) {
   req.on("close", () => stream.destroy());
   stream.pipe(res);
 }
-/** GET /api/vista/watch/<raíz>/<ruta>: avisa por SSE cuando cambia el archivo o su carpeta (recarga en vivo). */
-function serveViewWatch(req, res, rawPath) {
-  const r = resolveView(rawPath, { prefix: VIEW_WATCH_PREFIX });
+async function serveView(req, res, rawPath, query) {
+  const r = resolveView(rawPath);
+  if (r.status !== 200) return json(res, r.status, { error: r.error });
+  return serveResolved(req, res, r, query);
+}
+/** GET /api/vista/local/<id>/<ruta>: el HTML de un artifact local (y lo que esté al lado), igual que serveView. */
+async function serveLocalArtifact(req, res, rawPath, query) {
+  const r = resolveLocalArtifact(rawPath, findLocalArtifact, { prefix: LOCAL_VIEW_PREFIX });
+  if (r.status !== 200) return json(res, r.status, { error: r.error });
+  return serveResolved(req, res, r, query);
+}
+/** Avisa por SSE cuando cambia el archivo resuelto o su carpeta (recarga en vivo). */
+function serveWatch(req, res, r) {
   if (r.status !== 200) return json(res, r.status, { error: r.error });
   res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive" });
   res.write(`retry: 3000\n\ndata: ${JSON.stringify({ type: "hello" })}\n\n`);
   const off = viewHub.subscribe(r.file, () => { try { res.write(`data: ${JSON.stringify({ type: "change", at: new Date().toISOString() })}\n\n`); } catch { /* cerrado */ } });
   const ping = setInterval(() => { try { res.write(": ping\n\n"); } catch { /* cerrado */ } }, 25000);
   req.on("close", () => { clearInterval(ping); off(); });
+}
+/** GET /api/vista/watch/<raíz>/<ruta>: avisa por SSE cuando cambia el archivo o su carpeta (recarga en vivo). */
+function serveViewWatch(req, res, rawPath) {
+  serveWatch(req, res, resolveView(rawPath, { prefix: VIEW_WATCH_PREFIX }));
+}
+/** GET /api/vista/local-watch/<id>/<ruta>: igual que serveViewWatch, para un artifact local. */
+function serveLocalArtifactWatch(req, res, rawPath) {
+  serveWatch(req, res, resolveLocalArtifact(rawPath, findLocalArtifact, { prefix: LOCAL_WATCH_PREFIX }));
 }
 
 // ---------- Vista a artifact (6.2, data/artifacts.json) ----------
@@ -1086,6 +1102,10 @@ function artifactResult(res, r) {
 const LOCAL_ARTIFACTS_REFRESH_MS = 60 * 1000;
 const localArtifacts = new LocalArtifactIndex({ root: claudeProjectsRoot(), cacheFile: path.join(DATA_DIR, "local-artifacts.json") });
 localArtifacts.scan().catch((e) => console.error("local-artifacts:", e.message || e));
+/** El artifact de la lista cuyo último tramo de url es ese id, o null. Para resolveLocalArtifact. */
+function findLocalArtifact(id) {
+  return localArtifacts.list().find((it) => lastUrlSegment(it.url) === id) || null;
+}
 
 async function prepTick(now, settings) {
   if (!assistantStatus(now, settings, await getState()).on) return;
@@ -1513,9 +1533,11 @@ const server = http.createServer(async (req, res) => {
     const rawPath = String(req.url || "").split("?")[0];
     if ((m === "GET" || m === "HEAD") && rawPath.startsWith(VIEW_PREFIX)) return await serveView(req, res, rawPath, url.searchParams);
     if (m === "GET" && rawPath.startsWith(VIEW_WATCH_PREFIX)) return serveViewWatch(req, res, rawPath);
+    if ((m === "GET" || m === "HEAD") && rawPath.startsWith(LOCAL_VIEW_PREFIX)) return await serveLocalArtifact(req, res, rawPath, url.searchParams);
+    if (m === "GET" && rawPath.startsWith(LOCAL_WATCH_PREFIX)) return serveLocalArtifactWatch(req, res, rawPath);
     // Una ruta que solo llega a /api/view después de normalizar (barras invertidas, '..') no se sirve.
     const slashed = rawPath.replace(/\\/g, "/");
-    if ([pathname, slashed].some((p) => p.startsWith(VIEW_PREFIX) || p.startsWith(VIEW_WATCH_PREFIX))) return json(res, 403, { error: "Ruta no permitida." });
+    if ([pathname, slashed].some((p) => p.startsWith(VIEW_PREFIX) || p.startsWith(VIEW_WATCH_PREFIX) || p.startsWith(LOCAL_VIEW_PREFIX) || p.startsWith(LOCAL_WATCH_PREFIX))) return json(res, 403, { error: "Ruta no permitida." });
 
     if (m === "GET" && STATIC[pathname]) {
       const [file, type] = STATIC[pathname];
@@ -2082,7 +2104,12 @@ const server = http.createServer(async (req, res) => {
           localArtifacts.scan().catch((e) => console.error("local-artifacts:", e.message || e));
         }
         const after = localArtifacts.state();
-        return json(res, 200, { items: localArtifacts.list(), scanning: after.scanning, scannedAt: after.scannedAt });
+        const items = await Promise.all(localArtifacts.list().map(async (it) => {
+          let exists = false;
+          if (it.path) { try { exists = (await stat(it.path)).isFile(); } catch { exists = false; } }
+          return localArtifactLink(it, exists);
+        }));
+        return json(res, 200, { items, scanning: after.scanning, scannedAt: after.scannedAt });
       } catch (e) {
         return json(res, 200, { items: [], scanning: false, scannedAt: null, error: String((e && e.message) || e) });
       }
