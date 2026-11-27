@@ -459,8 +459,10 @@ function workTodayBlock() {
   const st = S.status;
   if (!st) return "";
   const reason = st.assistant && st.assistant.reason;
-  if (!st.workToday && reason !== "no-habil" && reason !== "vacaciones") return "";
   const alert = (tone, title, text, action) => `<div class="lg-alert hoy-alert" data-tone="${tone}" role="status"><span class="lg-alert-icon">${icon("calendar")}</span><div class="lg-alert-body"><p class="lg-alert-title">${title}</p><p class="lg-alert-text">${text}</p>${action}</div></div>`;
+  // El modo personal gana: mientras está prendido no se ofrece "Trabajo hoy".
+  if (st.personalToday) return alert("success", "Modo personal hasta las 00:00", "Mail, Teams y Planner están apagados por hoy. El chat sigue andando. Vuelve solo a la normalidad a las 00:00.", btn("Deshacer", { variant: "ghost", size: "sm", icon: "refresh", attrs: 'data-personal-mode="off"' }));
+  if (!st.workToday && reason !== "no-habil" && reason !== "vacaciones") return "";
   if (st.workToday) return alert("success", "Hoy trabajás", "Hoy es un día normal: syncs, widget y aviso de cierre. Vuelve solo a la normalidad a las 00:00.", btn("Deshacer", { variant: "ghost", size: "sm", icon: "refresh", attrs: 'data-work-today="off"' }));
   const why = reason === "vacaciones" ? "Estás de vacaciones" : "Hoy no es día hábil";
   return alert("info", `${why}: no corre nada automático`, "Si hoy trabajás igual, prendelo solo por hoy. No cambia tus días hábiles ni tus vacaciones.", btn("Trabajo hoy", { variant: "primary", size: "sm", icon: "power", attrs: 'data-work-today="on"' }));
@@ -471,6 +473,15 @@ async function setWorkToday(on) {
     S.status = await api("GET", "/api/status");
     renderTopbar(); paintLeft();
     toast(on ? "Listo: hoy trabajás" : "Hoy vuelve a ser día libre", "info");
+  } catch (err) { toast(err.message, "danger"); }
+}
+async function setPersonalMode(on) {
+  try {
+    await api("POST", "/api/personal-mode", { on });
+    S.status = await api("GET", "/api/status");
+    renderTopbar(); paintLeft();
+    if (S.route === "ajustes") paintAj();
+    toast(on ? "Listo: modo personal hasta las 00:00" : "Modo personal apagado", "info");
   } catch (err) { toast(err.message, "danger"); }
 }
 function alertsHtml() {
@@ -718,6 +729,8 @@ async function hoyClick(e) {
   if (e.target.closest("#chat-host")) return; // el chat tiene su propio manejador
   const wt = e.target.closest("[data-work-today]");
   if (wt) { wt.disabled = true; await setWorkToday(wt.dataset.workToday === "on"); return; }
+  const pm = e.target.closest("[data-personal-mode]");
+  if (pm) { pm.disabled = true; await setPersonalMode(pm.dataset.personalMode === "on"); return; }
   const tg = e.target.closest("[data-q-toggle]");
   if (tg) {
     const cards = hoyQueue(), id = tg.dataset.qToggle;
@@ -2674,7 +2687,12 @@ const AJ_BODY = {
         ${ajField("close", "Hora de cierre", ajInput("close", s.closeTime, { type: "time", mono: true }), "Te pregunto si cerramos todo.", "fixed")}
       </div>
       ${ajField("prep", "Anticipación de la preparación", ajNumber("prep", s.prepLeadMinutes, "minutos", 'min="0" max="1440" step="5"'), "Los items del plan ligados a una reunión te avisan esto antes. Cada uno puede tener la suya.")}
-      <div class="aj-card"><div class="row between"><span class="strong">Probar el aviso de cierre</span>${btn("Probar", { variant: "glass", size: "sm", attrs: "data-test-closing" })}</div><p class="help">Te muestra la pregunta de las ${esc(s.closeTime)} sin cerrar nada.</p></div>`;
+      <div class="aj-card"><div class="row between"><span class="strong">Probar el aviso de cierre</span>${btn("Probar", { variant: "glass", size: "sm", attrs: "data-test-closing" })}</div><p class="help">Te muestra la pregunta de las ${esc(s.closeTime)} sin cerrar nada.</p></div>
+      <hr class="divider">
+      ${(() => {
+        const on = Boolean(S.status && S.status.personalToday);
+        return `<div class="setting"><div><span class="strong" id="l-personal">Modo personal hasta las 00:00</span><p>Apaga mail, Teams y Planner por hoy. El chat sigue andando.</p></div><button type="button" class="switch" role="switch" aria-checked="${on}" aria-labelledby="l-personal" data-personal-mode="${on ? "off" : "on"}"></button></div>`;
+      })()}`;
   },
   chat(s) {
     return `${ajHead("Chat", "Con qué IA hablás y qué pasa si se queda sin uso.")}
@@ -2834,6 +2852,8 @@ async function ajClick(e) {
   }
   const sw = e.target.closest("[data-switch]");
   if (sw) { const on = sw.getAttribute("aria-checked") !== "true"; sw.setAttribute("aria-checked", String(on)); return save({ [sw.dataset.switch]: on }); }
+  const pm = e.target.closest("[data-personal-mode]");
+  if (pm) { pm.disabled = true; return setPersonalMode(pm.dataset.personalMode === "on"); }
   const wd = e.target.closest("[data-wd]");
   if (wd) {
     const n = +wd.dataset.wd, set = new Set(S.settings.workdays);
@@ -3221,6 +3241,13 @@ function connectEvents() {
       try { S.status = await api("GET", "/api/status"); } catch { /* sin cambios */ }
       renderTopbar();
       if (onHoy()) paintLeft();
+    }
+    else if (ev.type === "personal-mode") {
+      // Lo marcó otra pestaña.
+      try { S.status = await api("GET", "/api/status"); } catch { /* sin cambios */ }
+      renderTopbar();
+      if (onHoy()) paintLeft();
+      if (S.route === "ajustes") paintAj();
     }
     else if (ev.type === "queue") { await loadQueue(); renderTopbar(); if (onHoy()) paintLeft(); }
     else if (ev.type === "sessions") {

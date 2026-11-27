@@ -13,7 +13,7 @@ import { MAX_ATTACH_BYTES, saveAttachment, resolveAttachment, collectAttachments
 import { LiveChat, wakeAllowed, countWake, assistantName, liveDecision, applyWakeCost } from "./lib/livechat.mjs";
 import { extractSuggestions } from "./public/suggest.js";
 import { stripActionBlocks } from "./public/md.js";
-import { assistantStatus, dueJobs, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday, weeklyDue, WEEKLY_WEEKDAY } from "./lib/schedule.mjs";
+import { assistantStatus, dueJobs, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday, applyPersonalMode, weeklyDue, WEEKLY_WEEKDAY } from "./lib/schedule.mjs";
 import { modelFor } from "./lib/models.mjs";
 import { localDateKey, localTime, zonedParts, addDays } from "./lib/time.mjs";
 import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs";
@@ -556,6 +556,7 @@ async function statusPayload() {
     }])),
     closing: { pending: closingDecision(now, settings, closing, state) === "pending", ...closing },
     workToday: state.workToday === localDateKey(now),
+    personalToday: state.personalToday === localDateKey(now),
     chatBusy: chatBusy(), claudeBin: Boolean(resolveClaudeBin()), log: jobLog.slice(-20),
     // Lo que muestra la UI nueva: el vivo (lo mismo que /api/agents), despertares, costo y uso de hoy.
     live: { alive: live.alive, name: live.stats.name },
@@ -1938,6 +1939,18 @@ const server = http.createServer(async (req, res) => {
       ensureWidget().catch(() => {});
       ensureLive().catch(() => {});
       return json(res, 200, { ok: true, workToday, assistant });
+    }
+
+    // ----- "Modo personal": apaga mail, Teams y Planner hasta las 00:00, cualquier día. Opuesto de "Trabajo hoy" -----
+    if (m === "POST" && pathname === "/api/personal-mode") {
+      const { on } = await readBody(req);
+      if (typeof on !== "boolean") return json(res, 400, { error: "on tiene que ser true o false." });
+      const now = new Date();
+      const st = await updateState((s) => applyPersonalMode(s, on, now));
+      const assistant = assistantStatus(now, await getSettings(), st);
+      const personalToday = st.personalToday === localDateKey(now);
+      broadcast({ type: "personal-mode", personalToday, assistant });
+      return json(res, 200, { ok: true, personalToday, assistant });
     }
 
     // ----- cola "Te necesitan": los botones corren acciones locales o devuelven una de UI; nada vuelve a la sesión -----

@@ -2,7 +2,7 @@ import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  DEFAULT_SETTINGS, assistantStatus, isJobDue, closingDecision, applyClosingAnswer, morningShouldStart, JOBS, liveBlockReason, applyWorkToday,
+  DEFAULT_SETTINGS, assistantStatus, isJobDue, closingDecision, applyClosingAnswer, morningShouldStart, JOBS, liveBlockReason, applyWorkToday, applyPersonalMode,
 } from "../lib/schedule.mjs";
 
 // Fechas en UTC; Argentina es UTC-3. 2026-11-17 es martes.
@@ -263,4 +263,36 @@ test("applyWorkToday: prende con la fecha local de hoy y apaga borrando la marca
   const off = applyWorkToday(on, false, SAT);
   assert.deepEqual(off, { x: 1 });
   assert.equal("workToday" in off, false);
+});
+
+// ---------- "Modo personal": apaga todo lo automático hasta las 00:00, cualquier día ----------
+test("assistantStatus: personalToday de hoy gana sobre workToday, un día hábil o no", () => {
+  assert.deepEqual(assistantStatus(TUE, S(), { personalToday: "2026-11-17" }), { on: false, reason: "personal" });
+  assert.deepEqual(assistantStatus(SAT, S(), { personalToday: "2026-11-21" }), { on: false, reason: "personal" });
+  // Si por error quedaran las dos marcas, personal gana.
+  assert.equal(assistantStatus(TUE, S(), { personalToday: "2026-11-17", workToday: "2026-11-17" }).reason, "personal");
+});
+
+test("assistantStatus: personalToday de ayer no vale (se vence a las 00:00)", () => {
+  assert.equal(assistantStatus(TUE, S(), { personalToday: "2026-11-16" }).on, true);
+  assert.equal(assistantStatus(SAT, S(), { personalToday: "2026-11-20" }).reason, "no-habil");
+});
+
+test("assistantStatus: personalToday no prende un asistente inactivo", () => {
+  assert.equal(assistantStatus(TUE, S({ active: false }), { personalToday: "2026-11-17" }).reason, "inactivo");
+});
+
+test("applyPersonalMode: prende con la fecha local de hoy y borra workToday; apaga borrando su marca", () => {
+  const on = applyPersonalMode({ x: 1, workToday: "2026-11-20" }, true, at("2026-11-21T02:30:00Z")); // viernes 23:30 AR
+  assert.deepEqual(on, { x: 1, personalToday: "2026-11-20" });
+  assert.equal("workToday" in on, false);
+  const off = applyPersonalMode(on, false, SAT);
+  assert.deepEqual(off, { x: 1 });
+  assert.equal("personalToday" in off, false);
+});
+
+test("applyWorkToday: prender 'Trabajo hoy' borra el modo personal (son opuestos)", () => {
+  const on = applyWorkToday({ personalToday: "2026-11-21" }, true, SAT);
+  assert.deepEqual(on, { workToday: "2026-11-21" });
+  assert.equal("personalToday" in on, false);
 });
