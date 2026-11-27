@@ -58,7 +58,7 @@ import { makeRunner, createGitWatch } from "./lib/gitwatch.mjs";
 import { ghFetch, ghChanges, nextGhDoc, ghForSession, readGh, writeGh } from "./lib/ghwatch.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 import { stuckCandidate, stuckCheck, stuckCard, needsStuckCard, folderActivityMs, focusTerminal, remindStuck } from "./lib/stuck.mjs";
-import { resolveView, resolveLocalArtifact, resolveAbsolute, contentTypeOf, cspFor, parseRange, isRawable, vistaToday, scanViewable, markdownPage, changeRequestText, createWatchHub, viewKind, VIEW_PREFIX, VIEW_WATCH_PREFIX } from "./lib/view.mjs";
+import { resolveView, resolveLocalArtifact, resolveAbsolute, contentTypeOf, cspFor, parseRange, isRawable, vistaToday, scanViewable, markdownPage, changeRequestText, createWatchHub, viewKind, withHiddenFix, VIEW_PREFIX, VIEW_WATCH_PREFIX } from "./lib/view.mjs";
 import { createArtifactSync, artifactHash, artifactRequestText, ARTIFACTS_FILE, ARTIFACT_TICK_MS } from "./lib/artifacts.mjs";
 import { LocalArtifactIndex, claudeProjectsRoot, lastUrlSegment, localArtifactLink, localArtifactCandidates, LOCAL_VIEW_PREFIX, LOCAL_WATCH_PREFIX } from "./lib/localartifacts.mjs";
 import { createRecipeStore, recipeCommand, buildRecipeMessage, recipeChatText, findRecipe, fillRecipe, recipeForPalette, recipesFor, holeDefaults, RECIPES_FILE } from "./lib/recipes.mjs";
@@ -965,6 +965,11 @@ async function serveResolved(req, res, r, query) {
   if (csp) head["Content-Security-Policy"] = csp;
   if (md && r.size <= VIEW_MD_RENDER_MAX) {
     const body = Buffer.from(markdownPage(await readFile(r.file, "utf8"), path.basename(r.file)), "utf8");
+    res.writeHead(200, { ...head, "Content-Type": type, "Content-Length": body.length });
+    return res.end(req.method === "HEAD" ? undefined : body);
+  }
+  if (!wantRaw && viewKind(r.file) === "html" && r.size <= VIEW_MD_RENDER_MAX) {
+    const body = Buffer.from(withHiddenFix(await readFile(r.file, "utf8")), "utf8");
     res.writeHead(200, { ...head, "Content-Type": type, "Content-Length": body.length });
     return res.end(req.method === "HEAD" ? undefined : body);
   }

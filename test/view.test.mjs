@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   resolveView, viewUrl, viewKind, contentTypeOf, cspFor, parseRange, vistaToday, changeRequestText,
-  createWatchHub, scanViewable, markdownPage, resolveAbsolute, VIEW_RELOAD_DEBOUNCE_MS,
+  createWatchHub, scanViewable, markdownPage, resolveAbsolute, VIEW_RELOAD_DEBOUNCE_MS, withHiddenFix,
 } from "../lib/view.mjs";
 import { replyInstruction } from "../lib/agentinbox.mjs";
 
@@ -238,4 +238,18 @@ test("createWatchHub: avisa un cambio del archivo (con debounce) y cierra el vig
   assert.equal(closed, 1);
   assert.ok(VIEW_RELOAD_DEBOUNCE_MS > 0);
   rmSync(root, { recursive: true, force: true });
+});
+
+// Un artifact con ".lb{display:grid}" pisa el atributo hidden y su visor queda abierto sin poder cerrarse.
+test("withHiddenFix: hace que hidden siempre esconda, dentro del head", () => {
+  const out = withHiddenFix('<!doctype html><html><head><meta charset="utf-8"><title>x</title></head><body><div hidden></div></body></html>');
+  assert.match(out, /^<!doctype html><html><head><style>\[hidden\]\{display:none!important\}<\/style><meta/);
+});
+test("withHiddenFix: sin head va después de <html>, sin html después del doctype, y si no al principio", () => {
+  assert.match(withHiddenFix('<html lang="es"><body></body></html>'), /^<html lang="es"><style>\[hidden\]/);
+  assert.match(withHiddenFix("<!DOCTYPE html>\n<p>hola</p>"), /^<!DOCTYPE html><style>\[hidden\]/);
+  assert.match(withHiddenFix("<p>hola</p>"), /^<style>\[hidden\][^<]*<\/style><p>hola<\/p>$/);
+});
+test("withHiddenFix: no confunde <header> con <head>", () => {
+  assert.match(withHiddenFix("<html><header>t</header></html>"), /^<html><style>\[hidden\]/);
 });
