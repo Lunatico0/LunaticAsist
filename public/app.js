@@ -2433,7 +2433,10 @@ function paintVistaLocalViewer() {
   if (!it || !it.exists) {
     host.dataset.localSel = "";
     const link = it ? `<p class="xs"><a href="${esc(it.url)}" target="_blank" rel="noopener">Abrir en claude.ai</a></p>` : "";
-    host.innerHTML = `<div class="vista-none">${empty("eye", it ? "Ya no está en esta PC" : "Elegí un artifact", it ? "El HTML local ya no está en la PC (estaba en una carpeta temporal)." : "El visor lo muestra acá.")}${link}</div>`;
+    const [title, sub] = !it ? ["Elegí un artifact", "El visor lo muestra acá."]
+      : it.dataOnly ? ["Se ve solo en claude.ai", "Es un diseño o una presentación de claude.ai: en la PC solo quedan sus datos."]
+      : ["Ya no está en esta PC", "El HTML local ya no está en la PC (estaba en una carpeta temporal)."];
+    host.innerHTML = `<div class="vista-none">${empty("eye", title, sub)}${link}</div>`;
     return;
   }
   host.dataset.localSel = it.url;

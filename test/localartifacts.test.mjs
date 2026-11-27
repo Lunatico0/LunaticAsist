@@ -220,3 +220,15 @@ test("localArtifactLink: con el HTML en la PC arma view y watch; sin el HTML, am
   assert.equal(sinPath.view, null);
   assert.equal(sinPath.watch, null);
 });
+
+test("localArtifactLink: un artifact de tipo (su archivo local es un json de datos) no se muestra crudo", () => {
+  const item = { url: "https://claude.ai/artifact/def456", path: "C:\\ws\\demo\\scratchpad\\project\\canvas.json", title: "Diseño" };
+  const data = localArtifactLink(item, true);
+  assert.equal(data.exists, false);
+  assert.equal(data.dataOnly, true);
+  assert.equal(data.view, null);
+  assert.equal(data.watch, null);
+  assert.equal(localArtifactLink({ ...item, path: "C:\\ws\\demo\\logo.SVG" }, true).dataOnly, false);
+  assert.equal(localArtifactLink({ ...item, path: "C:\\ws\\demo\\notas.md" }, true).exists, true);
+  assert.equal(localArtifactLink(item, false).dataOnly, false);
+});
