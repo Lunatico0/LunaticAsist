@@ -45,7 +45,7 @@ El asistente junta en una sola pantalla lo que normalmente está repartido entre
    - doble clic en `start.bat` (en Windows, levanta el servidor oculto si no está corriendo y abre el navegador).
 4. Abrir `http://localhost:4521` (o el puerto que se haya configurado).
 5. Opcional, solo Windows:
-   - `crear-acceso-directo.bat` crea los accesos directos del escritorio (uno normal y uno para marcar "hoy trabajo" aunque sea fin de semana, feriado o un día de vacaciones).
+   - `crear-acceso-directo.bat` crea el acceso directo del escritorio. Un fin de semana, feriado o día de vacaciones se prende desde la app con el botón "Trabajo hoy".
    - `register-task.ps1` registra una tarea programada de usuario que abre el asistente al iniciar sesión y a una hora fija los días hábiles (no hace falta ser administrador); `unregister-task.ps1` la quita.
 
 ### Campos de `profile.json`
