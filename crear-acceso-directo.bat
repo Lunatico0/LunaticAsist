@@ -16,7 +16,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$s.TargetPath=(Join-Path $env:WINDIR 'System32\wscript.exe');" ^
   "$s.Arguments=('\"' + (Join-Path '%DIR%' 'abrir-oculto.vbs') + '\"');" ^
   "$s.WorkingDirectory='%DIR%';" ^
-  "$s.IconLocation=((Join-Path '%DIR%' 'asistente.ico') + ',0');" ^
+  "$s.IconLocation=((Join-Path '%DIR%' 'lunatic-escritorio.ico') + ',0');" ^
   "$s.Description='Lunatic: plan del dia, calendario, chat y agentes';" ^
   "$s.Save()"
 

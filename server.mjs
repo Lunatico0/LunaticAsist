@@ -1572,7 +1572,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(`${src}\nsetTimeZone(${JSON.stringify(PROFILE.locale.timezone)});\n`);
     }
     if (m === "GET" && pathname === "/favicon.ico") {
-      const ico = path.join(ROOT, "asistente.ico");
+      const ico = path.join(ROOT, "lunatic.ico");
       if (existsSync(ico)) { res.writeHead(200, { "Content-Type": "image/x-icon" }); return res.end(await readFile(ico)); }
       res.writeHead(204); return res.end();
     }
