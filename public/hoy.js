@@ -704,3 +704,141 @@ export function parseIntIn(raw, min, max, { empty = false } = {}) {
   if (!/^\d+$/.test(s) || Number(s) < min || Number(s) > max) return { ok: false, error: `Poné un número entero de ${min} a ${max}.` };
   return { ok: true, value: Number(s) };
 }
+
+// ----- Hoy renovado: estado del dia, cola Ahora/Despues, resumen de sesiones -----
+const WORK_KINDS = ["teams", "mail", "planner", "followup", "github"];
+/** Tarjeta de trabajo (Teams, Outlook, Planner, seguimientos, GitHub): espera cuando el asistente no mira trabajo. */
+export function isWorkCard(card) {
+  if (!card) return false;
+  if (card.src === "inbox" || card.src === "nov") return true;
+  return card.src === "queue" && WORK_KINDS.includes(card.kind);
+}
+
+/** Parte la cola en lo que va ahora y lo que espera al proximo dia de trabajo. Mantiene el orden. */
+export function splitQueue(cards, workOn) {
+  const list = Array.isArray(cards) ? cards : [];
+  if (workOn) return { now: list, later: [] };
+  return { now: list.filter((c) => !isWorkCard(c)), later: list.filter((c) => isWorkCard(c)) };
+}
+
+const DIAS = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
+const dayOfKey = (key) => new Date(key + "T12:00:00Z").getUTCDay();
+const addDays = (key, n) => new Date(Date.parse(key + "T12:00:00Z") + n * 86400000).toISOString().slice(0, 10);
+
+/** Proximo dia de trabajo despues de todayKey, segun dias habiles y vacaciones. */
+export function nextWorkday(todayKey, { workdays = [1, 2, 3, 4, 5], vacationUntil = null } = {}) {
+  for (let i = 1; i <= 60; i++) {
+    const key = addDays(todayKey, i);
+    if (!workdays.includes(dayOfKey(key))) continue;
+    if (vacationUntil && !(key > vacationUntil)) continue;
+    if (i === 1) return { key, label: "mañana", short: "Mañana", until: "a mañana" };
+    const dia = DIAS[dayOfKey(key)];
+    return { key, label: `el ${dia}`, short: `El ${dia}`, until: `al ${dia}` };
+  }
+  return { key: null, label: "más adelante", short: "Después", until: "para después" };
+}
+
+/** Titulo, bajada y accion de la tarjeta de estado del dia. */
+export function dayStatus({ reason = null, workToday = false, todayKey, closeTime = "18:00", next = null } = {}) {
+  const wd = DIAS[dayOfKey(todayKey || "2026-01-05")];
+  const Day = wd.charAt(0).toUpperCase() + wd.slice(1);
+  const nextLabel = (next && next.label) || "más adelante";
+  const libre = (title, sub, action) => ({ mode: "libre", title, sub, action });
+  switch (reason) {
+    case null:
+    case undefined:
+      return { mode: "laboral", title: `${Day} \u00b7 trabajando hasta las ${closeTime}`, sub: (workToday ? "Solo por hoy. " : "") + "Miro Teams, Outlook y Planner. Te aviso de reuniones, PRs y menciones.", action: "cut" };
+    case "personal":
+      return libre(`${Day} \u00b7 sin trabajo hoy`, `No miro Teams, Outlook ni Planner hasta ${nextLabel}. Lo tuyo y las sesiones siguen andando.`, "work");
+    case "no-habil":
+      return libre(`${Day} \u00b7 fuera de horario`, `No miro Teams, Outlook ni Planner hasta ${nextLabel}. Lo tuyo y las sesiones siguen andando.`, "work");
+    case "vacaciones":
+      return libre(`${Day} \u00b7 de vacaciones`, `No miro Teams, Outlook ni Planner hasta ${nextLabel}. Lo tuyo y las sesiones siguen andando.`, "work");
+    case "cerrado-hoy":
+      return libre(`${Day} \u00b7 cerrado por hoy`, `Corté lo automático hasta ${nextLabel}. Lo tuyo y las sesiones siguen andando.`, null);
+    default:
+      return libre("Asistente apagado", "No corre nada automático. Lo prendés en Ajustes.", "ajustes");
+  }
+}
+
+/** Resumen de la barra de sesiones: un punto por sesion abierta y el conteo por grupo. */
+export function sessionsSummary(sessions) {
+  const open = (Array.isArray(sessions) ? sessions : []).filter((s) => s && s.state !== "cerrada");
+  if (!open.length) return { dots: [], text: "Ninguna abierta" };
+  const groups = [
+    { tone: "success", test: (s) => s.state === "trabajando", label: (n) => `${n} trabajando` },
+    { tone: "warning", test: (s) => s.state === "te necesita", label: (n) => (n === 1 ? "1 te necesita" : `${n} te necesitan`) },
+    { tone: "info", test: (s) => s.state === "respondió", label: (n) => (n === 1 ? "1 respondió" : `${n} respondieron`) },
+  ];
+  const used = new Set();
+  const parts = [];
+  const dots = [];
+  for (const g of groups) {
+    const hit = open.filter((s) => { if (g.test(s)) { used.add(s); return true; } return false; });
+    if (hit.length) { parts.push(g.label(hit.length)); hit.forEach(() => dots.push(g.tone)); }
+  }
+  const rest = open.filter((s) => !used.has(s));
+  if (rest.length) { parts.push(rest.length === 1 ? "1 quieta" : `${rest.length} quietas`); rest.forEach(() => dots.push("muted")); }
+  return { dots: dots.slice(0, 8), text: parts.join(" \u00b7 ") };
+}
+
+/** Una nota de Mejoras para proponer que no entra en 2 lineas del panel se corta con "Ver más". */
+export function isLongNote(text) {
+  const t = String(text || "");
+  return t.length > 80 || t.split("\n").length > 2;
+}
+
+const upFirst = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+
+/**
+ * Un ítem del plan listo para pintar: {title, project, detail}. Con item.title explícito se usa tal cual;
+ * si no, se deriva de item.text: "Proyecto, título: detalle" o "Proyecto (x): título".
+ */
+export function planItemView(item) {
+  const it = item || {};
+  if (typeof it.title === "string" && it.title.trim()) return { title: it.title, project: it.project || null, detail: it.detail || null };
+  let rest = String(it.text || "").trim();
+  let project = null;
+  const m = /^(\p{Lu}[\p{L}\p{N}/]*(?: \([^)]*\))?)[,:] (.*)$/su.exec(rest);
+  if (m) { project = m[1]; rest = m[2].trim(); }
+  let title, detail = null;
+  const i = rest.indexOf(": ");
+  if (i >= 0 && i <= 60) { title = rest.slice(0, i); detail = rest.slice(i + 2).trim() || null; }
+  else if (rest.length <= 80) title = rest;
+  else {
+    const sp = rest.lastIndexOf(" ", 72);
+    title = `${rest.slice(0, sp > 0 ? sp : 72).replace(/[.,;:\s]+$/, "")}…`;
+    detail = rest;
+  }
+  title = upFirst(title.trim().replace(/\.+$/, ""));
+  return { title, project, detail: detail ? upFirst(detail) : null };
+}
+
+/** Una línea del plan cuando está plegado. when: "hoy", "mañana" o "el <día>". */
+export function planPeek(items, when) {
+  const pend = (Array.isArray(items) ? items : []).filter((i) => i && !i.done);
+  if (!pend.length) return "Todo el plan está hecho.";
+  const first = planItemView(pend[0]).title;
+  return `${pend.length === 1 ? "1 tarea" : `${pend.length} tareas`} para ${when}. La primera: ${first}.`;
+}
+
+/**
+ * Encabezado del panel Mi día: chip y bajada. mode: "laboral" o "libre" (dayStatus). events ya normalizados:
+ * [{startMs, endMs, title, allDay, kind, dayLabel, time, today?}], sin cancelados.
+ */
+export function dayHeader({ mode, nowMs, events } = {}) {
+  const list = Array.isArray(events) ? events : [];
+  const meet = (e) => !e.allDay && e.kind !== "personal";
+  if (mode === "libre") {
+    const nx = list.filter((e) => meet(e) && e.startMs > nowMs).sort((a, b) => a.startMs - b.startMs)[0];
+    return { chip: "Día libre", tone: "neutral", sub: nx ? `Próxima reunión: ${nx.dayLabel} · ${nx.time} · ${nx.title}` : "Sin reuniones en los próximos días" };
+  }
+  const n = list.filter((e) => e.today && meet(e) && e.endMs > nowMs).length;
+  return { chip: "Laboral", tone: "brand", sub: n === 0 ? "No quedan reuniones hoy" : n === 1 ? "Queda 1 reunión hoy" : `Quedan ${n} reuniones hoy` };
+}
+
+/** Una cita larga se corta a 4 lineas con "Ver completo". */
+export function isLongQuote(text) {
+  const t = String(text || "");
+  return t.length > 150 || t.split("\n").length > 4;
+}

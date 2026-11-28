@@ -81,3 +81,20 @@ test("server: POST /api/actions rechaza lo que la paleta no hace y lo inválido"
     assert.equal((await post(base, "/api/actions/zzz/undo")).status, 404);
   });
 });
+
+test("server: POST /api/actions marca una nota como hecha y la deshace; plan.add sigue rechazado", { timeout: 30000 }, async () => {
+  await withServer(4634, {}, async ({ base }) => {
+    let r = await post(base, "/api/actions", { action: { type: "note.add", text: "filtro por fecha" } });
+    assert.equal(r.status, 200, await r.clone().text());
+    const id = (await (await fetch(`${base}/api/notes`)).json()).notes[0].id;
+    r = await post(base, "/api/actions", { action: { type: "note.done", id, done: true } });
+    const done = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(done));
+    assert.ok(done.undoId);
+    assert.ok((await (await fetch(`${base}/api/notes`)).json()).notes[0].doneAt, "la nota quedó hecha");
+    assert.equal((await post(base, `/api/actions/${done.undoId}/undo`)).status, 200);
+    assert.ok(!(await (await fetch(`${base}/api/notes`)).json()).notes[0].doneAt, "el Deshacer la reabre");
+    r = await post(base, "/api/actions", { action: { type: "plan.add", text: "x" } });
+    assert.equal(r.status, 400);
+  });
+});

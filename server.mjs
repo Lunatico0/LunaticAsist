@@ -104,7 +104,7 @@ const STATIC = {
 
 // 5.2 paleta (Ctrl+K): lo que puede aplicar por POST /api/actions, y sus Deshacer (los guarda el
 // server, por id; se pierden al reiniciar). Lo demás de la paleta usa las rutas de siempre.
-const PALETTE_ACTIONS = new Set(["note.add", "inbox.setStatus"]);
+const PALETTE_ACTIONS = new Set(["note.add", "note.done", "inbox.setStatus"]);
 const PALETTE_UNDO_MAX = 50;
 const paletteUndos = new Map();
 

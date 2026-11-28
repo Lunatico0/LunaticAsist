@@ -34,7 +34,7 @@ const S = {
   status: null, plan: null, calendar: null, inbox: null, agents: null, settings: null,
   route: "hoy", cal: { view: window.innerWidth < 860 ? "day" : "workweek", date: null, keepScroll: false },
   personal: null, novedades: null, notes: null, queue: null, sessions: null,
-  hoy: { open: undefined, dayOpen: false, asked: new Set() }, // asked: mensajes que ya abriste o copiaste y esperan el "¿Lo mandaste?"; open: tarjeta abierta de Te necesitan (undefined: la primera; null: ninguna)
+  hoy: { open: undefined, dayOpen: false, asked: new Set(), qFilter: "now", full: new Set(), noteFull: new Set(), planOpen: null, planItem: null, sesOpen: store.get("lunatic.hoy.sesOpen") === "1", issue: null }, // qFilter: Ahora o Después (fuera de horario); full: citas desplegadas; sesOpen: barra de sesiones abierta; issue: chip de problema abierto; asked: mensajes que ya abriste o copiaste y esperan el "¿Lo mandaste?"; open: tarjeta abierta de Te necesitan (undefined: la primera; null: ninguna)
   chat: { convs: [], conv: null, streaming: false, att: [], fullResume: null }, // att: imágenes elegidas para el próximo mensaje (todavía sin subir)
   ag: { project: "all", q: "", showAll: new Set() },
   // Sesiones: hilo elegido (nombre de la sesión), filtros, pedidos mandados con "Pedir" por sesión
@@ -205,7 +205,7 @@ function applyTheme(theme) {
 // Pestañas de la barra. Una pantalla nueva (Sesiones, Calendario, Cierre) se suma acá y en VIEWS:
 // { to: ruta, label, count?: () => número para el contador }. El resto de la barra no cambia.
 const TABS = [
-  { to: "hoy", label: "Hoy", count: () => hoyQueue().length },
+  { to: "hoy", label: "Hoy", count: () => queueSplit().now.length },
   { to: "sesiones", label: "Sesiones" },
   { to: "vista", label: "Vista" },
   { to: "calendario", label: "Calendario" },
@@ -470,18 +470,42 @@ function fullState(n) {
   if (f.status === "error") return `<p class="xs muted">No pude leer el mensaje completo: ${esc(f.error || "")}</p>`;
   return "";
 }
-// "Trabajo hoy": en un día no hábil o de vacaciones, un botón para trabajar igual (vale hasta las 00:00).
-function workTodayBlock() {
+/** ¿El asistente mira trabajo ahora? Apagado por vacaciones, fuera de horario, "sin trabajo hoy" o cerrado por hoy. */
+const workOn = () => !(S.status && S.status.assistant && S.status.assistant.on === false);
+/** Próximo día de trabajo, para los rótulos de lo que espera. */
+const nextWd = () => H.nextWorkday(T.localDateKey(), { workdays: (S.settings && S.settings.workdays) || undefined, vacationUntil: (S.settings && S.settings.vacationUntil) || null });
+/** Estado de hoy (laboral o libre) que usan la tarjeta de estado y el panel Mi día. */
+function todayStatus() {
+  const st = S.status || {};
+  const a = st.assistant || {};
+  return H.dayStatus({ reason: a.reason || null, workToday: Boolean(st.workToday), todayKey: T.localDateKey(), closeTime: (S.settings && S.settings.closeTime) || "18:00", next: nextWd() });
+}
+/** Tarjeta de estado del día: cómo está hoy el asistente, el botón para cambiarlo y, en horario laboral, los problemas. */
+function dayCardHtml() {
   const st = S.status;
   if (!st) return "";
-  const reason = st.assistant && st.assistant.reason;
-  const alert = (tone, title, text, action) => `<div class="lg-alert hoy-alert" data-tone="${tone}" role="status"><span class="lg-alert-icon">${icon("calendar")}</span><div class="lg-alert-body"><p class="lg-alert-title">${title}</p><p class="lg-alert-text">${text}</p>${action}</div></div>`;
-  // El modo personal gana: mientras está prendido no se ofrece "Trabajo hoy".
-  if (st.personalToday) return alert("success", "Modo personal hasta las 00:00", "Mail, Teams y Planner están apagados por hoy. El chat sigue andando. Vuelve solo a la normalidad a las 00:00.", btn("Deshacer", { variant: "ghost", size: "sm", icon: "refresh", attrs: 'data-personal-mode="off"' }));
-  if (!st.workToday && reason !== "no-habil" && reason !== "vacaciones") return "";
-  if (st.workToday) return alert("success", "Hoy trabajás", "Hoy es un día normal: syncs, widget y aviso de cierre. Vuelve solo a la normalidad a las 00:00.", btn("Deshacer", { variant: "ghost", size: "sm", icon: "refresh", attrs: 'data-work-today="off"' }));
-  const why = reason === "vacaciones" ? "Estás de vacaciones" : "Hoy no es día hábil";
-  return alert("info", `${why}: no corre nada automático`, "Si hoy trabajás igual, prendelo solo por hoy. No cambia tus días hábiles ni tus vacaciones.", btn("Trabajo hoy", { variant: "primary", size: "sm", icon: "power", attrs: 'data-work-today="on"' }));
+  const d = todayStatus();
+  const act = d.action === "cut" ? btn("Cortar por hoy", { variant: "glass", size: "sm", attrs: 'data-personal-mode="on"' })
+    : d.action === "work" ? btn("Trabajar hoy", { variant: "glass", size: "sm", attrs: 'data-work-today="on"' })
+    : d.action === "ajustes" ? `<a class="lg-btn lg-btn-glass" data-size="sm" href="#/ajustes"><span>Abrir Ajustes</span></a>` : "";
+  const nv = S.novedades;
+  const issues = [];
+  const chipFor = (attr, id, label) => `<button type="button" class="issue" aria-expanded="${S.hoy.issue === id}" ${attr}>${icon("alert", 16)}<span>${label}</span></button>`;
+  const more = {};
+  if (d.mode === "laboral") {
+    if (nv && nv.teamsRunning === false) {
+      issues.push(chipFor('data-issue="teams"', "teams", "Teams cerrado"));
+      more.teams = "Dejalo abierto (minimizado o en la bandeja) para que el asistente se entere de los mensajes.";
+    }
+    if (nv && nv.watcher && nv.watcher.available === false) {
+      issues.push(chipFor('data-issue="watcher"', "watcher", "Sin notificaciones de Windows"));
+      more.watcher = "No puedo leer las notificaciones de Windows." + (nv.watcher.error ? " " + esc(nv.watcher.error) : "");
+    }
+  }
+  const openIssue = S.hoy.issue && more[S.hoy.issue] ? `<p class="issue-more" role="status">${more[S.hoy.issue]}</p>` : "";
+  return `<section class="lg-glass now-card" data-level="1" data-mode="${d.mode}" aria-label="Cómo está tu día">
+    <div class="now-top"><span class="now-ic" aria-hidden="true">${icon(d.mode === "libre" ? "moon" : "calendar", 20)}</span><div><p class="now-t">${esc(d.title)}</p><p class="now-s">${esc(d.sub)}</p></div>${act}</div>
+    ${issues.length ? `<div class="issues">${issues.join("")}${openIssue}</div>` : ""}</section>`;
 }
 async function setWorkToday(on) {
   try {
@@ -500,17 +524,16 @@ async function setPersonalMode(on) {
     toast(on ? "Listo: sin trabajo hasta las 00:00" : "Sin trabajo hoy apagado", "info");
   } catch (err) { toast(err.message, "danger"); }
 }
-function alertsHtml() {
-  const nv = S.novedades;
-  const a = (tone, title, text) => `<div class="lg-alert hoy-alert" data-tone="${tone}" role="status"><span class="lg-alert-icon">${icon("alert")}</span><div class="lg-alert-body"><p class="lg-alert-title">${title}</p>${text ? `<p class="lg-alert-text">${text}</p>` : ""}</div></div>`;
-  return workTodayBlock()
-    + (nv && nv.teamsRunning === false ? a("warning", "Teams está cerrado: no llegan avisos", "Dejalo abierto (minimizado o en la bandeja) para que el asistente se entere de los mensajes.") : "")
-    + (nv && nv.watcher && nv.watcher.available === false ? a("warning", "Sin acceso a las notificaciones de Windows", esc(nv.watcher.error || "")) : "");
-}
-
 // ----- Te necesitan -----
 /** Tarjetas de la cola: sesiones, mensajes para responder y novedades importantes sin ver. */
 const hoyQueue = () => H.buildQueue({ queue: S.queue || [], inbox: (S.inbox && S.inbox.items) || [], novedades: (S.novedades && S.novedades.items) || [] });
+/** La cola partida: lo que va ahora y, fuera de horario, lo de trabajo que espera al próximo día hábil. */
+const queueSplit = () => H.splitQueue(hoyQueue(), workOn());
+/** Las tarjetas que se ven: Ahora, o lo que espera cuando elegís el otro lado del selector. */
+function shownQueue() {
+  const { now, later } = queueSplit();
+  return !workOn() && S.hoy.qFilter === "later" ? later : now;
+}
 function openCardId(cards) {
   const o = S.hoy.open;
   if (o === null) return null;
@@ -519,7 +542,8 @@ function openCardId(cards) {
 const fullLeft = () => H.fullReadsLeft({ max: S.settings && S.settings.fullReadDailyMax, fullReads: S.novedades && S.novedades.fullReads, today: T.localDateKey() });
 function cardBody(c, em) {
   const p = (label, attrs, ic) => btn(label, { size: "sm", icon: ic, variant: em, attrs: `${attrs} data-primary` }); // la acción primaria de la tarjeta
-  const quote = c.quote ? `<p class="quote">${esc(c.quote)}</p>` : "";
+  const qid = esc(c.id), qfull = S.hoy.full.has(c.id);
+  const quote = c.quote ? `<p class="quote"${qfull ? "" : ' data-clamp="true"'}>${esc(c.quote)}</p>${H.isLongQuote(c.quote) ? `<button type="button" class="more" data-q-full="${qid}">${qfull ? "Ver menos" : "Ver completo"}</button>` : ""}` : "";
   if (c.src === "inbox") {
     const it = c.item, id = esc(it.id);
     const r = H.inboxReply(it);
@@ -559,42 +583,53 @@ function cardBody(c, em) {
   return `${quote}<div class="actions">${opts || p("Visto", `data-q-later="${esc(it.id)}"`, "check")}${btn("Descartar", { variant: "ghost", size: "sm", attrs: `data-q-discard="${esc(it.id)}"` })}</div>`;
 }
 function cardHtml(c, open, em) {
+  const meta = [c.where, c.at ? relTime(c.at) : ""].filter(Boolean).join(" · ");
   return `<article class="qcard" data-open="${open}" data-tone="${c.tone}">
     <button type="button" class="qhead" aria-expanded="${open}"${open ? ` aria-controls="qb-${esc(c.id)}"` : ""} data-q-toggle="${esc(c.id)}">
       <span class="qicon" data-tone="${c.tone}" aria-hidden="true">${icon(c.icon)}</span>
-      <span class="grow col qtext"><span class="xs strong qkind">${esc(c.label)}</span><span class="qtitle">${esc(c.title)}</span>${c.where ? `<span class="xs muted">${esc(c.where)}</span>` : ""}</span>
-      ${c.at ? `<span class="xs muted qago">${esc(relTime(c.at))}</span>` : ""}
+      <span class="grow col qtext"><span class="xs strong qkind">${esc(c.label)}</span><span class="qtitle">${esc(c.title)}</span>${meta ? `<span class="qmeta">${esc(meta)}</span>` : ""}</span>
+      <span class="chev" aria-hidden="true">${icon("chevron-down", 16)}</span>
     </button>
     ${open ? `<div class="qbody" id="qb-${esc(c.id)}">${cardBody(c, em)}</div>` : ""}
   </article>`;
 }
 function queueHtml() {
-  const cards = hoyQueue(), open = openCardId(cards);
+  const on = workOn(), { later } = queueSplit(), next = nextWd();
+  const showLater = !on && S.hoy.qFilter === "later";
+  const cards = shownQueue(), open = openCardId(cards);
   const ta = $("#ta");
   const em = H.emphasis(Boolean(ta && ta.value.trim())).card;
   const unseenNov = cards.filter((c) => c.src === "nov").length;
   let body;
   if (!cards.length) {
     const n = nextMeet();
-    const next = n && n.isToday && !n.ongoing ? `Lo próximo es ${esc(n.e.subject)} a las ${esc(T.localTime(new Date(n.e.start)))}. ` : "";
-    body = `<div class="lg-empty q-empty"><span class="lg-empty-orb">${icon("check")}</span><p class="lg-empty-title">Nada te espera</p><p class="lg-empty-text">${next}Te aviso por el widget si llega algo.</p></div>`;
+    const nx = n && n.isToday && !n.ongoing ? `Lo próximo es ${esc(n.e.subject)} a las ${esc(T.localTime(new Date(n.e.start)))}. ` : "";
+    body = `<div class="lg-empty q-empty"><span class="lg-empty-orb">${icon("check")}</span><p class="lg-empty-title">Nada te espera</p><p class="lg-empty-text">${nx}Te aviso por el widget si llega algo.</p></div>`;
   } else body = cards.map((c) => cardHtml(c, c.id === open, em)).join("");
+  const seg = on ? "" : `<div class="seg-sm" role="group" aria-label="Qué mostrar"><button type="button" data-q-filter="now" aria-pressed="${!showLater}">Ahora</button><button type="button" data-q-filter="later" aria-pressed="${showLater}">${esc(next.short)} · ${later.length}</button></div>`;
+  const wait = !on && !showLater && later.length ? `<div class="q-wait">${icon("clock", 16)}<span class="grow">${later.length} de trabajo esperan ${esc(next.until)} (Teams, Outlook, Planner)</span><button type="button" class="more" data-q-filter="later">Ver</button></div>` : "";
   return `<section class="lg-glass panel q-panel" data-level="1" aria-labelledby="t-need">
-    <div class="phead"><h2 class="ptitle" id="t-need" tabindex="-1">Te necesitan</h2>${cards.length ? `<span class="count">${cards.length}</span>` : ""}<span class="grow"></span>${unseenNov > 1 ? btn("Marcar todas vistas", { variant: "ghost", size: "sm", icon: "check", attrs: "data-nov-all" }) : ""}</div>
-    <div class="qlist">${body}</div></section>`;
+    <div class="phead"><h2 class="ptitle" id="t-need" tabindex="-1">Te necesitan</h2>${cards.length ? `<span class="count">${cards.length}</span>` : ""}<span class="grow"></span>${seg}${unseenNov > 1 ? btn("Marcar todas vistas", { variant: "ghost", size: "sm", icon: "check", attrs: "data-nov-all" }) : ""}</div>
+    <div class="qlist">${body}</div>${wait}</section>`;
 }
 
 // ----- Sesiones -----
 function sessionsHtml() {
-  const list = (S.sessions || []).slice().sort((a, b) => String(b.lastInAt || b.lastOutAt || "").localeCompare(String(a.lastInAt || a.lastOutAt || "")));
-  const rows = list.length ? list.map((s) => {
+  // Las cerradas van al final; dentro de cada grupo, la actividad más reciente primero.
+  const list = (S.sessions || []).slice().sort((a, b) => (a.state === "cerrada") - (b.state === "cerrada") || String(b.lastInAt || b.lastOutAt || "").localeCompare(String(a.lastInAt || a.lastOutAt || "")));
+  const rowHtml = (s) => {
     const st = H.sessionStateMeta(s.state);
     const what = [s.project, s.lastSummary].filter(Boolean).join(" · ");
     return `<button type="button" class="srow" data-sess="${esc(s.name)}"><span class="dot" data-tone="${st.tone}" aria-hidden="true"></span><span class="handle ellipsis">${esc(s.name)}</span><span class="xs strong sstate" data-tone="${st.tone}">${esc(st.label)}</span>${what ? `<span class="what">${esc(what)}</span>` : ""}${gitBarHtml(s)}</button>`;
-  }).join("") : S.sessions ? `<p class="sm muted s-empty">No hay sesiones registradas.</p>` : skeleton(3);
-  return `<section class="lg-glass panel s-panel" data-level="1" aria-labelledby="t-ses">
-    <div class="phead"><h2 class="ptitle" id="t-ses">Sesiones</h2><span class="xs muted">de Claude Code, por proyecto</span><span class="grow"></span>${btn("Abrir", { variant: "ghost", size: "sm", icon: "plus", attrs: "data-sess-open" })}</div>
-    <div class="slist">${rows}${ghStatusHtml()}<p class="xs muted s-foot">Cada sesión es un Claude Code aparte: no gasta del asistente hasta que le contesta.</p></div></section>`;
+  };
+  const rows = list.length ? "" : S.sessions ? `<p class="sm muted s-empty">No hay sesiones registradas.</p>` : skeleton(3);
+  const sum = S.sessions ? H.sessionsSummary(S.sessions) : null;
+  const dots = sum ? sum.dots.map((t) => `<span class="dot" data-tone="${t}"></span>`).join("") : "";
+  const open = S.hoy.sesOpen;
+  const rowsShown = list.length ? list.slice(0, 3).map((s) => rowHtml(s)).join("") : rows;
+  return `<section class="lg-glass s-bar" data-level="1" aria-label="Sesiones">
+    <button type="button" class="ses-h" aria-expanded="${open}" data-ses-toggle><span class="ses-title">Sesiones</span><span class="dots" aria-hidden="true">${dots}</span><span class="xs muted grow">${esc(sum ? sum.text : "Cargando…")}</span><span class="chev" aria-hidden="true">${icon("chevron-down", 16)}</span></button>
+    ${open ? `<div class="ses-body">${rowsShown}${ghStatusHtml()}<div class="ses-foot"><a class="more" href="#/sesiones">Ver todas en Sesiones</a>${btn("Abrir", { variant: "ghost", size: "sm", icon: "plus", attrs: "data-sess-open" })}</div></div>` : ""}</section>`;
 }
 function openSessionDialog() {
   const d = openDialog({
@@ -626,14 +661,20 @@ function timelineHtml() {
     const own = e.kind === "personal";
     return { id: e.id, kind: own ? "personal" : "outlook", allDay: Boolean(e.isAllDay), time: e.isAllDay ? "Día" : T.localTime(new Date(e.start)), startMs: Date.parse(e.start), endMs: Date.parse(e.end), title: e.subject, focus: H.isFocusEvent(e), meta: own ? e.notes || "Calendario personal" : (e.organizer && e.organizer.name) || "" };
   });
-  const rows = H.timelineRows(evs, { nowMs: now.getTime(), nowHHMM: T.localTime(now), closeTime: S.settings && S.settings.closeTime });
+  const rows = H.timelineRows(evs, { nowMs: now.getTime(), nowHHMM: T.localTime(now) }); // sin closeTime: el cierre va en su fila aparte
   const st = (r) => (r.current ? "current" : r.next ? "next" : r.past ? "past" : "later");
   const html = rows.map((r) => {
-    const inner = `<span class="mono xs tl-time">${esc(r.time)}</span><span class="tl-rail" aria-hidden="true"><span class="tl-dot"></span></span><span class="tl-main"><span class="sm tl-title">${esc(r.title)}${r.focus ? ` ${chip("brand", "Foco", { icon: "moon" })}` : ""}${r.current ? ' <span class="sr-only">(ahora)</span>' : ""}</span>${r.meta ? `<span class="xs muted">${esc(r.meta)}</span>` : ""}</span>`;
-    return r.kind === "closing" ? `<div class="tl" data-state="${st(r)}" data-kind="closing">${inner}</div>`
-      : `<button type="button" class="tl" data-state="${st(r)}" data-kind="${r.kind}" data-ev="${esc(r.id)}">${inner}</button>`;
+    const meta = r.current ? `Ahora · hasta las ${T.localTime(new Date(r.endMs))}` : r.meta;
+    const inner = `<span class="mono xs tl-time">${esc(r.time)}</span><span class="tl-rail" aria-hidden="true"><span class="tl-dot"></span></span><span class="tl-main"><span class="sm tl-title">${esc(r.title)}${r.focus ? ` ${chip("brand", "Foco", { icon: "moon" })}` : ""}${r.current ? ' <span class="sr-only">(ahora)</span>' : ""}</span>${meta ? `<span class="xs muted">${esc(meta)}</span>` : ""}</span>`;
+    return `<button type="button" class="tl" data-state="${st(r)}" data-kind="${r.kind}" data-ev="${esc(r.id)}">${inner}</button>`;
   }).join("");
-  return `${evs.length ? "" : `<p class="xs muted">Hoy no tenés reuniones.</p>`}<div class="tl-list">${html}</div>`;
+  const libre = todayStatus().mode === "libre", close = S.settings && S.settings.closeTime;
+  const empty = !evs.length
+    ? libre ? `<div class="day-empty">${icon("moon", 16)}<span class="grow">Sin reuniones ni eventos. Es día libre: hoy no hay cierre.</span></div>${btn("+ Evento personal", { variant: "ghost", size: "sm", attrs: "data-day-add-ev" })}`
+      : `<div class="day-empty"><span class="grow">Sin reuniones hoy.</span></div>`
+    : "";
+  const closeRow = !libre && close ? `<div class="closerow">${icon("power", 16)}<span class="grow">${esc(close)} · Cierre del día</span><button type="button" class="more" data-closing-open>Ver</button></div>` : "";
+  return `<section aria-labelledby="h-day-hoy"><p class="eyebrow" id="h-day-hoy">Hoy</p>${empty}${evs.length ? `<div class="tl-list">${html}</div>` : ""}${closeRow}</section>`;
 }
 function planHtml() {
   const days = (S.plan && S.plan.days) || {};
@@ -642,24 +683,34 @@ function planHtml() {
   if (!key) return `<div><p class="eyebrow">Plan de hoy</p><p class="xs muted">No hay plan cargado. Pedíselo al asistente en el chat.</p></div>`;
   const items = days[key];
   const label = key === today ? "Plan de hoy" : key === T.addDays(today, 1) ? "Plan de mañana" : `Plan del ${T.dayName(key)}`;
+  const when = key === today ? "hoy" : key === T.addDays(today, 1) ? "mañana" : `el ${T.dayName(key)}`;
   const evs = (S.calendar && S.calendar.events) || [], lead = (S.settings && S.settings.prepLeadMinutes) || 120;
-  return `<div><div class="row between plan-head"><p class="eyebrow">${label}</p><span class="mono xs brand-ink">${items.filter((i) => i.done).length}/${items.length}</span></div>
-    ${items.map((it) => {
-      const time = it.meetingRef ? describePrep(computePrep(it, evs, lead)) : it.time || "";
-      return `<div class="pcheck-row"><button type="button" class="pcheck" role="checkbox" aria-checked="${it.done}" data-plan="${esc(key)}|${esc(it.id)}"><span class="cbox">${icon("check", 14)}</span><span class="col pcheck-text">${time ? `<span class="ctime">${esc(time)}</span>` : ""}<span class="lbl">${esc(it.text)}</span></span></button>${it.meetingRef ? btn("Anticipación", { variant: "ghost", size: "sm", icon: "clock", iconOnly: true, attrs: `data-lead="${esc(key)}|${esc(it.id)}"` }) : ""}</div>`;
-    }).join("")}</div>`;
+  const isOpen = S.hoy.planOpen ?? todayStatus().mode !== "libre";
+  const done = items.filter((i) => i.done).length, pct = Math.round((done / items.length) * 100);
+  const head = `<button type="button" class="plan-sh" data-plan-toggle aria-expanded="${isOpen}" aria-controls="plan-items"><span class="eyebrow grow">${label}</span><span class="mono xs brand-ink">${done}/${items.length}</span><span class="plan-chev muted" aria-hidden="true">${icon("chevron-down", 16)}</span></button><div class="plan-bar" aria-hidden="true"><i style="width:${pct}%"></i></div>`;
+  if (!isOpen) return `<section>${head}<p class="xs muted plan-peek">${esc(H.planPeek(items, when))}</p></section>`;
+  const rows = items.map((it) => {
+    const v = H.planItemView(it), ik = `${esc(key)}|${esc(it.id)}`, on = S.hoy.planItem === it.id, isDone = Boolean(it.done);
+    const time = it.meetingRef ? describePrep(computePrep(it, evs, lead)) : it.time || "";
+    const inner = `<span class="plan-itt">${esc(v.title)}</span><span class="plan-tags">${time ? `<span class="ctime">${esc(time)}</span>` : ""}${v.project ? chip("neutral", v.project) : ""}${v.detail && !on ? `<span class="xs muted">Ver detalle</span>` : ""}</span>${v.detail && on ? `<span class="plan-itd">${esc(v.detail)}</span>` : ""}`;
+    const body = v.detail ? `<button type="button" class="plan-itx" data-plan-open="${ik}" aria-expanded="${on}">${inner}</button>` : `<div class="plan-itx">${inner}</div>`;
+    return `<div class="plan-it" data-done="${isDone}"><button type="button" class="plan-cb" role="checkbox" aria-checked="${isDone}" aria-label="${esc(v.title)}" data-plan="${ik}">${icon("check", 14)}</button>${body}${it.meetingRef ? btn("Anticipación", { variant: "ghost", size: "sm", icon: "clock", iconOnly: true, attrs: `data-lead="${ik}"` }) : ""}</div>`;
+  }).join("");
+  return `<section>${head}<div class="plan-items" id="plan-items">${rows}</div></section>`;
 }
 /** Mejoras para proponer: las notas abiertas (la más vieja primero) y las hechas hoy, tachadas. Sin notas, no se muestra. */
 function notesHtml() {
   if (!NOTES || !S.notes) return "";
   const list = NOTES.visibleNotes(S.notes);
   if (!list.length) return "";
-  return `<div class="col notes-col"><p class="eyebrow">Mejoras para proponer</p>${list.map((n) => `<div class="note"${n.doneAt ? " data-done" : ""}><span class="sm note-text">${n.doneAt ? '<span class="sr-only">Hecha hoy: </span>' : ""}${esc(n.text)}</span><span class="row xs muted">${n.project ? chip("brand", n.project) : ""}<span>${n.doneAt ? "Hecha hoy" : esc(NOTES.noteAgeLabel(n))}</span></span></div>`).join("")}</div>`;
-}
-function closingHtml() {
-  const close = S.settings && S.settings.closeTime;
-  if (!close) return "";
-  return `<div class="lg-glass close-card" data-level="2"><p class="eyebrow brand">${esc(close)} · Cierre del día</p><p class="sm">A las ${esc(close)} te pregunto si cerramos todo: corto lo automático y apago el server hasta mañana.</p>${btn("Ver el cierre", { variant: "glass", size: "sm", icon: "power", attrs: "data-closing-open" })}</div>`;
+  const pending = list.filter((n) => !n.doneAt).length;
+  return `<section class="col notes-col" aria-labelledby="h-day-mej"><div class="row"><p class="eyebrow grow" id="h-day-mej">Mejoras para proponer</p><span class="count" aria-label="${pending} ${pending === 1 ? "nota" : "notas"}">${pending}</span></div>${list.map((n) => {
+    const live = !n.doneAt, long = H.isLongNote(n.text), open = live && S.hoy.noteFull.has(n.id), tid = `note-t-${esc(n.id)}`;
+    // Toda nota abierta (no hecha) abre sus acciones con el botón, aunque sea corta; el corte a 2 líneas es solo de las largas cerradas.
+    const more = live ? `<button type="button" class="more" data-note-full="${esc(n.id)}" aria-expanded="${open}" aria-controls="${tid}">${open ? "Menos" : "Ver más"}</button>` : "";
+    const acts = open ? `<div class="row note-acts">${btn("Proponer", { variant: "glass", size: "sm", attrs: `data-note-propose="${esc(n.id)}"` })}${btn("Hecha", { variant: "ghost", size: "sm", attrs: `data-note-done="${esc(n.id)}"` })}</div>` : "";
+    return `<div class="note"${n.doneAt ? " data-done" : ""}><span class="sm note-text" id="${tid}"${live && long && !open ? ' data-clamp="true"' : ""}>${n.doneAt ? '<span class="sr-only">Hecha hoy: </span>' : ""}${esc(n.text)}</span><div class="note-meta">${n.project ? chip("brand", n.project) : ""}<span class="xs muted grow">${n.doneAt ? "Hecha hoy" : esc(NOTES.noteAgeLabel(n))}</span>${more}</div>${acts}</div>`;
+  }).join("")}</section>`;
 }
 /** Tarjeta del repaso del viernes: del viernes al lunes que propone, con su estado y el botón para verlo. */
 function weeklyHtml() {
@@ -670,6 +721,20 @@ function weeklyHtml() {
     <ul class="weekly-lines sm">${lines.map((l) => `<li>${esc(l)}</li>`).join("")}</ul>
     <p class="sm">${esc(H.weeklyStatus(w))}</p>${btn("Ver el repaso", { variant: "glass", size: "sm", icon: "calendar", attrs: "data-weekly-open" })}</div>`;
 }
+/** Eventos del calendario (y los personales) normalizados para el encabezado de Mi día; sin cancelados. */
+function dayHeaderEvents() {
+  const today = T.localDateKey();
+  const own = ((S.personal && S.personal.events) || []).map((e) => ({ subject: e.title, start: e.start, end: e.end, isAllDay: false, kind: "personal" }));
+  return [...((S.calendar && S.calendar.events) || []), ...own].filter((e) => e && !e.isCancelled && !Number.isNaN(Date.parse(e.start))).map((e) => {
+    const d = new Date(e.start), key = T.localDateKey(d);
+    return { startMs: d.getTime(), endMs: Date.parse(e.end), title: e.subject, allDay: Boolean(e.isAllDay), kind: e.kind === "personal" ? "personal" : "outlook", dayLabel: `${T.dayName(key)} ${+key.slice(8, 10)}`, time: T.localTime(d), today: key === today };
+  });
+}
+/** Encabezado de Mi día: título, chip del modo, Calendario (y Cerrar en el cajón) y la bajada. */
+function dayHeadHtml(title, closeBtn = "") {
+  const h = H.dayHeader({ mode: todayStatus().mode, nowMs: Date.now(), events: dayHeaderEvents() });
+  return `<div class="day-head"><div class="row day-head-row"><h2 class="ptitle" id="t-day">${esc(title)}</h2>${chip(h.tone, h.chip)}<span class="grow"></span><a class="lg-btn lg-btn-ghost" data-size="sm" href="#/calendario">Calendario</a>${closeBtn}</div><p class="xs muted day-sub">${esc(h.sub)}</p></div>`;
+}
 function paintDay() {
   const slot = $("#hoy-day"), body = $(".hoy-body");
   if (!slot || !body) return;
@@ -679,14 +744,39 @@ function paintDay() {
   const title = `${dname.charAt(0).toUpperCase()}${dname.slice(1)} ${+today.slice(8, 10)}`;
   const prev = $(".day-scroll", slot), top = prev ? prev.scrollTop : 0;
   const f = slot.contains(document.activeElement) ? document.activeElement : null;
-  const fk = f && [...f.attributes].find((a) => ["data-plan", "data-lead", "data-ev", "data-day-close", "data-closing-open", "data-weekly-open"].includes(a.name));
-  const inner = `<div class="day-scroll">${timelineHtml()}${planHtml()}${notesHtml()}${weeklyHtml()}${closingHtml()}</div>`;
-  if (wide) slot.innerHTML = `<aside class="lg-glass col-day" data-level="1" aria-labelledby="t-day"><div class="phead"><h2 class="ptitle" id="t-day">${esc(title)}</h2><span class="grow"></span><a class="lg-btn lg-btn-ghost" data-size="sm" href="#/calendario">Calendario</a></div>${inner}</aside>`;
-  else if (S.hoy.dayOpen) slot.innerHTML = `<div class="day-scrim" data-day-close></div><aside class="lg-glass day-drawer" data-level="3" id="day-drawer" role="dialog" aria-modal="false" aria-labelledby="t-day"><div class="phead"><h2 class="ptitle" id="t-day">Mi día</h2><span class="xs muted">${esc(title)}</span><span class="grow"></span>${btn("Cerrar", { variant: "ghost", size: "sm", icon: "x", iconOnly: true, attrs: "data-day-close" })}</div>${inner}</aside>`;
+  const fk = f && [...f.attributes].find((a) => ["data-plan", "data-lead", "data-ev", "data-day-close", "data-closing-open", "data-weekly-open", "data-note-full", "data-note-propose", "data-note-done", "data-plan-toggle", "data-plan-open", "data-day-add-ev"].includes(a.name));
+  const inner = `<div class="day-scroll">${timelineHtml()}${planHtml()}${notesHtml()}${weeklyHtml()}</div>`;
+  if (wide) slot.innerHTML = `<aside class="lg-glass col-day" data-level="1" aria-labelledby="t-day">${dayHeadHtml(title)}${inner}</aside>`;
+  else if (S.hoy.dayOpen) slot.innerHTML = `<div class="day-scrim" data-day-close></div><aside class="lg-glass day-drawer" data-level="3" id="day-drawer" role="dialog" aria-modal="false" aria-labelledby="t-day">${dayHeadHtml(title, btn("Cerrar", { variant: "ghost", size: "sm", icon: "x", iconOnly: true, attrs: "data-day-close" }))}${inner}</aside>`;
   else slot.innerHTML = "";
+  trimNoteMore(slot);
   const sc = $(".day-scroll", slot);
   if (sc) sc.scrollTop = top;
   if (fk) { const el = $(`[${fk.name}="${CSS.escape(fk.value)}"]`, slot); if (el) el.focus(); }
+}
+/** Una nota cortada que en pantalla entra en 2 líneas pierde solo el corte: el botón se queda, abre las acciones. */
+function trimNoteMore(root) {
+  for (const t of root.querySelectorAll(".note-text[data-clamp]")) {
+    if (t.scrollHeight > t.clientHeight + 1) continue;
+    t.removeAttribute("data-clamp");
+  }
+}
+/** Texto que Proponer deja en el cuadro del chat: reemplaza si está vacío; si no, va en una línea nueva al final. */
+function noteProposeDraft(cur, text) {
+  const line = `Proponé esta mejora: ${String(text).replace(/\s+/g, " ").trim()}`;
+  const base = String(cur || "").replace(/\s+$/, "");
+  return base ? `${base}\n${line}` : line;
+}
+/** Hecha: marca la nota por el mismo camino que la paleta (POST /api/actions) y ofrece Deshacer. */
+function noteDone(id) {
+  return (async () => {
+    try {
+      const res = await api("POST", "/api/actions", { action: { type: "note.done", id, done: true } });
+      S.hoy.noteFull.delete(id);
+      await palAfterNote();
+      toast("Marcada como hecha", "success", palUndo(res.undoId, palAfterNote));
+    } catch (err) { toast((err && err.message) || "No pude marcarla como hecha", "danger"); }
+  })();
 }
 /** Abre o cierra el panel de Mi día (pantalla angosta). */
 function toggleDay(open) {
@@ -704,7 +794,7 @@ function paintLeft(focusOpen = false) {
   const f = left.contains(document.activeElement) ? document.activeElement : null;
   const fk = f && [...f.attributes].find((a) => a.name.startsWith("data-") && !["data-size", "data-icon-only", "data-primary", "data-variant"].includes(a.name));
   const ql = $(".qlist", left), qTop = ql ? ql.scrollTop : 0;
-  left.innerHTML = alertsHtml() + queueHtml() + sessionsHtml();
+  left.innerHTML = dayCardHtml() + queueHtml() + sessionsHtml();
   const nq = $(".qlist", left);
   if (nq) nq.scrollTop = qTop;
   if (focusOpen) {
@@ -714,7 +804,7 @@ function paintLeft(focusOpen = false) {
 }
 /** Saca una tarjeta y abre la siguiente (o la anterior). */
 function dropCard(cardId, mutate) {
-  const ids = hoyQueue().map((c) => c.id);
+  const ids = shownQueue().map((c) => c.id);
   mutate();
   S.hoy.open = H.nextOpenId(ids, cardId);
   paintLeft(true); renderTopbar();
@@ -747,9 +837,17 @@ async function hoyClick(e) {
   if (wt) { wt.disabled = true; await setWorkToday(wt.dataset.workToday === "on"); return; }
   const pm = e.target.closest("[data-personal-mode]");
   if (pm) { pm.disabled = true; await setPersonalMode(pm.dataset.personalMode === "on"); return; }
+  const qFilterBtn = e.target.closest("[data-q-filter]");
+  if (qFilterBtn) { S.hoy.qFilter = qFilterBtn.dataset.qFilter === "later" ? "later" : "now"; paintLeft(); return; }
+  const qFullBtn = e.target.closest("[data-q-full]");
+  if (qFullBtn) { const id = qFullBtn.dataset.qFull; if (S.hoy.full.has(id)) S.hoy.full.delete(id); else S.hoy.full.add(id); paintLeft(); return; }
+  const sesToggle = e.target.closest("[data-ses-toggle]");
+  if (sesToggle) { S.hoy.sesOpen = !S.hoy.sesOpen; store.set("lunatic.hoy.sesOpen", S.hoy.sesOpen ? "1" : "0"); paintLeft(); return; }
+  const issueBtn = e.target.closest("[data-issue]");
+  if (issueBtn) { S.hoy.issue = S.hoy.issue === issueBtn.dataset.issue ? null : issueBtn.dataset.issue; paintLeft(); return; }
   const tg = e.target.closest("[data-q-toggle]");
   if (tg) {
-    const cards = hoyQueue(), id = tg.dataset.qToggle;
+    const cards = shownQueue(), id = tg.dataset.qToggle;
     S.hoy.open = openCardId(cards) === id ? null : id;
     paintLeft();
     return;
@@ -924,6 +1022,29 @@ async function hoyClick(e) {
   if (e.target.closest("[data-day-close]")) return toggleDay(false);
   if (e.target.closest("[data-closing-open]")) return openClosing(false);
   if (e.target.closest("[data-weekly-open]")) return openWeekly();
+  const nf = e.target.closest("[data-note-full]");
+  if (nf) { const id = nf.dataset.noteFull; if (S.hoy.noteFull.has(id)) S.hoy.noteFull.delete(id); else S.hoy.noteFull.add(id); return paintDay(); }
+  const np = e.target.closest("[data-note-propose]");
+  if (np) {
+    const n = ((S.notes && S.notes.notes) || []).find((x) => x.id === np.dataset.notePropose);
+    const ta = $("#ta");
+    if (!n || !ta || ta.disabled) return toast("El chat no está disponible ahora.", "info");
+    if (S.hoy.dayOpen) toggleDay(false);
+    ta.value = noteProposeDraft(ta.value, n.text);
+    ta.dispatchEvent(new Event("input"));
+    ta.focus();
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    return;
+  }
+  const nd = e.target.closest("[data-note-done]");
+  if (nd) return noteDone(nd.dataset.noteDone);
+  if (e.target.closest("[data-plan-toggle]")) { S.hoy.planOpen = !(S.hoy.planOpen ?? todayStatus().mode !== "libre"); return paintDay(); }
+  const po = e.target.closest("[data-plan-open]");
+  if (po) { const id = po.dataset.planOpen.split("|")[1]; S.hoy.planItem = S.hoy.planItem === id ? null : id; return paintDay(); }
+  if (e.target.closest("[data-day-add-ev]")) {
+    const m = T.localMinutes(new Date());
+    return openPersonal({ date: T.localDateKey(), startMin: Math.min(23 * 60 + 45, (Math.floor(m / 15) + 1) * 15) });
+  }
   const c = e.target.closest("[data-plan]");
   if (c) {
     const [date, id] = c.dataset.plan.split("|");
@@ -3711,7 +3832,7 @@ function connectEvents() {
       S.settings = ev.settings;
       if (S.status) S.status.settings = ev.settings;
       applyTheme(ev.settings.theme); renderTopbar();
-      if (onHoy()) paintDay();
+      if (onHoy()) { paintDay(); paintLeft(); }
     }
     else if (ev.type === "work-today") {
       // Lo marcó otra pestaña o el acceso directo "trabajo hoy".
