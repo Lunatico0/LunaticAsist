@@ -2070,6 +2070,8 @@ async function chatClick(e) {
     const msgEl = cb.closest("[data-id]");
     const m = msgEl && S.chat.conv.messages.find((x) => x.id === msgEl.dataset.id);
     const text = m ? codeBlocks(m.content)[+cb.dataset.copyCode] : cb.parentElement.querySelector("code").textContent;
+    // Bloque ```markdown (el Logging off): con formato, así Teams lo pega con títulos y listas.
+    if (cb.dataset.rich) { await copyRich(quoteClipboard(text ?? "")); flashCopied(cb, "Copiar para Teams"); return; }
     await copy(text ?? "");
     flashCopied(cb, "Copiar");
     return;

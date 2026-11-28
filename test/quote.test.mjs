@@ -91,3 +91,34 @@ test("el rol pide redactar los mensajes para mandar como blockquote, sin duplica
   assert.equal(chat.ROLE.split("blockquote").length - 1, 1, "una sola mención");
   assert.doesNotMatch(chat.ROLE, /[\u2013\u2014]/);
 });
+
+// Logging off: bloque ```markdown con sub-bullets; se copia con formato y la lista queda anidada.
+test("un bloque ```markdown lleva Copiar para Teams y sus sub-bullets quedan anidados", () => {
+  const src = [
+    "Mi señor, el Logging off:",
+    "",
+    "```markdown",
+    "## Logging off",
+    "",
+    "#### Kiosko MiniPOS",
+    "",
+    "- Tips settings follow Acme's rules (pushed)",
+    "  - The switch stays on and locked.",
+    "  - Verified on the emulator.",
+    "- Kiosko 1.41.0 is built for QA",
+    "```",
+    "",
+    "```js",
+    "const x = 1;",
+    "```",
+  ].join("\n");
+  const html = md.renderMarkdown(src);
+  assert.match(html, /data-copy-code="0" data-rich="1"[^>]*>Copiar para Teams</);
+  assert.match(html, /data-copy-code="1" aria-label="Copiar el bloque 2">Copiar</);
+  const clip = md.quoteClipboard(md.codeBlocks(src)[0]);
+  assert.equal(
+    clip.html,
+    "<h3>Logging off</h3><h4>Kiosko MiniPOS</h4><ul><li>Tips settings follow Acme&#39;s rules (pushed)<ul><li>The switch stays on and locked.</li><li>Verified on the emulator.</li></ul></li><li>Kiosko 1.41.0 is built for QA</li></ul>",
+  );
+  assert.match(clip.text, /^## Logging off/);
+});

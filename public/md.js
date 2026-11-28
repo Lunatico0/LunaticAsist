@@ -75,6 +75,22 @@ export function renderMarkdown(src) {
   return render(src, false);
 }
 
+// Lista con viñetas: los ítems más sangrados que el primero van como sublista del anterior.
+function bulletList(items, from, to) {
+  const base = items[from].ind;
+  let html = "<ul>", j = from;
+  while (j < to) {
+    let k = j + 1;
+    while (k < to && items[k].ind > base) k++;
+    html += `<li>${inline(items[j].text)}${k > j + 1 ? bulletList(items, j + 1, k) : ""}</li>`;
+    j = k;
+  }
+  return `${html}</ul>`;
+}
+
+// Bloque ```markdown (o md): se copia con formato para Teams, como una cita.
+const RICH_FENCE = /^```\s*(markdown|md)\s*$/i;
+
 // plain: sin botones ni clases (el contenido de una cita y el HTML que se copia).
 function render(src, plain) {
   const lines = String(src || "").replace(/\r\n?/g, "\n").split("\n");
@@ -83,12 +99,16 @@ function render(src, plain) {
   while (i < lines.length) {
     const line = lines[i];
     if (/^```/.test(line)) {
+      const rich = RICH_FENCE.test(line);
       const body = [];
       i++;
       while (i < lines.length && !/^```/.test(lines[i])) body.push(lines[i++]);
       i++;
       if (plain) { out.push(`<pre><code>${esc(body.join("\n"))}</code></pre>`); continue; }
-      out.push(`<div class="code-wrap"><button type="button" class="copy-code" data-copy-code="${nBlock}" aria-label="Copiar el bloque ${nBlock + 1}">Copiar</button><pre><code>${esc(body.join("\n"))}</code></pre></div>`);
+      const button = rich
+        ? `<button type="button" class="copy-code" data-copy-code="${nBlock}" data-rich="1" aria-label="Copiar el bloque ${nBlock + 1} para pegarlo en Teams con formato">Copiar para Teams</button>`
+        : `<button type="button" class="copy-code" data-copy-code="${nBlock}" aria-label="Copiar el bloque ${nBlock + 1}">Copiar</button>`;
+      out.push(`<div class="code-wrap">${button}<pre><code>${esc(body.join("\n"))}</code></pre></div>`);
       nBlock++;
       continue;
     }
@@ -112,9 +132,13 @@ function render(src, plain) {
       continue;
     }
     if (/^\s*[-*]\s+/.test(line)) {
+      // Sangría = anidado (los sub-bullets del Logging off salen como lista dentro del ítem).
       const items = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) items.push(lines[i++].replace(/^\s*[-*]\s+/, ""));
-      out.push(`<ul>${items.map((t) => `<li>${inline(t)}</li>`).join("")}</ul>`);
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const m = /^(\s*)[-*]\s+(.*)$/.exec(lines[i++]);
+        items.push({ ind: m[1].replace(/\t/g, "    ").length, text: m[2] });
+      }
+      out.push(bulletList(items, 0, items.length));
       continue;
     }
     if (/^\s*\d+[.)]\s+/.test(line)) {
