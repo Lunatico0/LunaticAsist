@@ -244,7 +244,7 @@ function savingUI() {
 function savingChips() {
   const sv = savingUI();
   const st = staleText(sv);
-  return `${sv.on ? `<span title="${esc(savingText(sv))}">${chip(sv.backgroundAllowed ? "warning" : "danger", "Ahorro", { icon: "alert" })}</span>` : ""}${st ? `<span title="Claude manda el uso solo cuando corre: el modo ahorro sigue con la última lectura">${chip("neutral", st, { icon: "clock" })}</span>` : ""}`;
+  return `${st ? `<span title="Claude manda el uso solo cuando corre: el modo ahorro sigue con la última lectura">${chip("neutral", st, { icon: "clock" })}</span>` : ""}`;
 }
 function refreshUsage() {
   for (const el of document.querySelectorAll("[data-usage-slot]")) el.innerHTML = usageMeter();
@@ -287,15 +287,29 @@ function dayPill() {
   if (S.route !== "hoy" || isWide()) return "";
   const items = (((S.plan && S.plan.days) || {})[T.localDateKey()]) || [];
   return `<button type="button" class="pill" data-day-toggle aria-expanded="${Boolean(S.hoy.dayOpen)}" aria-controls="hoy-day">
-    <span class="pill-ic" aria-hidden="true">${icon("list", 16)}</span><span>Mi día</span>${items.length ? `<span class="mono muted pill-sub">${items.filter((i) => i.done).length}/${items.length}</span>` : ""}</button>`;
+    <span class="pill-ic" aria-hidden="true">${icon("list", 16)}</span><span class="tb-txt">Mi día</span>${items.length ? `<span class="mono muted pill-sub">${items.filter((i) => i.done).length}/${items.length}</span>` : ""}</button>`;
+}
+/** Texto de la pastilla de uso: "37 % · 5 h · 44 % sem."; en modo ahorro la segunda parte es "ahorro". */
+function usageLabel(fivePct, weekPct, saving) {
+  const none = (v) => v === null || v === undefined;
+  const five = none(fivePct) ? "sin dato" : `${fivePct} % · 5 h`;
+  if (saving) return none(fivePct) ? "sin dato" : `${five} · ahorro`;
+  return none(weekPct) ? five : `${five} · ${weekPct} % sem.`;
+}
+/** La pastilla "Buscar o pedir" abre la misma paleta que Ctrl+K. */
+function searchPill() {
+  return `<button type="button" class="pill pill-search" data-open-palette aria-label="Buscar o pedir. Atajo Control K"><span class="pill-ic" aria-hidden="true">${icon("search", 16)}</span><span class="pill-search-txt">Buscar o pedir</span><kbd class="kbd">Ctrl K</kbd></button>`;
 }
 function usagePill() {
-  const w = usageView(S.usage, new Date()).five_hour;
+  const v = usageView(S.usage, new Date());
+  const w = v.five_hour;
   const a = S.status && S.status.assistant;
   const on = Boolean(a && a.on);
-  return `<button type="button" class="pill" data-pop="usage" aria-expanded="${popOpen === "usage"}" aria-controls="pop-usage" aria-label="Uso de Claude ${w.pct === null ? "sin dato" : w.pct + " %"}, asistente ${on ? "activo" : "en pausa"}. Ver detalle">
+  const sv = savingUI();
+  const label = usageLabel(w.pct, v.seven_day.pct, sv.on);
+  return `<button type="button" class="pill pill-usage"${sv.on ? ` title="${esc(savingText(sv) + " El chat sigue con tu modelo; lo de fondo pasa a Haiku.")}"` : ""} data-pop="usage" aria-expanded="${popOpen === "usage"}" aria-controls="pop-usage" aria-label="Uso de Claude ${esc(label)}, asistente ${on ? "activo" : "en pausa"}. Ver detalle">
     <svg class="ring" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="9" class="ring-bg"></circle><circle cx="12" cy="12" r="9" class="ring-fg" data-level="${w.level}" style="stroke-dasharray:${H.ringDash(w.pct)}"></circle></svg>
-    <span class="mono pill-num">${w.pct === null ? "sin dato" : w.pct + " %"}</span><span class="dot" data-tone="${on ? "success" : "muted"}"></span></button>`;
+    <span class="pill-num pill-usage-num">${esc(label)}</span><span class="dot" data-tone="${on ? "success" : "muted"}"></span></button>`;
 }
 /** Conversación abierta en el chat: su metadato (costo, minutos de caliente) de GET /api/chat. */
 const convMeta = () => (S.chat.conv && S.chat.convs.find((c) => c.id === S.chat.conv.id)) || null;
@@ -308,6 +322,10 @@ function savingLine() {
   const sv = savingUI();
   const parts = [savingText(sv), sv.stale ? `Dato de uso de hace ${sv.staleHours} h: no prende ni apaga el modo ahorro.` : ""].filter(Boolean);
   return parts.length ? `<p class="xs saving-line">${parts.map(esc).join(" ")}</p>` : "";
+}
+/** El dinero va chico y como equivalente: lo principal es el % del límite. */
+function usageEquivLine(usd) {
+  return `equivalente ${usd || "US$ 0,00"}`;
 }
 function usagePop() {
   const v = usageView(S.usage, new Date());
@@ -332,8 +350,8 @@ function usagePop() {
     <div class="col" style="gap:6px">
       <span class="row sm"><span class="dot" data-tone="${ll.tone}"></span>${esc(ll.text)}</span>
       ${ll.tone === "success" ? `<span class="xs muted">Procesar una respuesta ahora sale barato. Después se enfría y la retomo en una sesión nueva con un resumen; si hace falta todo el contexto, tenés "Retomar completo".</span>` : ""}
-      <span class="xs muted">Gastado hoy en esta conversación: <span class="mono ink">${esc(convToday || "US$ 0,00")}</span></span>
-      ${H.formatUsd(ct.usd) || tok ? `<span class="xs muted">Hoy en total: <span class="mono ink">${esc(H.formatUsd(ct.usd) || "US$ 0,00")}</span>${tok ? ` · ${esc(tok)}` : ""}</span>` : ""}
+      <span class="xs muted">Esta conversación hoy: <span class="mono ink">${esc(usageEquivLine(convToday))}</span></span>
+      ${H.formatUsd(ct.usd) || tok ? `<span class="xs muted">Hoy en total: <span class="mono ink">${esc(usageEquivLine(H.formatUsd(ct.usd)))}</span>${tok ? ` · ${esc(tok)}` : ""}</span>` : ""}
     </div>
     <hr class="divider">
     <div class="row between"><span class="xs muted">${esc(v.updated)}</span><span class="row" style="gap:4px">${btn(theme === "light" ? "Pasar a Noche" : "Pasar a Niebla", { variant: "ghost", size: "sm", icon: theme === "light" ? "moon" : "sun", iconOnly: true, attrs: "data-theme-toggle" })}${btn("Cerrar por hoy", { variant: "ghost", size: "sm", icon: "power", attrs: "data-close-today" })}</span></div>
@@ -348,6 +366,7 @@ function renderTopbar() {
   const wide = isWide();
   bar.innerHTML = `<span class="lg-brand-mark owl" aria-hidden="true"><img src="/icon.svg" alt=""></span>${wide ? `<span class="lg-brand-name brand-name">${esc(S.profile.appName)}</span>` : ""}
     <nav class="tabs" aria-label="Secciones">${TABS.map((t) => { const c = t.count ? t.count() : 0; return `<a href="#/${t.to}"${S.route === t.to ? ' aria-current="page"' : ""}>${esc(t.label)}${c ? `<span class="count" aria-label="${c} ${c === 1 ? "cosa te espera" : "cosas te esperan"}">${c}</span>` : ""}</a>`; }).join("")}</nav>
+    ${searchPill()}
     <span class="grow"></span>
     ${meetPill(wide)}${dayPill()}${savingChips()}${usagePill()}
     <a class="icon-link" href="#/ajustes" aria-label="Ajustes" title="Ajustes"${S.route === "ajustes" ? ' aria-current="page"' : ""}>${icon("sliders")}</a>
@@ -379,6 +398,7 @@ async function topClick(e) {
     if (b) b.focus();
     return;
   }
+  if (e.target.closest("[data-open-palette]")) { if (popOpen) closePop(); if (!S.off) openPalette(); return; }
   if (e.target.closest("[data-day-toggle]")) { popOpen = null; toggleDay(); return; }
   if (e.target.closest("[data-theme-toggle]")) {
     const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
@@ -1726,9 +1746,7 @@ function liveHtml() {
   const spent = H.formatUsd(H.costOn(S.chat.conv && S.chat.conv.messages, T.localDateKey(), (ts) => T.localDateKey(new Date(ts))));
   const fr = H.fullResumeOffer({ meta: convMeta(), streaming: S.chat.streaming, armed: Boolean(S.chat.conv) && S.chat.fullResume === S.chat.conv.id });
   const full = fr.show ? btn(fr.label, { variant: fr.pressed ? "primary" : "ghost", size: "sm", attrs: `data-full-resume aria-pressed="${fr.pressed}" title="El próximo mensaje retoma la sesión con todo el contexto (cuesta más)"` }) : "";
-  const sv = savingUI();
-  const saving = sv.on ? `<span title="${esc(savingText(sv) + " El chat sigue con tu modelo; lo de fondo pasa a Haiku.")}">${chip(sv.backgroundAllowed ? "warning" : "danger", "Ahorro", { icon: "alert" })}</span>` : "";
-  return `<span class="dot" data-tone="${ll.tone}" aria-hidden="true"></span><span class="grow">${esc(ll.text)}</span>${saving}${full}${spent ? `<span class="mono">${esc(spent)} hoy</span>` : ""}`;
+  return `<span class="dot" data-tone="${ll.tone}" aria-hidden="true"></span><span class="grow">${esc(ll.text)}</span>${full}${spent ? `<span class="mono">${esc(spent)} hoy</span>` : ""}`;
 }
 function paintLive() {
   const el = $("#live");
@@ -3755,8 +3773,34 @@ function showOff(moved = S.closeMoved || 0) {
 // Qué sale para lo que escribís lo decide /palette.js (puro, con tests); acá la UI y lo que hace cada
 // resultado, con las rutas de siempre. Nada llama a claude salvo "Mandar al chat" y la receta (que se
 // confirma en su diálogo). Anotar mejora y marcar respondido van por POST /api/actions, con Deshacer.
-const PAL_ICON = { screen: "sidebar", conv: "chat", recipe: "list", event: "calendar", note: "sparkle", answered: "check", sync: "refresh", close: "power", complete: "plus", chat: "send" };
+const PAL_ICON = { plan: "list", screen: "sidebar", conv: "chat", recipe: "list", event: "calendar", note: "sparkle", answered: "check", sync: "refresh", close: "power", complete: "plus", chat: "send" };
 const PAL_SCREEN_ICON = { hoy: "sun", sesiones: "agents", vista: "eye", calendario: "calendar", ajustes: "sliders" };
+// Grupos de la paleta, en este orden; cada tipo de resultado cae en uno (lo desconocido, en Acciones).
+const PAL_GROUPS = [{ key: "acciones", title: "Acciones", kinds: ["event", "note", "plan", "answered", "sync", "close", "complete"] }, { key: "recetas", title: "Recetas", kinds: ["recipe"] }, { key: "ira", title: "Ir a", kinds: ["screen", "conv"] }, { key: "asistente", title: "Asistente", kinds: ["chat"] }];
+// Tipos que llaman a Claude: el chat, las recetas (corren un prompt), las sincronizaciones y el cierre (leen Teams y Outlook o arman el resumen).
+const PAL_CLAUDE_KINDS = ["chat", "recipe", "sync", "close"];
+/** true si el resultado gasta Claude. Ante la duda (tipo desconocido), sí. */
+function paletteNeedsClaude(item) {
+  const known = PAL_GROUPS.some((g) => g.kinds.includes(item.kind));
+  return !known || PAL_CLAUDE_KINDS.includes(item.kind);
+}
+/** [{ key, title, items }] en el orden de PAL_GROUPS, sin los grupos vacíos; el orden dentro de cada uno se mantiene. */
+function paletteGroups(items) {
+  const groupOf = (it) => PAL_GROUPS.find((g) => g.kinds.includes(it.kind)) || PAL_GROUPS[0];
+  return PAL_GROUPS.map((g) => ({ key: g.key, title: g.title, items: items.filter((it) => groupOf(it) === g) })).filter((g) => g.items.length);
+}
+/** "plan: texto" o "nota: texto": un solo ítem de captura (lo mismo que ya hacen el chat y la paleta); null si no es captura. */
+function paletteCapture(text) {
+  const m = /^\s*(plan|nota)\s*:\s*([\s\S]*\S)\s*$/i.exec(String(text ?? ""));
+  if (!m) return null;
+  const t = m[2].replace(/\s+/g, " ");
+  const plan = m[1].toLowerCase() === "plan";
+  return { id: plan ? "capture:plan" : "capture:note", kind: plan ? "plan" : "note", label: `${plan ? "Sumar al plan" : "Sumar a notas"}: ${t.length > 60 ? t.slice(0, 57).trimEnd() + "..." : t}`, hint: plan ? "Plan de hoy" : "Nota", run: { text: t } };
+}
+/** Pie de la paleta: la cantidad de resultados. */
+function paletteFoot(n) {
+  return `${n} ${n === 1 ? "resultado" : "resultados"}`;
+}
 // openDialog devuelve el foco al cerrar a los 170 ms: un diálogo que sigue a la paleta abre después.
 const PAL_NEXT_DIALOG_MS = 200;
 // Las recetas por sesión se piden al abrir la paleta, como mucho una vez por minuto.
@@ -3788,7 +3832,7 @@ function openPalette() {
   const body = `<div class="pal">
     <input id="pal-q" class="lg-input pal-input" type="text" role="combobox" aria-expanded="true" aria-controls="pal-list" aria-autocomplete="list" aria-label="Buscar o escribir un comando" autocomplete="off" spellcheck="false" placeholder="Ir a, receta, evento mañana 18 gimnasio, nota: ...">
     <ul id="pal-list" class="pal-list" role="listbox" aria-label="Resultados"></ul>
-    <p class="pal-foot">Flechas para elegir, Enter para hacerlo, Esc para cerrar. Si no coincide con nada, Enter lo manda al chat.</p>
+    <p class="pal-foot"><span>↑↓ elegir</span><span>Enter hacer</span><span>Esc cierra</span><span class="grow"></span><span id="pal-count"></span></p>
     <p class="sr-only" id="pal-live" aria-live="polite"></p></div>`;
   const d = openDialog({ title: "Paleta", body });
   const dlg = $(".lg-dialog", d.el);
@@ -3797,13 +3841,19 @@ function openPalette() {
   let items = [], sel = 0, recipes = palRecipes.bySession, busy = false;
   const ctx = () => ({ today: T.localDateKey(), convs: S.chat.convs, sessions: S.sessions || [], recipes, inbox: (S.inbox && S.inbox.items) || [] });
   const paint = () => {
-    items = paletteItems(input.value, ctx());
+    const cap = paletteCapture(input.value);
+    const groups = paletteGroups(cap ? [cap] : paletteItems(input.value, ctx()));
+    items = groups.flatMap((g) => g.items);
     sel = Math.min(sel, items.length - 1);
-    list.innerHTML = items.map((it, i) => `<li role="option" id="pal-o-${i}" class="pal-opt" data-i="${i}" aria-selected="${i === sel}">
+    let n = 0;
+    list.innerHTML = groups.map((g) => `<li role="presentation" class="pal-group"><span class="pal-group-t" id="pal-g-${g.key}">${esc(g.title)}</span><ul role="group" aria-labelledby="pal-g-${g.key}" class="pal-sub">${g.items.map((it) => { const i = n++; const cl = paletteNeedsClaude(it); return `<li role="option" id="pal-o-${i}" class="pal-opt" data-i="${i}" aria-selected="${i === sel}">
       <span class="pal-ic" aria-hidden="true">${icon(it.kind === "screen" ? PAL_SCREEN_ICON[it.run.route] || PAL_ICON.screen : PAL_ICON[it.kind] || "dot", 16)}</span>
-      <span class="pal-txt"><span class="pal-label">${esc(it.label)}</span>${it.hint ? `<span class="pal-hint">${esc(it.hint)}</span>` : ""}</span></li>`).join("");
+      <span class="pal-txt"><span class="pal-label">${esc(it.label)}</span>${it.hint ? `<span class="pal-hint">${esc(it.hint)}</span>` : ""}</span>
+      <span class="pal-tag" data-claude="${cl}">${cl ? "Usa Claude" : "Sin Claude"}</span></li>`; }).join("")}</ul></li>`).join("");
+    const cnt = $("#pal-count", d.el);
+    if (cnt) cnt.textContent = paletteFoot(items.length);
     input.setAttribute("aria-activedescendant", items.length ? `pal-o-${sel}` : "");
-    live.textContent = items.length === 1 && items[0].kind === "chat" ? "Sin coincidencias: Enter lo manda al chat." : `${items.length} resultados.`;
+    live.textContent = items.length === 1 && items[0].kind === "chat" ? "Sin coincidencias: Enter lo manda al chat." : `${paletteFoot(items.length)}.`;
   };
   const move = (to) => {
     if (!items.length) return;
@@ -3855,6 +3905,7 @@ function openPalette() {
       }
       if (it.kind === "sync") { await startSync(r.kind); return; }
       if (it.kind === "close") { then(confirmCloseToday); return; }
+      if (it.kind === "plan") { askInChat(`plan: ${r.text}`); return; }
       if (it.kind === "chat") askInChat(r.text);
     } catch (err) { toast(err.message, "danger"); }
   };
