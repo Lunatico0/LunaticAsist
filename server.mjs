@@ -13,7 +13,7 @@ import { MAX_ATTACH_BYTES, saveAttachment, resolveAttachment, collectAttachments
 import { LiveChat, wakeAllowed, countWake, assistantName, liveDecision, applyWakeCost } from "./lib/livechat.mjs";
 import { extractSuggestions } from "./public/suggest.js";
 import { stripActionBlocks } from "./public/md.js";
-import { assistantStatus, dueJobs, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday, applyPersonalMode, weeklyDue, WEEKLY_WEEKDAY } from "./lib/schedule.mjs";
+import { assistantStatus, dueJobs, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday, applyPersonalMode, weeklyDue, WEEKLY_WEEKDAY, workFlowOn } from "./lib/schedule.mjs";
 import { modelFor, effectiveModel } from "./lib/models.mjs";
 import { localDateKey, localTime, zonedParts, addDays } from "./lib/time.mjs";
 import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs";
@@ -438,6 +438,8 @@ async function onNovedad(n) {
   if (n.via !== "banner") await updateState((s) => ({ ...s, wpnCursor: { order: watcher.cursor.order, arrival: String(watcher.cursor.arrival) } }));
   if (n.source !== "teams" && n.source !== "outlook") return; // WhatsApp y el resto no se guardan
   const settings = await getSettings();
+  // Sin trabajo hoy, inactivo, vacaciones o cerrado: no se mira Teams ni Outlook (el cursor ya quedó guardado).
+  if (!workFlowOn(new Date(), settings, await getState())) return;
   const imp = classifyImportance(n, { groups: settings.importantGroups, people: settings.importantPeople });
   const item = { ...n, important: imp.important, reason: imp.reason, sender: imp.sender, chat: imp.chat, text: imp.text, seen: !imp.important };
   let dup = false;
@@ -720,7 +722,7 @@ async function tick() {
       startSync(job, firstTick ? "arranque" : "horario").catch(() => {});
     }
     firstTick = false;
-    // Tareas de Planner sin tarjeta (2.5): solo archivos, cero tokens, corre también en el corte.
+    // Tareas de Planner sin tarjeta (2.5): solo archivos, cero tokens, solo con el flujo de trabajo prendido.
     await plannerTick(now).catch((e) => console.error("planner:", e));
     await prepTick(now, settings).catch((e) => console.error("preparación:", e));
     // Seguimientos vencidos: solo reloj y archivos (cero tokens), corre también con modo ahorro.
@@ -813,6 +815,9 @@ async function followupTick(now) {
  * cola ya tenía una igual). Mismo orden que followupTick: cola por fuera, acciones por dentro.
  */
 async function plannerTick(now) {
+  const [cfg, st] = await Promise.all([getSettings(), getState()]);
+  // Fuera del flujo de trabajo (sin trabajo hoy, inactivo, vacaciones, no hábil, cerrado) no se crean tarjetas.
+  if (!workFlowOn(now, cfg, st)) return;
   const cards = [];
   await updateQueue((q) => runSerialized(async () => {
     const doc = await readPlanner();
@@ -844,6 +849,8 @@ function watchTick() {
   if (watchRunning) return watchRunning;
   watchRunning = (async () => {
     const now = new Date();
+    // Fuera del flujo de trabajo los vigías de git, GitHub y trabadas están en pausa.
+    if (!workFlowOn(now, await getSettings(), await getState())) return;
     const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
     const active = listSessions(index, queue, now).filter((s) => s.state !== "inactiva" && s.cwd);
     if (!active.length) return;
@@ -1087,6 +1094,8 @@ async function artifactAutoHeld(now = new Date()) {
 }
 async function artifactTick() {
   if (await artifactReady) return;
+  // Fuera del flujo de trabajo no publica solo (el Sincronizar ahora manual no pasa por acá).
+  if (!workFlowOn(new Date(), await getSettings(), await getState())) return;
   try { await artifactSync.tick({ backgroundAllowed: !(await artifactAutoHeld()) }); } catch (e) { console.error("artifacts:", e.message || e); }
 }
 /** Una respuesta del inbox: cierra el pedido de publicar o marca cambios. Repetida, solo si cierra un pedido en curso. */

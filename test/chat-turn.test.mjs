@@ -11,6 +11,8 @@ const chat = await import("../lib/chat.mjs");
 
 const settings = { provider: "claude", autoFallback: false };
 const noop = () => {};
+// Todos los dias son habiles: el arranque del dia depende de que el asistente este encendido.
+const workSettings = { ...settings, workdays: [0, 1, 2, 3, 4, 5, 6, 7] };
 
 // Runner falso con la misma forma que el proceso vivo: run({ prompt, onEvent }) -> { promise, cancel }.
 function fakeLive({ ok = true, during = null, text = null } = {}) {
@@ -289,13 +291,13 @@ test("sendChat: el primer turno del día lleva la línea del arranque; ya hecho,
   try {
     const conv = await chat.newConversation();
     let live = fakeLive();
-    await chat.sendChat({ convId: conv.id, text: "buen día", settings, send: noop });
+    await chat.sendChat({ convId: conv.id, text: "buen día", settings: workSettings, send: noop });
     assert.ok(live.prompts[0].split("\n").includes(DAY_LINE), "sin estado: pendiente");
     mkdirSync(path.join(home, ".claude", "acme-day"), { recursive: true });
     const { localDateKey } = await import("../lib/time.mjs");
     writeFileSync(path.join(home, ".claude", "acme-day", "state.json"), JSON.stringify({ date: localDateKey(new Date()), groups: { asistente: new Date().toISOString() } }));
     live = fakeLive();
-    await chat.sendChat({ convId: conv.id, text: "otra", settings, send: noop });
+    await chat.sendChat({ convId: conv.id, text: "otra", settings: workSettings, send: noop });
     assert.doesNotMatch(live.prompts[0], /Arranque del día pendiente/);
   } finally {
     for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
@@ -548,4 +550,28 @@ test("sendChat: memory.add del asistente queda con Deshacer y el deshacer saca l
   assert.equal(await readMemory("proyecto-mar"), "- Gina aprueba los deploys\n");
   await chat.undoChatAction({ convId: conv.id, actionId: msg.actions[0].id, startSync: noop });
   assert.equal(await readMemory("proyecto-mar"), "");
+});
+
+test("sendChat: con 'Sin trabajo hoy' prendido el turno no lleva la linea del arranque", async () => {
+  const { updateState } = await import("../lib/store.mjs");
+  const { localDateKey } = await import("../lib/time.mjs");
+  const { writeFileSync, mkdirSync } = await import("node:fs");
+  const home = mkdtempSync(path.join(tmpdir(), "asis-home2-"));
+  const prev = { USERPROFILE: process.env.USERPROFILE, HOME: process.env.HOME };
+  process.env.USERPROFILE = home; process.env.HOME = home;
+  try {
+    mkdirSync(path.join(home, ".claude", "acme-day"), { recursive: true });
+    writeFileSync(path.join(home, ".claude", "acme-day", "state.json"), JSON.stringify({ date: "2000-01-01", groups: {} }));
+    const conv = await chat.newConversation();
+    await updateState((s) => ({ ...s, personalToday: localDateKey(new Date()) }));
+    let live = fakeLive();
+    await chat.sendChat({ convId: conv.id, text: "hola", settings: workSettings, send: noop });
+    assert.doesNotMatch(live.prompts[0], /Arranque del día pendiente/, "sin trabajo hoy no hay arranque");
+    await updateState((s) => { const n = { ...s }; delete n.personalToday; return n; });
+    live = fakeLive();
+    await chat.sendChat({ convId: conv.id, text: "hola", settings: workSettings, send: noop });
+    assert.ok(live.prompts[0].split("\n").includes(DAY_LINE), "en dia de trabajo si");
+  } finally {
+    for (const [k, v] of Object.entries(prev)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
 });

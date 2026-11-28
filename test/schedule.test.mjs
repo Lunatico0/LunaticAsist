@@ -2,7 +2,7 @@ import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  DEFAULT_SETTINGS, assistantStatus, isJobDue, closingDecision, applyClosingAnswer, morningShouldStart, JOBS, liveBlockReason, applyWorkToday, applyPersonalMode,
+  DEFAULT_SETTINGS, assistantStatus, isJobDue, closingDecision, applyClosingAnswer, morningShouldStart, JOBS, liveBlockReason, applyWorkToday, applyPersonalMode, workFlowOn,
 } from "../lib/schedule.mjs";
 
 // Fechas en UTC; Argentina es UTC-3. 2026-11-17 es martes.
@@ -295,4 +295,20 @@ test("applyWorkToday: prender 'Trabajo hoy' borra el modo personal (son opuestos
   const on = applyWorkToday({ personalToday: "2026-11-21" }, true, SAT);
   assert.deepEqual(on, { workToday: "2026-11-21" });
   assert.equal("personalToday" in on, false);
+});
+
+// ---------- "Sin trabajo hoy": workFlowOn es la pregunta unica de si corre lo de trabajo ----------
+test("workFlowOn: encendido un dia habil; apagado por sin trabajo, inactivo, vacaciones, no habil y cerrado", () => {
+  assert.equal(workFlowOn(TUE, S(), {}), true);
+  assert.equal(workFlowOn(TUE, S(), undefined), true);
+  assert.equal(workFlowOn(TUE, S(), { personalToday: "2026-11-17" }), false);
+  assert.equal(workFlowOn(TUE, S({ active: false }), {}), false);
+  assert.equal(workFlowOn(TUE, S({ vacationUntil: "2026-11-20" }), {}), false);
+  assert.equal(workFlowOn(SAT, S(), {}), false);
+  assert.equal(workFlowOn(TUE, S(), { closing: { date: "2026-11-17", closedForToday: true } }), false);
+  assert.equal(workFlowOn(SAT, S(), { workToday: "2026-11-21" }), true, "Trabajo hoy en un dia no habil");
+});
+
+test("liveBlockReason: el modo personal se llama 'sin trabajo hoy'", () => {
+  assert.equal(liveBlockReason(TUE, S(), { personalToday: "2026-11-17" }, { wakeOk: true, convId: "c1" }), "sin trabajo hoy");
 });

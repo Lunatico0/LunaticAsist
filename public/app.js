@@ -218,7 +218,7 @@ function assistantChip() {
   const a = S.status && S.status.assistant;
   if (!a) return chip("neutral", "Cargando");
   if (a.on) return chip("success", "Activo", { live: true });
-  const map = { inactivo: ["neutral", "Apagado"], vacaciones: ["info", "De vacaciones"], "no-habil": ["neutral", "Día libre"], "cerrado-hoy": ["neutral", "Cerrado por hoy"] };
+  const map = { inactivo: ["neutral", "Apagado"], vacaciones: ["info", "De vacaciones"], "no-habil": ["neutral", "Día libre"], "cerrado-hoy": ["neutral", "Cerrado por hoy"], personal: ["info", "Sin trabajo hoy"] };
   const [tone, txt] = map[a.reason] || ["neutral", "En pausa"];
   return chip(tone, txt, { icon: "power" });
 }
@@ -316,9 +316,14 @@ function usagePop() {
   const ct = (S.status && S.status.costToday) || {};
   const tok = ct.inputTokens || ct.outputTokens ? `${H.formatTokens(ct.inputTokens || 0)} de entrada, ${H.formatTokens(ct.outputTokens || 0)} de salida` : "";
   const theme = document.documentElement.dataset.theme;
+  const pOn = Boolean(S.status && S.status.personalToday), wOn = !(S.settings && S.settings.widget === false);
   const urow = (label, pct, level, meta, valText) => `<div class="urow" data-level="${level}"><div class="uhead"><span>${label}</span><span class="mono xs">${valText}</span></div><div class="ubar" role="meter" aria-label="${label}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct ?? 0}"><i style="width:${pct ?? 0}%"></i></div><span class="xs muted">${meta}</span></div>`;
   return `<div class="lg-glass pop" data-level="3" role="dialog" aria-label="Uso y estado" id="pop-usage" style="width:320px">
     <div class="row between"><span class="sm">Asistente</span>${assistantChip()}</div>
+    <div class="row between" style="gap:12px">
+      <span class="row" style="gap:8px"><span class="sm" id="l-pop-personal">Sin trabajo hoy</span><button type="button" class="switch" role="switch" aria-checked="${pOn}" aria-labelledby="l-pop-personal" data-personal-mode="${pOn ? "off" : "on"}"></button></span>
+      <span class="row" style="gap:8px"><span class="sm" id="l-pop-widget">Widget</span><button type="button" class="switch" role="switch" aria-checked="${wOn}" aria-labelledby="l-pop-widget" data-pop-widget></button></span>
+    </div>
     ${["five_hour", "seven_day"].map((k) => { const w = v[k]; return urow(k === "five_hour" ? "Sesión de 5 h" : "Semanal", w.pct, w.level, `${w.levelText ? `<strong>${esc(w.levelText)}.</strong> ` : ""}${esc(w.reset)}`, w.pct === null ? "sin dato" : w.pct + " %"); }).join("")}
     ${savingLine()}
     ${urow("Despertares automáticos hoy", wk.pct, wk.pct >= 100 ? "danger" : "ok", wk.off ? "Apagados en Ajustes: lo que contestan las sesiones espera tu próximo mensaje" : "Pasado el tope, lo que contestan las sesiones espera tu próximo mensaje", esc(wk.text))}
@@ -382,6 +387,16 @@ async function topClick(e) {
     return;
   }
   if (e.target.closest("[data-close-today]")) { closePop(); confirmCloseToday(); return; }
+  const pm = e.target.closest("[data-personal-mode]");
+  if (pm) { pm.disabled = true; return setPersonalMode(pm.dataset.personalMode === "on"); }
+  const pw = e.target.closest("[data-pop-widget]");
+  if (pw) {
+    const on = pw.getAttribute("aria-checked") !== "true";
+    pw.setAttribute("aria-checked", String(on));
+    try { S.settings = await api("PUT", "/api/settings", { widget: on }); } catch (err) { toast(err.message, "danger"); }
+    renderTopbar();
+    return;
+  }
   if (e.target.closest("a[href]")) popOpen = null; // el router redibuja la barra sin popover
 }
 // Clic afuera cierra el popover de la barra.
@@ -481,7 +496,7 @@ async function setPersonalMode(on) {
     S.status = await api("GET", "/api/status");
     renderTopbar(); paintLeft();
     if (S.route === "ajustes") paintAj();
-    toast(on ? "Listo: modo personal hasta las 00:00" : "Modo personal apagado", "info");
+    toast(on ? "Listo: sin trabajo hasta las 00:00" : "Sin trabajo hoy apagado", "info");
   } catch (err) { toast(err.message, "danger"); }
 }
 function alertsHtml() {
@@ -2754,11 +2769,11 @@ const segField = (label, seg, help = "") => `<div class="field"><span class="lbl
 const AJ_BODY = {
   asistente(s) {
     return `${ajHead("Asistente", "Cuándo trabaja solo y cuándo se queda quieto.")}
-      ${ajSwitch("active", s.active, "Asistente activo", "Apagalo para vacaciones o un día libre: no corre ningún sync, ni el arranque de las 8:00, ni la pregunta de cierre.")}
+      ${ajSwitch("active", s.active, "Asistente activo", "Apagado, la app sale del flujo de trabajo: no mira Outlook, Teams ni Planner, no hay arranque del día, cierre ni repaso, y pausa los vigías de commits, PRs y artifacts. El chat y lo personal siguen andando.")}
       <hr class="divider">
       <div class="field"><span class="lbl-t" id="l-days">Días hábiles</span><div class="days" role="group" aria-labelledby="l-days">${WD.map(([l, n, name]) => `<button type="button" class="chip-btn" data-wd="${n}" aria-pressed="${s.workdays.includes(n)}" aria-label="${name}">${l}</button>`).join("")}</div></div>
       <div class="aj-row">
-        ${ajField("vac", "De vacaciones hasta", ajInput("vac", s.vacationUntil || "", { type: "date" }) + (s.vacationUntil ? btn("Quitar fecha", { variant: "ghost", size: "sm", icon: "x", attrs: "data-clear-vac" }) : ""), "Inclusive. Hasta esa fecha no corre nada automático.")}
+        ${ajField("vac", "De vacaciones hasta", ajInput("vac", s.vacationUntil || "", { type: "date" }) + (s.vacationUntil ? btn("Quitar fecha", { variant: "ghost", size: "sm", icon: "x", attrs: "data-clear-vac" }) : ""), "Inclusive. Hasta esa fecha la app queda fuera del flujo de trabajo.")}
         ${ajField("close", "Hora de cierre", ajInput("close", s.closeTime, { type: "time", mono: true }), "Te pregunto si cerramos todo.", "fixed")}
       </div>
       ${ajField("prep", "Anticipación de la preparación", ajNumber("prep", s.prepLeadMinutes, "minutos", 'min="0" max="1440" step="5"'), "Los items del plan ligados a una reunión te avisan esto antes. Cada uno puede tener la suya.")}
@@ -2766,7 +2781,7 @@ const AJ_BODY = {
       <hr class="divider">
       ${(() => {
         const on = Boolean(S.status && S.status.personalToday);
-        return `<div class="setting"><div><span class="strong" id="l-personal">Modo personal hasta las 00:00</span><p>Apaga mail, Teams y Planner por hoy. El chat sigue andando.</p></div><button type="button" class="switch" role="switch" aria-checked="${on}" aria-labelledby="l-personal" data-personal-mode="${on ? "off" : "on"}"></button></div>`;
+        return `<div class="setting"><div><span class="strong" id="l-personal">Sin trabajo hoy (hasta las 00:00)</span><p>No miro Outlook, Teams ni Planner, no hay arranque del día, cierre ni repaso, y los vigías de commits, PRs y artifacts están en pausa. El chat, tu plan, el calendario, las notas, las sesiones y el widget siguen andando.</p></div><button type="button" class="switch" role="switch" aria-checked="${on}" aria-labelledby="l-personal" data-personal-mode="${on ? "off" : "on"}"></button></div>`;
       })()}`;
   },
   chat(s) {
