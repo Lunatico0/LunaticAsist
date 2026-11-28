@@ -185,7 +185,7 @@ export function inboxReply(it) {
     return { mode: "copy", label: link ? "Copiar y abrir en Outlook" : "Copiar borrador", url: link, copy: draft, link };
   }
   const chat = it.chatType === "oneOnOne" ? teamsChatLink(it.email, draft) : null;
-  if (chat) return { mode: "chat", label: "Abrir en Teams con el borrador", url: chat, copy: null, link };
+  if (chat) return { mode: "chat", label: "Abrir en Teams con el borrador", url: chat, copy: draft, link };
   return { mode: "copy", label: link ? "Copiar y abrir en Teams" : "Copiar borrador", url: link, copy: draft, link };
 }
 /** Pasos de UI para el efecto de una opción resuelta (copy, open, toast). Nada vuelve a la sesión. */
@@ -196,6 +196,9 @@ export function effectSteps(effect) {
   if (a.type === "copy") return [{ do: "copy", text: a.text }, { do: "toast", text: "Copiado", tone: "success" }];
   if (a.type === "open") return safeUrl(a.url) ? [{ do: "open", url: a.url }] : [];
   if (a.type === "teams-reply") {
+    // Con el mail de la persona abre el chat 1:1 con el borrador cargado; el copiado queda de respaldo.
+    const chat = teamsChatLink(a.email, a.text);
+    if (chat) return [{ do: "copy", text: a.text }, { do: "open", url: chat }, { do: "toast", text: "Abrí Teams con el borrador (también lo copié): revisalo y mandalo vos", tone: "info" }];
     const steps = [{ do: "copy", text: a.text }];
     if (safeUrl(a.url)) steps.push({ do: "open", url: a.url });
     steps.push({ do: "toast", text: "Respuesta copiada: pegala en Teams", tone: "info" });

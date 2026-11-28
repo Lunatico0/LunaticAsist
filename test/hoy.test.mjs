@@ -261,7 +261,7 @@ test("inboxReply: chat 1:1 con mail y borrador abre Teams con el borrador", () =
   assert.equal(r.mode, "chat");
   assert.equal(r.label, "Abrir en Teams con el borrador");
   assert.equal(r.url, H.teamsChatLink("ana@acme.example", "Dale"));
-  assert.equal(r.copy, null);
+  assert.equal(r.copy, "Dale", "el borrador tambien se copia, de respaldo");
   assert.equal(r.link, "https://teams.microsoft.com/l/message/1", "el mensaje original sigue a mano");
 });
 
