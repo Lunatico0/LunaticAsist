@@ -1084,7 +1084,7 @@ function renderCal(main) {
       </div>
       <span class="grow"></span>
       <span class="xs muted cal-src">${esc(src)}</span>
-      ${sync}${btn("Evento personal", { variant: "ghost", size: "sm", icon: "plus", attrs: "data-new-personal" })}
+      ${sync}${btn("Reservar foco", { variant: "glass", size: "sm", icon: "moon", attrs: "data-focus-open" })}${btn("Proponer horarios", { variant: "glass", size: "sm", icon: "user", attrs: "data-propose-open" })}${btn("Evento personal", { variant: "ghost", size: "sm", icon: "plus", attrs: "data-new-personal" })}
     </div>${err}${body}<div id="ev-pop-host"></div></section>`;
   requestAnimationFrame(() => { placeThumbs(main); fitCalendar(true); paintEvPop(false, keep); });
   bindSegmented(main, "calview", (v) => { S.cal.view = v; S.cal.keepScroll = false; S.cal.sel = null; renderCal(main); });
@@ -1158,6 +1158,8 @@ async function calClick(e) {
   }
   const sy = e.target.closest("[data-sync]");
   if (sy) return startSync(sy.dataset.sync);
+  if (e.target.closest("[data-focus-open]")) return openFocusDialog();
+  if (e.target.closest("[data-propose-open]")) return openProposeDialog();
   // Click en un hueco: nuevo evento personal en esa media hora.
   const col = e.target.closest(".cal-col");
   if (col && e.target === col) {
@@ -1167,6 +1169,149 @@ async function calClick(e) {
     const startMin = Math.max(0, Math.min(23 * 60 + 30, Math.floor((y / hour) * 2) * 30));
     return openPersonal({ date: col.dataset.col, startMin });
   }
+}
+
+// ---------- Reservar foco (A3) ----------
+// Los huecos los calcula el server con lo que ya sabe (Outlook y personal): GET /api/slots/focus, sin Claude.
+const FOCUS_DESTS = [{ value: "outlook", label: "Outlook" }, { value: "personal", label: "Solo personal" }];
+const FOCUS_WHERE = { outlook: "Abro Outlook con el evento cargado: lo ven los demás y vos apretás Guardar.", personal: "Lo guardo directo, solo en tu calendario personal." };
+/** "Hoy, jueves 26", "Mañana, viernes 27" o "Lunes 30". */
+function focusSlotDay(slot) {
+  const key = T.localDateKey(new Date(slot.start)), today = T.localDateKey();
+  const name = T.dayName(key), num = +key.slice(8, 10);
+  if (key === today) return `Hoy, ${name} ${num}`;
+  if (key === T.addDays(today, 1)) return `Mañana, ${name} ${num}`;
+  return `${name.charAt(0).toUpperCase()}${name.slice(1)} ${num}`;
+}
+const focusSlotRange = (slot) => `${T.localTime(new Date(slot.start))} a ${T.localTime(new Date(slot.end))}`;
+async function openFocusDialog() {
+  const d = openDialog({
+    title: "Reservar foco", description: "Huecos libres en tu calendario (Outlook y personal), de 90 min o más.", icon: "moon",
+    body: `<div id="f-body">${skeleton(3)}</div>`,
+    actions: `<span class="grow"></span>${btn("Cancelar", { variant: "ghost", attrs: "data-close" })}${btn("Abrir en Outlook", { variant: "primary", attrs: "data-save disabled" })}`,
+  });
+  const $d = (q) => $(q, d.el);
+  $d("[data-close]").addEventListener("click", d.close);
+  let slots = [], pick = 0, dest = "outlook", busy = false;
+  const paintSlots = () => {
+    $d("#f-slots").innerHTML = slots.map((sl, i) => `<button type="button" class="chip-btn" role="radio" aria-checked="${i === pick}" aria-pressed="${i === pick}" data-slot="${i}" style="width:100%;height:44px;border-radius:12px;display:flex;justify-content:space-between;align-items:center"><span>${esc(focusSlotDay(sl))}</span><span class="mono">${esc(focusSlotRange(sl))}</span></button>`).join("");
+  };
+  const paintDest = () => {
+    $d("#f-help").textContent = FOCUS_WHERE[dest];
+    const save = $d("[data-save]");
+    $("span", save).textContent = dest === "outlook" ? "Abrir en Outlook" : "Guardar";
+  };
+  try {
+    const r = await api("GET", "/api/slots/focus");
+    if (!d.el.isConnected) return;
+    slots = r.slots || [];
+    if (!slots.length) { $d("#f-body").innerHTML = `<p class="sm muted">No encontré huecos libres de ${r.minutes || 90} min en los próximos días laborales.</p>`; return; }
+    $d("#f-body").innerHTML = `<div class="lg-col" style="gap:6px" role="radiogroup" aria-label="Hueco" id="f-slots"></div>
+      <div class="lg-field"><span class="lg-field-label">Dónde</span>${segmented("focusdest", FOCUS_DESTS, dest, "Dónde guardarlo", "sm")}<p class="help" id="f-help"></p></div>`;
+    paintSlots(); paintDest();
+    $d("[data-save]").disabled = false;
+    placeThumbs(d.el);
+    bindSegmented(d.el, "focusdest", (v) => { dest = v; paintDest(); });
+  } catch (err) { if (d.el.isConnected) $d("#f-body").innerHTML = `<div class="lg-alert" data-tone="danger" role="alert"><span class="lg-alert-icon">${icon("alert")}</span><div class="lg-alert-body"><p class="lg-alert-title">${esc(err.message)}</p></div></div>`; return; }
+  d.el.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-slot]");
+    if (b) { pick = +b.dataset.slot; paintSlots(); }
+  });
+  $d("[data-save]").addEventListener("click", async () => {
+    const sl = slots[pick];
+    if (!sl || busy) return;
+    if (dest === "outlook") {
+      const url = H.outlookEventLink({ subject: H.FOCUS_SUBJECT, start: sl.start, end: sl.end, body: "Bloque de foco reservado desde el asistente." });
+      if (!url) return toast("No pude armar el evento de Outlook.", "danger");
+      window.open(url, "_blank", "noopener");
+      d.close();
+      return toast("Se abrió Outlook con el evento: guardalo ahí", "info");
+    }
+    busy = true;
+    try {
+      await api("POST", "/api/personal", { title: H.FOCUS_SUBJECT, start: sl.start, end: sl.end, notes: "Reservado desde el Calendario.", focus: true });
+      S.personal = await api("GET", "/api/personal");
+      d.close();
+      toast("Foco guardado en tu calendario personal");
+      render();
+    } catch (err) { busy = false; toast(err.message, "danger"); }
+  });
+}
+
+// ---------- Proponer horarios (A3) ----------
+// Solo mis huecos libres (GET /api/slots/focus?minutes=30), sin Claude ni Microsoft 365: el mensaje se arma
+// acá y se abre en Teams. La otra persona contesta por el chat.
+const PROPOSE_MINUTES = 30;
+const PROPOSE_TEAMS = "https://teams.microsoft.com/";
+const proposeSlotLabel = (slot) => `${T.dayName(T.localDateKey(new Date(slot.start)))} ${T.shortDate(T.localDateKey(new Date(slot.start)))}, ${T.localTime(new Date(slot.start))} a ${T.localTime(new Date(slot.end))}`;
+/** El mensaje para la otra persona (igual que el del chat): saludo con el nombre de pila y un horario por línea. */
+function proposeMessageText(name, slots, minutes, tz) {
+  const first = String(name || "").trim().split(/\s+/)[0] || "";
+  const what = ["", "un horario", "dos horarios", "tres horarios"][slots.length] || `${slots.length} horarios`;
+  const head = `Hola${first ? " " + first : ""}, te paso ${what} para una reunión de ${minutes} min (${tz}). ¿Te queda bien ${slots.length === 1 ? "ese" : "alguno"}?`;
+  return [head, ...slots.map((s) => `- ${proposeSlotLabel(s)}`)].join("\n");
+}
+/** Cada hueco libre se propone como un horario puntual: su inicio más la duración de la reunión, hasta tres. */
+function proposeSlots(free, minutes) {
+  return (free || []).slice(0, 3).map((s) => ({ start: s.start, end: new Date(new Date(s.start).getTime() + minutes * 60000).toISOString() }));
+}
+/** Se puede abrir Teams solo con nombre y al menos un hueco tildado. */
+function proposeReady(who, on) {
+  return String(who || "").trim() !== "" && (on || []).some(Boolean);
+}
+/** Con un mail abre el chat con el texto cargado; con un nombre no hay a quién abrirle el chat: copia el texto y abre Teams. */
+function proposePlan(who, text) {
+  const url = H.teamsChatLink(who, text);
+  return url ? { url, copy: false } : { url: PROPOSE_TEAMS, copy: true };
+}
+async function openProposeDialog() {
+  const d = openDialog({
+    title: "Proponer horarios", description: "Tus huecos libres de 30 min. Armo el mensaje y lo abrís en Teams.", icon: "user",
+    body: `<div id="pr-body">${skeleton(3)}</div>`,
+    actions: `<span class="grow"></span>${btn("Cancelar", { variant: "ghost", attrs: "data-close" })}${btn("Abrir en Teams con el mensaje", { variant: "primary", attrs: "data-send disabled" })}`,
+  });
+  const $d = (q) => $(q, d.el);
+  $d("[data-close]").addEventListener("click", d.close);
+  let slots = [], on = [];
+  const picked = () => slots.filter((_, i) => on[i]);
+  const whoNow = () => $d("#pr-who").value.trim();
+  const messageNow = () => proposeMessageText(H.isMail(whoNow()) ? "" : whoNow(), picked(), PROPOSE_MINUTES, S.profile.tzLabel);
+  const paint = () => {
+    $d("#pr-slots").innerHTML = slots.map((sl, i) => `<button type="button" class="pcheck prop-check" role="checkbox" aria-checked="${Boolean(on[i])}" data-prop-slot="${i}"><span class="cbox">${icon("check", 14)}</span><span class="col pcheck-text"><span class="lbl">${esc(proposeSlotLabel(sl))}</span></span></button>`).join("");
+    const msg = $d("#pr-msg");
+    msg.textContent = picked().length ? messageNow() : "Tildá al menos un horario para armar el mensaje.";
+    $d("[data-send]").disabled = !proposeReady(whoNow(), on);
+    $d("#pr-help").textContent = H.isMail(whoNow()) ? "Abro el chat de Teams con el mensaje ya escrito." : "Copio el mensaje y abro Teams: lo pegás en el chat.";
+  };
+  try {
+    const r = await api("GET", "/api/slots/focus?minutes=30");
+    if (!d.el.isConnected) return;
+    slots = proposeSlots(r.slots, PROPOSE_MINUTES);
+    on = slots.map(() => true);
+    if (!slots.length) { $d("#pr-body").innerHTML = `<p class="sm muted">No encontré huecos libres en los próximos días.</p>`; return; }
+    $d("#pr-body").innerHTML = `<div class="lg-field"><label class="lg-field-label" for="pr-who">Con quién</label><input id="pr-who" class="lg-input" type="text" autocomplete="off" placeholder="Nombre, o su mail para abrir el chat directo"></div>
+      <div class="lg-field"><span class="lg-field-label" id="pr-l">Tus huecos libres</span><div class="lg-col" style="gap:2px" role="group" aria-labelledby="pr-l" id="pr-slots"></div></div>
+      <div class="lg-field"><span class="lg-field-label">Mensaje</span><p class="reply" id="pr-msg"></p><p class="help" id="pr-help"></p></div>`;
+    paint();
+    $d("#pr-who").focus();
+    $d("#pr-who").addEventListener("input", paint);
+  } catch (err) { if (d.el.isConnected) $d("#pr-body").innerHTML = `<div class="lg-alert" data-tone="danger" role="alert"><span class="lg-alert-icon">${icon("alert")}</span><div class="lg-alert-body"><p class="lg-alert-title">${esc(err.message)}</p></div></div>`; return; }
+  d.el.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-prop-slot]");
+    if (b) { const i = +b.dataset.propSlot; on[i] = !on[i]; paint(); }
+  });
+  $d("[data-send]").addEventListener("click", async () => {
+    const who = $d("#pr-who").value.trim();
+    if (!proposeReady(who, on)) return;
+    const text = proposeMessageText(H.isMail(who) ? "" : who, picked(), PROPOSE_MINUTES, S.profile.tzLabel);
+    const plan = proposePlan(who, text);
+    if (plan.copy) {
+      try { await navigator.clipboard.writeText(text); } catch { return toast("No pude copiar el mensaje.", "danger"); }
+    }
+    window.open(plan.url, "_blank", "noopener");
+    d.close();
+    toast(plan.copy ? "Mensaje copiado: pegalo en el chat de Teams" : "Se abrió Teams con el mensaje", plan.copy ? "success" : "info");
+  });
 }
 
 // ---------- detalle de evento en el calendario (popover) ----------

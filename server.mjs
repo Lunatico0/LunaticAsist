@@ -39,7 +39,7 @@ import { runFullRead } from "./lib/fullread.mjs";
 import { UiaWatcher, logRaw } from "./lib/uiawatch.mjs";
 import { WidgetProcess, widgetShouldRun, noticeFromNovedad, noticeFromChat, noticeFromWake, effectsForNovedad, usageAlert, queueNotice, debriefNotice, debriefResultNotice, prepWithBrief, weeklyNotice } from "./lib/widget.mjs";
 import { gateNotice, flushFocus, focusEvents } from "./lib/focus.mjs";
-import { focusTurn, proposeTurn } from "./lib/slots.mjs";
+import { focusTurn, proposeTurn, freeFocusSlots, FOCUS_SLOT_MINUTES } from "./lib/slots.mjs";
 import { readPeople } from "./lib/people.mjs";
 import { ensureBrief, getBrief, readBriefs, briefLines } from "./lib/brief.mjs";
 import { debriefDue, runDebrief, undoDebrief } from "./lib/debrief.mjs";
@@ -1862,12 +1862,20 @@ const server = http.createServer(async (req, res) => {
       return json(res, 202, { started: true });
     }
 
+    // Huecos libres para reservar foco (Calendario): salen de los eventos que ya hay, sin claude ni Microsoft 365.
+    if (m === "GET" && pathname === "/api/slots/focus") {
+      const asked = Number(url.searchParams.get("minutes"));
+      const minutes = Number.isFinite(asked) && asked >= 30 && asked <= 480 ? Math.round(asked) : FOCUS_SLOT_MINUTES;
+      const [cal, personal] = await Promise.all([readJson("calendar.json"), readPersonal()]);
+      return json(res, 200, { minutes, slots: freeFocusSlots([...((cal && cal.events) || []), ...toCalendarEvents(personal)], { now: new Date(), minutes }) });
+    }
+
     // ----- calendario personal (solo local, nunca va a Microsoft) -----
     if (m === "GET" && pathname === "/api/personal") return json(res, 200, await readPersonal());
     const pm = /^\/api\/personal(?:\/([a-z0-9-]+))?$/i.exec(pathname);
     if (pm && ["POST", "PUT", "DELETE"].includes(m)) {
       const body = m === "DELETE" ? {} : await readBody(req);
-      const action = m === "POST" ? { type: "personal.add", title: body.title, start: body.start, end: body.end, notes: body.notes || "" }
+      const action = m === "POST" ? { type: "personal.add", title: body.title, start: body.start, end: body.end, notes: body.notes || "", ...(body.focus === true ? { focus: true } : {}) }
         : m === "PUT" ? { type: "personal.update", id: pm[1], ...pick(body, ["title", "start", "end", "notes"]) }
         : { type: "personal.remove", id: pm[1] };
       if (m !== "POST" && !pm[1]) return json(res, 400, { error: "Falta el id." });

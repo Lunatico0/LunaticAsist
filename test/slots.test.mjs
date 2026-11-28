@@ -172,3 +172,23 @@ test("proposeTurn: un nombre que coincide con varias personas pide cuál, sin ll
   assert.match(r.text, /ana gomez/);
   assert.match(r.text, /ana lopez/);
 });
+
+// ----- huecos de foco para el Calendario (sin llamar a claude): salen de los eventos que ya hay -----
+test("freeFocusSlots: huecos de 90 min o mas en horario laboral, uno por dia primero, hasta 3, sin fines de semana", () => {
+  // NOW = jueves 10:00 local. Ocupado: 11:00 a 12:30 y 15:00 a 16:00 (hora local, UTC-3).
+  const busy = [
+    { start: "2026-11-26T14:00:00Z", end: "2026-11-26T15:30:00Z" },
+    { start: "2026-11-26T18:00:00Z", end: "2026-11-26T19:00:00Z" },
+    { start: "2026-11-26T20:00:00Z", end: "2026-11-26T21:00:00Z", isCancelled: true },
+    { start: "2026-11-27T12:00:00Z", end: "2026-11-27T22:00:00Z", isAllDay: true },
+  ];
+  assert.deepEqual(S.freeFocusSlots(busy, { now: NOW }), [
+    { start: "2026-11-26T15:30:00.000Z", end: "2026-11-26T18:00:00.000Z" }, // jueves 12:30 a 15:00
+    { start: "2026-11-27T12:00:00.000Z", end: "2026-11-27T15:00:00.000Z" }, // viernes 09:00 a 12:00 (tope de 3 h)
+    { start: "2026-11-30T12:00:00.000Z", end: "2026-11-30T15:00:00.000Z" }, // lunes 09:00 a 12:00
+  ]);
+  const thursdayOnly = S.freeFocusSlots(busy, { now: NOW, count: 3, days: 1 });
+  assert.deepEqual(thursdayOnly.map((s) => s.start), ["2026-11-26T15:30:00.000Z", "2026-11-26T19:00:00.000Z"], "si no hay otros dias, completa con el mismo");
+  assert.deepEqual(S.freeFocusSlots(busy, { now: NOW, minutes: 150, days: 1 }).map((s) => s.start), ["2026-11-26T15:30:00.000Z"], "el hueco de 60 min de las 10 no entra");
+  assert.deepEqual(S.freeFocusSlots([], { now: new Date("2026-11-26T22:00:00Z"), days: 1 }), [], "ya paso el horario laboral");
+});

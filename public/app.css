@@ -916,3 +916,5 @@ button.get:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px;
   .ses-panel-scroll { padding: 12px; }
 }
 
+/* Proponer horarios (A3) */
+.prop-check .lbl, .prop-check[aria-checked="true"] .lbl { color: var(--ink); text-decoration: none; }
