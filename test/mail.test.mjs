@@ -202,7 +202,7 @@ test("plannerCard: tarjeta de Te necesitan con 'Sumar al plan' (plan.add) y el l
   assert.equal(item.title, "Armar la demo");
   assert.match(item.detail, /Lanzamiento/);
   assert.match(item.detail, /20\/11/);
-  assert.deepEqual(item.options[0], { label: "Sumar al plan", action: { type: "plan.add", date: "2026-11-18", text: "Armar la demo" } });
+  assert.deepEqual(item.options[0], { label: "Sumar al plan de hoy", action: { type: "plan.add", date: "2026-11-18", text: "Armar la demo" } });
   assert.deepEqual(item.options[1], { label: "Abrir en Planner", action: { type: "open", url: task.link } });
   // Sin link ni vencimiento: solo Sumar al plan.
   const bare = normalizeQueueItem(plannerCard({ key: "t:x", title: "Revisar contrato", plan: "", due: null, link: null }, "2026-11-18"), { id: "q-2", now });

@@ -211,6 +211,8 @@ export function effectSteps(effect) {
  */
 export function laterOutcome(item) {
   if (item && item.kind === "cold") return { resolve: false, collapse: true, tone: "info", text: "La leo con tu próximo mensaje" };
+  // Una tarea de Planner con "Después" sigue abierta: solo se colapsa la tarjeta.
+  if (item && item.kind === "planner") return { resolve: false, collapse: true, tone: "info", text: "Queda para después" };
   return { resolve: true, collapse: false, tone: "info", text: "Listo" };
 }
 
@@ -573,6 +575,66 @@ export function pendingTag(decision) {
 export function closeLabel(decisions) {
   const n = Object.values(decisions || {}).filter((d) => d === "move").length;
   return n ? `Pasar ${n} a mañana y cerrar` : "Cerrar todo";
+}
+
+// ----- Costo de la fría en % del límite de 5 h -----
+const FIVE_H_MS = 5 * 3600000;
+
+/** Cuándo arrancó la ventana de 5 h (ms): su resetsAt menos 5 h. null si no hay dato o ya venció. */
+export function fiveHourSince(usage, now = new Date()) {
+  const w = usage && usage.windows && usage.windows.five_hour;
+  const reset = w && w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+  return Number.isFinite(reset) && now.getTime() < reset ? reset - FIVE_H_MS : null;
+}
+
+/** US$ gastados (suma de cost de los mensajes) desde sinceMs, de todas las conversaciones. null si no hubo ninguno. */
+export function costSince(conversations, sinceMs) {
+  let total = 0, any = false;
+  for (const c of conversations || []) {
+    for (const m of (c && c.messages) || []) {
+      const t = m && m.ts ? Date.parse(m.ts) : NaN;
+      if (typeof (m && m.cost) !== "number" || !Number.isFinite(m.cost) || !Number.isFinite(t) || t < sinceMs) continue;
+      total += m.cost; any = true;
+    }
+  }
+  return any ? Math.round(total * 10000) / 10000 : null;
+}
+
+/** % del límite de 5 h por cada US$: lo usado de la ventana sobre lo gastado en ella. null si falta alguno de los dos. */
+export function fiveHourRatio({ pct, usd } = {}) {
+  const p = Number(pct), u = Number(usd);
+  return pct != null && usd != null && Number.isFinite(p) && Number.isFinite(u) && p > 0 && u > 0 ? p / u : null;
+}
+
+/**
+ * Costo como % del límite de 5 h: "~2 %" (un valor, mínimo ~1 %) o "18 a 44 %" (rango). usdMin
+ * puede faltar (solo el máximo). Sin ratio o sin monto: null (quien llama deja el US$).
+ */
+export function costPctLabel(usdMin, usdMax, ratio) {
+  const hi = Number(usdMax), lo = usdMin == null ? hi : Number(usdMin);
+  if (usdMax == null || !Number.isFinite(hi) || !Number.isFinite(lo) || !(ratio > 0)) return null;
+  const a = Math.max(1, Math.round(lo * ratio)), b = Math.max(1, Math.round(hi * ratio));
+  return a === b ? `~${a} %` : `${a} a ${b} %`;
+}
+
+/**
+ * Ayuda debajo del cuadro del chat. tab: hay sugerencia de Tab activa. cold: el próximo mensaje
+ * retoma en frío. full: Retomar completo apretado. est: { lightUsd, fullMinUsd, fullMaxUsd } en US$.
+ * ratio: % del límite de 5 h por US$ (fiveHourRatio); sin él, el costo va en US$.
+ */
+export function composerHint({ draft = "", cold = false, full = false, tab = false, est = null, ratio = null } = {}) {
+  if (tab) return "Tab completa la respuesta sugerida; Escape la descarta.";
+  if (/^\s*(nota|plan):/i.test(draft)) return "Lo guardo sin usar Claude: no toca tus límites.";
+  if (cold && draft.trim() && est) {
+    if (full) {
+      const pct = costPctLabel(est.fullMinUsd, est.fullMaxUsd, ratio);
+      const amount = pct ? `${pct.replace(/^(\d+) a (\d+) %$/, "entre $1 y $2 %")} de las 5 horas` : `entre ${formatUsd(est.fullMinUsd)} y ${formatUsd(est.fullMaxUsd)}`;
+      return `Retoma la conversación completa: ${amount}.`;
+    }
+    const pct = costPctLabel(est.lightUsd, est.lightUsd, ratio);
+    return `Retoma con el resumen: ${pct ? `${pct} de las 5 horas` : `~${formatUsd(est.lightUsd)}`}.`;
+  }
+  return "Enter manda. Empezá con nota: o plan: para guardar sin gastar.";
 }
 
 /** Línea de costo del cierre: US$ como dato principal, despertares, uso de 5 h y tokens como detalle. */

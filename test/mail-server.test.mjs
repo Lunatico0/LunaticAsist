@@ -48,7 +48,7 @@ test("server: tarea de Planner a Te necesitan con el corte del 95 %; Sumar al pl
     assert.ok(q && q.items.length, "apareció la tarjeta");
     assert.equal(q.items.length, 1);
     const card = q.items[0];
-    assert.deepEqual([card.kind, card.from, card.title, card.options[0].label], ["planner", "Planner", "Armar la demo", "Sumar al plan"]);
+    assert.deepEqual([card.kind, card.from, card.title, card.options[0].label], ["planner", "Planner", "Armar la demo", "Sumar al plan de hoy"]);
     assert.equal(read("planner.json").items[0].queueId, card.id, "la tarea queda con su tarjeta: no se repite");
     assert.equal((read("state.json").lastRuns || {}).mail, undefined, "en el corte el sync de mail no arranca solo");
 

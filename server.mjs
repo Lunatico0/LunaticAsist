@@ -21,7 +21,7 @@ import { TranscriptScanner } from "./lib/transcripts.mjs";
 import { runSync, isSyncRunning, cancelAllSyncs } from "./lib/sync.mjs";
 import { sendChat, stopChat, chatBusy, chatBusyWith, newConversation, undoChatAction, appendAgentReply, setLiveRunner, roleLive, runSessionTurn, contextPrompt, prepareResume, liveSystemPrompt, applyAnyAction } from "./lib/chat.mjs";
 import { readMemory, writeMemory, resolveMemoryProject, wordCount, memoryFullError, MEMORY_MAX_WORDS, MEMORY_TEXT_MAX, appendMemory, memoryItems, removeMemoryLine } from "./lib/memory.mjs";
-import { SessionTurnQueue, sessionTurnDecision, conversationWarm, warmMinutesLeft, coldTurnEstimate, clip, resumeMode } from "./lib/sessionturn.mjs";
+import { SessionTurnQueue, sessionTurnDecision, conversationWarm, warmMinutesLeft, coldTurnEstimate, resumeEstimates, clip, resumeMode } from "./lib/sessionturn.mjs";
 import { validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey } from "./lib/agentinbox.mjs";
 import { projectFromSessionName } from "./lib/transcripts.mjs";
 import { applyAction, readPersonal, readNotes, syncPlanTimes, runSerialized, onSessionOpened } from "./lib/actions-io.mjs";
@@ -57,6 +57,7 @@ import { execFile } from "node:child_process";
 import { resolveClaudeBin, onRateLimitEvent, isTestServer } from "./lib/claude.mjs";
 import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageView, dailyUsageSnapshot, usageDayLog, dailyUsageView, dailyBudgetPct, savingState, backgroundSettings } from "./lib/usage.mjs";
 import { showToast } from "./lib/notify.mjs";
+import { fiveHourSince, costSince } from "./public/hoy.js";
 import { readFollowups, writeFollowups, dueFollowups, markOverdue, followupCard, closeFollowupsFor, FOLLOWUP_ABOUT_MAX } from "./lib/followups.mjs";
 import { readPlanner, writePlanner, pendingPlanner, markQueued, plannerCard } from "./lib/planner.mjs";
 import { makeRunner, createGitWatch, sessionChanges, createTtlCache, watchedRepos, ghAuthState, WATCH_EVERY_MIN } from "./lib/gitwatch.mjs";
@@ -555,13 +556,15 @@ async function savingOn(settings) {
 const savingChanged = (prev, decision) => !prev || Boolean(prev.on) !== Boolean(decision.on) || (prev.reasons || []).join() !== (decision.reasons || []).join();
 
 /** Costo de hoy de todas las conversaciones: { usd, inputTokens, outputTokens } (usd null si no hubo costo). */
-async function costTodayDetail(now) {
+async function costTodayDetail(now, usage = null) {
   const today = localDateKey(now);
   // Corre en cada /api/status: allConversations no relee ni parsea lo que no cambió.
   const convs = await allConversations();
   const messages = convs.flatMap((c) => (c.messages || []).filter((m) => m && m.ts && localDateKey(new Date(m.ts)) === today));
   const { inputTokens, outputTokens } = conversationCost({ messages });
-  return { usd: costToday(convs, now), inputTokens, outputTokens };
+  // usdFiveHour: lo gastado desde que arrancó la ventana de 5 h (con el % usado de la ventana arma el costo de la fría en % del límite).
+  const since = fiveHourSince(usage, now);
+  return { usd: costToday(convs, now), inputTokens, outputTokens, usdFiveHour: since === null ? null : costSince(convs, since) };
 }
 
 async function statusPayload() {
@@ -582,7 +585,9 @@ async function statusPayload() {
     // Lo que muestra la UI nueva: el vivo (lo mismo que /api/agents), despertares, costo y uso de hoy.
     live: { alive: live.alive, name: live.stats.name },
     wakes: { today: state.liveWakes && state.liveWakes.date === today ? state.liveWakes.count : 0, max: settings.autoWakeDailyMax },
-    costToday: await costTodayDetail(now),
+    costToday: await costTodayDetail(now, state.usage),
+    // Costo en US$ de retomar una conversación fría (resumen y completa): la ayuda del compositor lo pasa a % con el ratio de 5 h.
+    resumeEstimate: resumeEstimates(await allConversations()),
     usage: dailyUsageView(state.usageDaily, state.usage, dailyBudgetPct(settings), now),
     saving: savingNow(settings, state, now),
     dataDir: DATA_DIR,

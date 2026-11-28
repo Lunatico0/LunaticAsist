@@ -83,7 +83,7 @@ test("server: datos de la UI nueva (status, chat, uso, prep, novedades, snooze, 
     assert.deepEqual(Object.keys(st.live).sort(), ["alive", "name"]);
     assert.equal(st.live.alive, false);
     assert.deepEqual(st.wakes, { today: 2, max: 7 });
-    assert.deepEqual(st.costToday, { usd: 0.25, inputTokens: 1100, outputTokens: 50 });
+    assert.deepEqual(st.costToday, { usd: 0.25, inputTokens: 1100, outputTokens: 50, usdFiveHour: null });
     assert.deepEqual(st.usage, { usedTodayPct: 10, budgetPct: 20, over: false });
     assert.equal(path.resolve(st.dataDir), path.resolve(data));
 

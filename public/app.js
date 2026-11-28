@@ -575,12 +575,16 @@ function cardBody(c, em) {
     return `${quote}<div class="actions">${p("Mandarle un recordatorio", `data-q-remind="${id}"`, "send")}${btn("Traer su terminal", { variant: "glass", size: "sm", icon: "external", attrs: `data-q-focus="${id}"` })}${btn("Ignorar", { variant: "ghost", size: "sm", attrs: `data-q-discard="${id}"` })}</div>`;
   }
   if (c.kind === "cold") {
-    const est = H.formatUsd(c.estimateUsd);
+    // El costo va como % del límite de 5 h (lo usado de la ventana sobre lo gastado en ella); sin ese dato, en US$.
+    const ratio = H.fiveHourRatio({ pct: usageView(S.usage, new Date()).five_hour.pct, usd: S.status && S.status.costToday && S.status.costToday.usdFiveHour });
+    const pctLabel = H.costPctLabel(null, c.estimateUsd, ratio);
+    const est = pctLabel ? `${pctLabel} de tu límite de 5 h` : H.formatUsd(c.estimateUsd);
     return `${quote}${c.note ? `<p class="xs muted">${esc(c.note)}</p>` : ""}<div class="note note-warning"><span class="xs strong">La conversación está fría</span><span class="xs">Procesarla ahora arranca una sesión nueva con un resumen${est ? ` (unos ${esc(est)})` : ""}. Si esperás, la leo junto con tu próximo mensaje, sin costo extra.</span></div>
       <div class="actions">${p("Leerla con mi próximo mensaje", `data-q-later="${esc(it.id)}"`)}${btn("Procesar ahora", { variant: "glass", size: "sm", attrs: `data-q-process="${esc(it.id)}"` })}</div>`;
   }
   const opts = c.options.map((o, i) => (i === 0 ? p(o.label, `data-q-opt="${esc(it.id)}|0"`) : btn(o.label, { variant: "glass", size: "sm", attrs: `data-q-opt="${esc(it.id)}|${i}"` }))).join("");
-  return `${quote}<div class="actions">${opts || p("Visto", `data-q-later="${esc(it.id)}"`, "check")}${btn("Descartar", { variant: "ghost", size: "sm", attrs: `data-q-discard="${esc(it.id)}"` })}</div>`;
+  const afterBtn = c.kind === "planner" ? btn("Después", { variant: "glass", size: "sm", attrs: `data-q-later="${esc(it.id)}"` }) : "";
+  return `${quote}<div class="actions">${opts || p("Visto", `data-q-later="${esc(it.id)}"`, "check")}${afterBtn}${btn("Descartar", { variant: "ghost", size: "sm", attrs: `data-q-discard="${esc(it.id)}"` })}</div>`;
 }
 function cardHtml(c, open, em) {
   const meta = [c.where, c.at ? relTime(c.at) : ""].filter(Boolean).join(" · ");
@@ -801,6 +805,7 @@ function paintLeft(focusOpen = false) {
     const h = $('.qhead[aria-expanded="true"]', left) || $(".qhead", left) || $("#t-need", left);
     if (h) h.focus();
   } else if (fk) { const el = $(`[${fk.name}="${CSS.escape(fk.value)}"]`, left); if (el) el.focus(); }
+  paintChatChips();
 }
 /** Saca una tarjeta y abre la siguiente (o la anterior). */
 function dropCard(cardId, mutate) {
@@ -872,7 +877,7 @@ async function hoyClick(e) {
   if (later) {
     const ref = later.dataset.qLater;
     const o = H.laterOutcome((S.queue || []).find((x) => x.id === ref) || null);
-    // La fría queda abierta hasta tu próximo mensaje: solo se colapsa la tarjeta.
+    // La fría y la tarea de Planner con "Después" quedan abiertas: solo se colapsa la tarjeta.
     if (o.collapse) { S.hoy.open = null; paintLeft(); toast(o.text, o.tone); return; }
     later.disabled = true;
     try {
@@ -1648,7 +1653,58 @@ function jumpToLast() {
 
 // ---------- chat (columna central de Hoy) ----------
 const PROVIDERS = [{ value: "claude", label: "Claude Code" }, { value: "openai", label: "Alternativo" }];
-const QUICK_ASKS = ["¿Qué más tengo hoy?", "¿Qué me falta responder?", "Pasá lo pendiente a mañana"];
+// Pedidos rápidos fijos del chat. Seguimiento no manda nada: deja la frase empezada en el cuadro (el chat ya la entiende, followup.add).
+const CHAT_CHIPS = [
+  { id: "followup", label: "Seguimiento" },
+  { id: "propose", label: "Proponer horarios" },
+  { id: "focus", label: "Reservar foco" },
+];
+// Fuera de horario de trabajo los pedidos rápidos cambian: lo tuyo, no Teams ni reuniones.
+function chatChipList() {
+  if (workOn()) return CHAT_CHIPS;
+  return [{ id: "idea", label: "Anotar una idea" }, { id: "personal", label: "Evento personal" }, { id: "remind", label: `Recordame ${nextWd().label}` }];
+}
+/** Los botones de pedido rápido del chat, según el momento. */
+function chatChipsHtml() {
+  return chatChipList().map((c) => `<button type="button" class="chip-btn" data-chat-chip="${c.id}"${S.chat.streaming && c.id === "followup" ? " disabled" : ""}>${esc(c.label)}</button>`).join("");
+}
+/** Repinta solo los chips (cambió el momento) sin tocar el chat ni el borrador. */
+function paintChatChips() {
+  const el = $(".chat-chips");
+  if (!el) return;
+  const html = chatChipsHtml();
+  if (el.innerHTML !== html) el.innerHTML = html;
+}
+const FOLLOWUP_DRAFT = "Avisame si  no contesta en 2 h";
+/** Ayuda de debajo del cuadro: lo que cuesta mandar lo que hay escrito (ver H.composerHint). */
+function composerHintText(draft) {
+  const meta = convMeta();
+  const ratio = H.fiveHourRatio({ pct: usageView(S.usage, new Date()).five_hour.pct, usd: S.status && S.status.costToday && S.status.costToday.usdFiveHour });
+  return H.composerHint({
+    draft, tab: !S.chat.sugOff && !S.chat.streaming && currentSuggestions().length > 0,
+    cold: Boolean(meta && meta.resumeMode === "liviana") && !S.chat.streaming,
+    full: Boolean(S.chat.conv) && S.chat.fullResume === S.chat.conv.id,
+    est: (S.status && S.status.resumeEstimate) || null, ratio,
+  });
+}
+function paintHint() {
+  const el = $("#ta-hint"), ta = $("#ta");
+  if (el && ta) el.textContent = composerHintText(ta.value);
+}
+/** Chip de pedido rápido: Seguimiento escribe en el cuadro; los otros abren su diálogo. */
+function chatChipRun(id) {
+  if (id === "propose") return openProposeDialog();
+  if (id === "focus") return openFocusDialog();
+  if (id === "personal") return openPersonal({ date: T.localDateKey(), startMin: Math.min(23 * 60, Math.ceil((T.localMinutes() + 1) / 30) * 30) });
+  const ta = $("#ta");
+  if (!ta || ta.disabled) return;
+  const draft = id === "idea" ? "Anotá esta idea: " : id === "remind" ? `Recordame ${nextWd().label}: ` : FOLLOWUP_DRAFT;
+  ta.value = draft;
+  ta.dispatchEvent(new Event("input"));
+  ta.focus();
+  const at = id === "followup" ? FOLLOWUP_DRAFT.indexOf("  ") + 1 : draft.length;
+  ta.setSelectionRange(at, at);
+}
 /** ¿El chat está en pantalla? Vive en Hoy, en #chat-host. */
 const isChatShown = () => S.route === "hoy" && Boolean($("#chat-host"));
 /** Redibuja el chat midiendo antes el scroll, así el autoscroll sabe dónde estabas. */
@@ -1677,6 +1733,7 @@ function liveHtml() {
 function paintLive() {
   const el = $("#live");
   if (el) el.innerHTML = liveHtml();
+  paintHint();
 }
 let dragDepth = 0; // arrastre de imágenes sobre el chat
 async function renderChat(host) {
@@ -1700,7 +1757,7 @@ async function renderChat(host) {
   const prevTa = $("#ta", host), hadFocus = Boolean(prevTa && document.activeElement === prevTa);
   const caret = hadFocus ? [prevTa.selectionStart, prevTa.selectionEnd] : null;
   const sugs = currentSuggestions();
-  const chips = (sugs.length ? sugs.slice(0, 3) : QUICK_ASKS).map((x) => `<button type="button" class="chip-btn" data-suggest="${esc(x)}"${S.chat.streaming ? " disabled" : ""}>${esc(x)}</button>`).join("");
+  const chips = chatChipsHtml();
   const draft = drafts.get(conv.id);
   host.innerHTML = `<div class="conv-scrim" data-close-drawer hidden></div>
     <div class="conv-drawer lg-glass" data-level="3" id="conv-drawer" role="dialog" aria-modal="false" aria-labelledby="conv-drawer-ttl" hidden>
@@ -1724,7 +1781,7 @@ async function renderChat(host) {
         ${S.chat.streaming ? btn("Detener", { variant: "danger", icon: "stop", attrs: "data-stop" }) : `<button type="submit" class="lg-btn lg-btn-${H.emphasis(Boolean(draft.trim())).send}" data-icon-only="true" data-send aria-haspopup="menu" aria-expanded="false" aria-controls="send-menu" aria-label="Enviar" title="Enviar. Clic derecho, Shift+F10 o mantener apretado: Pensar más (Opus)">${icon("send")}</button>
         <div class="lg-glass send-menu" id="send-menu" role="menu" aria-label="Otras formas de enviar" hidden><button type="button" class="send-mi" role="menuitem" data-think aria-disabled="${thinkMoreDisabled(draft, S.chat.streaming)}" aria-label="Pensar más: manda este mensaje con Opus" title="Pensar más: manda este mensaje con Opus">${icon("sparkle", 16)}<span>Pensar más (Opus)</span></button></div>`}
       </form>
-      <p id="ta-hint" class="xs muted ta-hint">${sugs.length ? "Tab completa la respuesta sugerida; Escape la descarta." : "Enter manda, Shift+Enter baja de línea."}</p>
+      <p id="ta-hint" class="xs muted ta-hint">${esc(composerHintText(draft))}</p>
     </div>`;
   requestAnimationFrame(() => placeThumbs(host));
   bindSegmented(host, "provider", async (v) => {
@@ -1747,6 +1804,7 @@ async function renderChat(host) {
     const rest = S.chat.sugOff || S.chat.streaming ? "" : ghostFor(ta.value, currentSuggestions()[0]);
     $(".ghost-typed", host).textContent = rest ? ta.value : "";
     $(".ghost-rest", host).textContent = rest;
+    paintHint();
   };
   // Una sola acción primaria a la vista: con borrador, Enviar; si no, la de la tarjeta abierta.
   const syncEmphasis = () => {
@@ -2052,6 +2110,8 @@ async function chatClick(e) {
     } catch (err) { toast(err.message, "danger"); }
     return;
   }
+  const cc = e.target.closest("[data-chat-chip]");
+  if (cc) return chatChipRun(cc.dataset.chatChip);
   if (e.target.closest("[data-think]")) {
     const ta = $("#ta");
     if (ta && !thinkMoreDisabled(ta.value, S.chat.streaming)) submitComposer(ta, { think: true });
