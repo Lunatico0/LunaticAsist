@@ -139,6 +139,7 @@ test("sessionStateMeta: rótulo y tono por estado", () => {
   assert.deepEqual(H.sessionStateMeta("trabajando"), { label: "Trabajando", tone: "success" });
   assert.deepEqual(H.sessionStateMeta("en espera"), { label: "En espera", tone: "muted" });
   assert.deepEqual(H.sessionStateMeta("inactiva"), { label: "Inactiva", tone: "muted" });
+  assert.deepEqual(H.sessionStateMeta("cerrada"), { label: "Cerrada", tone: "muted" });
 });
 
 test("liveLine: estado del proceso vivo y de la conversación", () => {

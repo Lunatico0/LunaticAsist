@@ -142,3 +142,8 @@ test("focusTerminal: en el server de test no abre nada; en Windows corre PowerSh
   assert.equal(none.ok, false);
   assert.match(none.error, /No encontré/);
 });
+
+test("stuckCandidate: una sesión cerrada no se considera trabada", () => {
+  assert.equal(stuckCandidate(entry({ closedAt: isoAgo(5) }), NOW), false);
+  assert.equal(stuckCandidate(entry({ closedAt: null }), NOW), true);
+});

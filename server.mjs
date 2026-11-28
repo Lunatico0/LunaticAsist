@@ -26,7 +26,9 @@ import { validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey } 
 import { projectFromSessionName } from "./lib/transcripts.mjs";
 import { applyAction, readPersonal, readNotes, syncPlanTimes, runSerialized, onSessionOpened } from "./lib/actions-io.mjs";
 import { EMPTY_QUEUE, normalizeQueueItem, addQueueItem, resolveQueueItem, discardQueueItem, reopenQueueItem, repliesWithoutItem, openItems, isOpenOn, closeDay } from "./lib/queue.mjs";
+import os from "node:os";
 import { EMPTY_SESSIONS, applySessionEvent, listSessions } from "./lib/sessions.mjs";
+import { readLiveFiles, readProcStarts, liveSessions, livenessActions } from "./lib/liveness.mjs";
 import { prepRemindersDue, snoozePrep, setMeetingPrep, meetingPrepState } from "./lib/prep.mjs";
 import { applyPlan, applyInbox, validateAction } from "./lib/actions.mjs";
 import { findOverlaps, toCalendarEvents } from "./lib/personal.mjs";
@@ -852,7 +854,7 @@ function watchTick() {
     // Fuera del flujo de trabajo los vigías de git, GitHub y trabadas están en pausa.
     if (!workFlowOn(now, await getSettings(), await getState())) return;
     const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
-    const active = listSessions(index, queue, now).filter((s) => s.state !== "inactiva" && s.cwd);
+    const active = listSessions(index, queue, now).filter((s) => s.state !== "inactiva" && s.state !== "cerrada" && s.cwd);
     if (!active.length) return;
     await gitWatch.refresh(active);
     await ghTick(active, new Date());
@@ -1295,6 +1297,56 @@ function recordSessions(events) {
 onSessionOpened(({ name, dir, project, by }) => {
   recordSessions([{ type: "open", name, cwd: dir, project, openedBy: by === "user" ? "usuario" : "asistente", at: new Date().toISOString() }]).catch((e) => console.error("sesiones:", e));
 });
+/**
+ * Cierra una sesión del registro: evento "close" (by "usuario" con el botón, "auto" desde livenessTick) y
+ * descarta los ítems abiertos de la cola de esa sesión. Devuelve cuántos descartó.
+ */
+async function closeSession(name, { by = "usuario", now = new Date() } = {}) {
+  const key = sessionKey(name);
+  await recordSessions([{ type: "close", name, by, at: now.toISOString() }]);
+  let discarded = 0;
+  await updateQueue((q) => {
+    const ids = openItems(q, localDateKey(now)).filter((i) => sessionKey(i.from) === key).map((i) => i.id);
+    if (!ids.length) return null;
+    discarded = ids.length;
+    return ids.reduce((acc, id) => discardQueueItem(acc, id, now), q);
+  });
+  return discarded;
+}
+
+// Cierre automático (lib/liveness.mjs): cada 60 s mira qué sesiones de Claude Code siguen vivas. Ante la
+// duda (carpeta ausente, PowerShell caído) no cierra nada. Serializado como watchTick. En el server de
+// test no corre solo: POST /api/sessions/liveness-check lo dispara una vez, y los procStarts salen de
+// process.kill(pid, 0) (nunca PowerShell).
+const LIVENESS_MS = 60 * 1000;
+const claudeSessionsDir = () => process.env.CLAUDE_SESSIONS_DIR || path.join(os.homedir(), ".claude", "sessions");
+let livenessRunning = null;
+function livenessTick({ graceMs } = {}) {
+  if (livenessRunning) return livenessRunning;
+  livenessRunning = (async () => {
+    const result = { closed: [], reopened: [] };
+    const files = readLiveFiles(claudeSessionsDir());
+    if (!files) return result;
+    const procStarts = await readProcStarts(files.map((f) => f.pid), isTestServer() ? { platform: "linux" } : {});
+    if (!procStarts) return result;
+    const now = new Date();
+    const reg = (await readJson("sessions.json")) || EMPTY_SESSIONS;
+    const live = liveSessions(files, procStarts);
+    // Vistas vivas alguna vez (data/liveness-seen.json): solo esas se cierran solas. Las que solo llegan
+    // por agent-reply nunca entran acá y siguen con su estado de siempre.
+    const seenDoc = await readJson("liveness-seen.json");
+    const seen = new Set(Array.isArray(seenDoc && seenDoc.keys) ? seenDoc.keys : []);
+    const size = seen.size;
+    for (const k of live) seen.add(k);
+    if (seen.size !== size) await writeJsonAtomic("liveness-seen.json", { keys: [...seen] });
+    const acts = livenessActions(Object.values(reg.sessions || {}), live, now.getTime(), { seen, ...(graceMs == null ? {} : { graceMs }) });
+    for (const name of acts.close) { await closeSession(name, { by: "auto", now }); result.closed.push(name); }
+    if (acts.reopen.length) { await recordSessions(acts.reopen.map((name) => ({ type: "reopen", name, at: now.toISOString() }))); result.reopened.push(...acts.reopen); }
+    return result;
+  })().catch((e) => { console.error("liveness:", e.message || e); return { closed: [], reopened: [] }; }).finally(() => { livenessRunning = null; });
+  return livenessRunning;
+}
+
 /** Nombres de las sesiones del asistente en el timeline (las de sus conversaciones) y a qué conversación va cada una. */
 function assistantSessions(tl, convs) {
   const bySession = new Map(convs.map((c) => [c.claudeSessionId, c.id]));
@@ -2068,6 +2120,30 @@ const server = http.createServer(async (req, res) => {
       if (!r.ok) return json(res, 400, { error: r.error });
       return json(res, 200, { ok: true, summary: r.summary, session: r.session || null });
     }
+    // Solo server de test: corre el tick de liveness una vez. Body opcional { graceMs }.
+    if (m === "POST" && pathname === "/api/sessions/liveness-check" && isTestServer()) {
+      const b = await readBody(req);
+      return json(res, 200, await livenessTick({ graceMs: Number.isFinite(Number(b.graceMs)) && b.graceMs != null ? Number(b.graceMs) : undefined }));
+    }
+    // Cerrar o reabrir a mano. Cerrar descarta los ítems abiertos de esa sesión (por el camino serializado de
+    // la cola); reabrir no devuelve nada: lo que llegue después vuelve a aparecer solo.
+    const scm = /^\/api\/sessions\/([^/]+)\/(close|reopen)$/.exec(pathname);
+    if (scm && m === "POST") {
+      const name = decodeParam(scm[1]).trim();
+      const closing = scm[2] === "close";
+      if (!name || name.length > 100) return json(res, 400, { error: "Nombre de sesión inválido." });
+      const key = sessionKey(name);
+      const reg = (await readJson("sessions.json")) || EMPTY_SESSIONS;
+      const entry = reg.sessions && reg.sessions[key];
+      if (!entry) return json(res, 404, { error: `No encontré la sesión ${name}.` });
+      const now = new Date();
+      let discarded = 0;
+      if (closing) discarded = await closeSession(entry.name, { by: "usuario", now });
+      else await recordSessions([{ type: "reopen", name: entry.name, at: now.toISOString() }]);
+      const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
+      const session = listSessions(index, queue, new Date()).find((s) => sessionKey(s.name) === key) || null;
+      return json(res, 200, closing ? { ok: true, session, discarded } : { ok: true, session });
+    }
     // "Pedile a <sesión>": no le escribe a la sesión; deja el pedido en la conversación activa, como un mensaje del chat.
     const sam = /^\/api\/sessions\/([^/]+)\/ask$/.exec(pathname);
     if (sam && m === "POST") {
@@ -2419,6 +2495,8 @@ server.listen(PORT, HOST, () => {
   if (AUTO) { setTimeout(watchTick, 1500); setInterval(watchTick, WATCH_MS); }
   // Vista a artifact (6.2): publica solo lo sucio, quieto 2 minutos, en modo auto.
   if (AUTO) setInterval(artifactTick, ARTIFACT_TICK_MS);
+  // Cierre automático de sesiones muertas: abre procesos (PowerShell), así que con el mismo criterio que los otros.
+  if (AUTO && !NO_DESKTOP) { setTimeout(livenessTick, 3000); setInterval(livenessTick, LIVENESS_MS); }
 });
 
 process.on("SIGINT", () => shutdown("sigint"));

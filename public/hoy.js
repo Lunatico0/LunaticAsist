@@ -235,6 +235,7 @@ export function processOutcome(status, body = {}) {
 }
 
 const STATES = {
+  cerrada: { label: "Cerrada", tone: "muted" },
   "te necesita": { label: "Te necesita", tone: "warning" },
   "respondió": { label: "Respondió", tone: "info" },
   trabajando: { label: "Trabajando", tone: "success" },

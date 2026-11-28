@@ -9,7 +9,7 @@ const t = (hhmm) => `2026-11-25T${hhmm}:00.000Z`;
 test("applySessionEvent: open, out e in arman la entrada; no muta el índice", () => {
   let idx = applySessionEvent(EMPTY_SESSIONS, { type: "open", name: "acme-api", project: "Acme", cwd: "C:\\work\\acme", openedBy: "asistente", at: t("10:00") });
   assert.deepEqual(idx.sessions["acme-api"], {
-    name: "acme-api", project: "Acme", cwd: "C:\\work\\acme", openedBy: "asistente", lastInAt: null, lastOutAt: t("10:00"), lastSummary: null,
+    name: "acme-api", project: "Acme", cwd: "C:\\work\\acme", openedBy: "asistente", lastInAt: null, lastOutAt: t("10:00"), lastSummary: null, closedAt: null, closedBy: null,
   });
   assert.deepEqual(EMPTY_SESSIONS, { version: 1, sessions: {} });
   idx = applySessionEvent(idx, { type: "in", name: "acme-api", at: t("10:20"), summary: "Arranqué con la migración" });
@@ -56,7 +56,7 @@ test("sessionState: te necesita, respondió, trabajando, inactiva y en espera, e
   const now = new Date(t("15:00"));
   const day = (d, hhmm) => `2026-11-${d}T${hhmm}:00.000Z`;
   const entry = (lastInAt, lastOutAt) => ({ name: "acme-api", project: "Acme", cwd: null, openedBy: null, lastInAt, lastOutAt, lastSummary: null });
-  assert.deepEqual(SESSION_STATES, ["te necesita", "respondió", "trabajando", "inactiva", "en espera"]);
+  assert.deepEqual(SESSION_STATES, ["cerrada", "te necesita", "respondió", "trabajando", "inactiva", "en espera"]);
   // te necesita: ítem abierto de la sesión en la cola, gana sobre todo.
   assert.equal(sessionState(entry(t("14:30"), t("14:00")), queueOf(qi("Acme-API")), now), "te necesita");
   assert.equal(sessionState(entry(t("14:00"), t("14:30")), queueOf(qi("acme-api")), now), "te necesita", "gana sobre trabajando");
@@ -109,4 +109,69 @@ test("validateSessions valida el documento entero", () => {
   assert.equal(validateSessions({ version: 1, sessions: { otra: idx.sessions["acme-api"] } }).ok, false, "la clave es el nombre en minúsculas");
   assert.equal(validateSessions({ version: 1, sessions: [] }).ok, false);
   assert.equal(validateSessions(null).ok, false);
+});
+
+test("applySessionEvent: close cierra, reopen reabre, y actividad posterior la reabre sola", () => {
+  let idx = applySessionEvent(EMPTY_SESSIONS, { type: "in", name: "acme-api", at: t("10:00") });
+  assert.equal(idx.sessions["acme-api"].closedAt, null);
+  idx = applySessionEvent(idx, { type: "close", name: "acme-api", at: t("11:00") });
+  assert.equal(idx.sessions["acme-api"].closedAt, t("11:00"));
+  idx = applySessionEvent(idx, { type: "reopen", name: "acme-api", at: t("11:30") });
+  assert.equal(idx.sessions["acme-api"].closedAt, null);
+  // Actividad POSTERIOR al cierre la reabre; una más vieja (transcript reimportado) no.
+  for (const type of ["in", "out"]) {
+    let c = applySessionEvent(idx, { type: "close", name: "acme-api", at: t("12:00") });
+    c = applySessionEvent(c, { type, name: "acme-api", at: t("11:45") });
+    assert.equal(c.sessions["acme-api"].closedAt, t("12:00"), `${type} más viejo no la toca`);
+    c = applySessionEvent(c, { type, name: "acme-api", at: t("12:05") });
+    assert.equal(c.sessions["acme-api"].closedAt, null, `${type} posterior la reabre`);
+  }
+  let o = applySessionEvent(idx, { type: "close", name: "acme-api", at: t("12:00") });
+  o = applySessionEvent(o, { type: "open", name: "acme-api", at: t("12:10"), openedBy: "usuario" });
+  assert.equal(o.sessions["acme-api"].closedAt, null, "open posterior la reabre");
+});
+
+test("sessionState: cerrada gana sobre te necesita y trabajando", () => {
+  const now = new Date(t("15:00"));
+  assert.equal(SESSION_STATES[0], "cerrada");
+  const base = { name: "acme-api", project: null, cwd: null, openedBy: null, lastInAt: t("14:00"), lastOutAt: t("14:30"), lastSummary: null };
+  assert.equal(sessionState(base, queueOf(), now), "trabajando");
+  assert.equal(sessionState({ ...base, closedAt: t("14:40") }, queueOf(), now), "cerrada", "gana sobre trabajando");
+  assert.equal(sessionState({ ...base, closedAt: t("14:40") }, queueOf(qi("acme-api")), now), "cerrada", "gana sobre te necesita");
+  assert.equal(sessionState({ ...base, closedAt: null }, queueOf(qi("acme-api")), now), "te necesita");
+});
+
+test("validateSessions: closedAt es null, ISO UTC o ausente", () => {
+  const idx = applySessionEvent(EMPTY_SESSIONS, { type: "in", name: "acme-api", at: t("14:00") });
+  const e = idx.sessions["acme-api"];
+  const ok = (closedAt) => validateSessions({ version: 1, sessions: { "acme-api": closedAt === undefined ? (({ closedAt: _, ...r }) => r)(e) : { ...e, closedAt } } }).ok;
+  assert.equal(ok(undefined), true, "entradas viejas sin el campo");
+  assert.equal(ok(null), true);
+  assert.equal(ok(t("15:00")), true);
+  assert.equal(ok("ayer"), false);
+  assert.equal(ok(5), false);
+});
+
+test("closedBy: close guarda quién cerró (usuario por defecto), reopen y actividad posterior lo limpian", () => {
+  const c = applySessionEvent(EMPTY_SESSIONS, { type: "in", name: "acme-api", at: t("11:00") });
+  assert.equal(c.sessions["acme-api"].closedBy, null);
+  const u = applySessionEvent(c, { type: "close", name: "acme-api", at: t("12:00") });
+  assert.equal(u.sessions["acme-api"].closedBy, "usuario");
+  const a = applySessionEvent(c, { type: "close", name: "acme-api", at: t("12:00"), by: "auto" });
+  assert.equal(a.sessions["acme-api"].closedBy, "auto");
+  assert.equal(applySessionEvent(a, { type: "reopen", name: "acme-api", at: t("12:05") }).sessions["acme-api"].closedBy, null);
+  const r = applySessionEvent(a, { type: "in", name: "acme-api", at: t("12:10") });
+  assert.equal(r.sessions["acme-api"].closedAt, null);
+  assert.equal(r.sessions["acme-api"].closedBy, null, "la actividad posterior también lo limpia");
+  assert.throws(() => applySessionEvent(c, { type: "close", name: "acme-api", at: t("12:00"), by: "otro" }), /by inválido/);
+});
+
+test("validateSessions: closedBy es null, usuario, auto o ausente", () => {
+  const e = applySessionEvent(EMPTY_SESSIONS, { type: "in", name: "acme-api", at: t("14:00") }).sessions["acme-api"];
+  const ok = (closedBy) => validateSessions({ version: 1, sessions: { "acme-api": closedBy === undefined ? (({ closedBy: _, ...r }) => r)(e) : { ...e, closedBy } } }).ok;
+  assert.equal(ok(undefined), true);
+  assert.equal(ok(null), true);
+  assert.equal(ok("usuario"), true);
+  assert.equal(ok("auto"), true);
+  assert.equal(ok("otro"), false);
 });

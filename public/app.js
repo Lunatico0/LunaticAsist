@@ -2046,6 +2046,22 @@ function sesGitHtml(name) {
   const gh = ghStatusHtml();
   return bar || gh ? `<div class="ses-git">${bar}${gh}</div>` : "";
 }
+/** "Cerrar sesión" o "Reabrir" según el estado en el registro; sin entrada en el registro, nada. */
+function sesCloseBtn(name) {
+  const s = (S.sessions || []).find((x) => H.sessionKey(x.name) === H.sessionKey(name));
+  if (!s) return "";
+  const closed = s.state === "cerrada";
+  return btn(closed ? "Reabrir" : "Cerrar sesión", { variant: "ghost", size: "sm", icon: closed ? "refresh" : "check", attrs: `data-ses-close="${esc(s.name)}" data-closed="${closed}"` });
+}
+async function sesToggleClosed(name, wasClosed) {
+  try {
+    const r = await api("POST", `/api/sessions/${encodeURIComponent(name)}/${wasClosed ? "reopen" : "close"}`);
+    toast(wasClosed ? `${name} reabierta` : r.discarded ? `${name} cerrada, ${r.discarded} ${r.discarded === 1 ? "ítem descartado" : "ítems descartados"}` : `${name} cerrada`, "success");
+    await Promise.all([loadSessions(), loadQueue()]);
+    renderTopbar();
+    paintSes(true);
+  } catch (err) { toast(err.message, "danger"); }
+}
 function paintSesThread(full) {
   const host = $("#ses-thread");
   if (!host) return;
@@ -2318,6 +2334,8 @@ function sesClick(e) {
   const pr = e.target.closest("[data-ses-proj]");
   if (pr) { S.ses.project = pr.dataset.sesProj; paintSesList(); return; }
   if (e.target.closest("[data-ses-ask]")) return sesAsk();
+  const cl = e.target.closest("[data-ses-close]");
+  if (cl) return sesToggleClosed(cl.dataset.sesClose, cl.dataset.closed === "true");
   const rc = e.target.closest("[data-ses-recipe]");
   if (rc) return openRecipeDialog(rc.dataset.sesRecipe);
   const mm = e.target.closest("[data-ses-memory]");
