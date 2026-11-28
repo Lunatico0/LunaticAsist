@@ -62,6 +62,7 @@ import { resolveView, resolveLocalArtifact, resolveAbsolute, contentTypeOf, cspF
 import { createArtifactSync, artifactHash, artifactRequestText, ARTIFACTS_FILE, ARTIFACT_TICK_MS } from "./lib/artifacts.mjs";
 import { LocalArtifactIndex, claudeProjectsRoot, lastUrlSegment, localArtifactLink, localArtifactCandidates, LOCAL_VIEW_PREFIX, LOCAL_WATCH_PREFIX } from "./lib/localartifacts.mjs";
 import { createRecipeStore, recipeCommand, buildRecipeMessage, recipeChatText, findRecipe, fillRecipe, recipeForPalette, recipesFor, holeDefaults, RECIPES_FILE } from "./lib/recipes.mjs";
+import { syncReplySkill } from "./lib/replyskill.mjs";
 
 const PROFILE = getProfile();
 const APP_NAME = PROFILE.app.name;
@@ -2395,3 +2396,7 @@ server.listen(PORT, HOST, () => {
 });
 
 process.on("SIGINT", () => shutdown("sigint"));
+
+// Skill asistente-reply (el "Cómo contestarme" largo): se escribe en ~/.claude/skills al arrancar,
+// solo si cambió. Un server de test no la toca: pisaría la del usuario con el perfil de prueba.
+if (!isTestServer()) syncReplySkill({ log: (m) => console.log(`  ${m}`) });

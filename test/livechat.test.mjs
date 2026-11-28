@@ -9,9 +9,10 @@ const CONV = "272ba47d-1111-4111-8111-111111111111";
 
 test("replyInstruction con proceso vivo: primero SendMessage a su nombre, el inbox como respaldo", () => {
   const t = replyInstruction("abc", assistantName("abc12345"));
-  assert.match(t, /SendMessage a asistente-abc1\./);
-  assert.match(t, /si (SendMessage )?falla|no está alcanzable/i);
+  assert.match(t, /primero SendMessage a asistente-abc1, si falla el HTTP/i);
+  assert.match(t, /skill asistente-reply/);
   assert.match(t, /http:\/\/127\.0\.0\.1:4521\/api\/agent-reply/);
+  assert.match(t, /^inReplyTo: abc$/m);
   assert.match(t, /"inReplyTo": ?"abc"/);
   assert.doesNotMatch(t, /NO me contestes por SendMessage/);
   assert.doesNotMatch(t, /[\u2013\u2014]/);

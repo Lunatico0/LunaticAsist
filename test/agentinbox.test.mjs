@@ -3,39 +3,28 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { REPLY_ENDPOINT, replyInstruction, validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey, REPLY_KINDS, LOCAL_OPTION_TYPES, UI_OPTION_TYPES, OPTIONS_MAX, TITLE_MAX, DETAIL_MAX, FILES_MAX } from "../lib/agentinbox.mjs";
 
-test("la instrucción para la sesión destino: endpoint, campos, y NO SendMessage", () => {
+test("replyInstruction: pie corto que manda a la skill asistente-reply, con inReplyTo y un respaldo HTTP mínimo", () => {
   assert.equal(REPLY_ENDPOINT, "http://127.0.0.1:4521/api/agent-reply");
   const t = replyInstruction("4afa1abb-8ff1-4d76-ad21-7d0d76187995");
-  assert.match(t, /http:\/\/127\.0\.0\.1:4521\/api\/agent-reply/);
-  assert.match(t, /NO (me )?contestes por SendMessage/i);
-  assert.match(t, /"from"/);
-  assert.match(t, /"project"/);
-  assert.match(t, /"inReplyTo": ?"4afa1abb-8ff1-4d76-ad21-7d0d76187995"/);
-  assert.match(t, /"text"/);
-  assert.match(t, /curl/);
-  assert.match(t, /Invoke-RestMethod/);
+  assert.match(t, /Cómo contestarme: usá la skill asistente-reply\./);
+  assert.match(t, /^inReplyTo: 4afa1abb-8ff1-4d76-ad21-7d0d76187995$/m);
+  assert.match(t, /NO (me )?contestes por SendMessage/i, "sin proceso vivo, nada de SendMessage");
+  // Respaldo por si la skill no carga: endpoint y el JSON mínimo, en una sola línea.
+  const backup = t.split("\n").filter((l) => l.includes(REPLY_ENDPOINT));
+  assert.equal(backup.length, 1, "una sola línea con el endpoint");
+  const json = JSON.parse(backup[0].slice(backup[0].indexOf("{")));
+  assert.deepEqual(Object.keys(json), ["from", "project", "inReplyTo", "text"]);
+  assert.equal(json.inReplyTo, "4afa1abb-8ff1-4d76-ad21-7d0d76187995");
+  // El texto largo vive en la skill, no en cada mensaje.
+  for (const gone of ["Invoke-RestMethod", "curl", "\"options\"", "\"files\"", "Ejemplo con opciones"]) assert.ok(!t.includes(gone), gone);
+  assert.ok(t.trim().split("\n").length <= 5, "pie corto");
   assert.doesNotMatch(t, /[\u2013\u2014]/);
 });
 
-test("la instrucci\u00f3n documenta los campos de la cola (kind, title, detail, options) con un ejemplo v\u00e1lido", () => {
-  const t = replyInstruction("4afa1abb-8ff1-4d76-ad21-7d0d76187995");
-  for (const f of ["kind", "title", "detail", "options", "label", "action"]) assert.match(t, new RegExp(`"${f}"`), f);
-  for (const k of REPLY_KINDS) assert.ok(t.includes(k), `kind ${k}`);
-  assert.doesNotMatch(t, /"cold"/, "cold no lo mandan las sesiones");
-  for (const a of [...LOCAL_OPTION_TYPES, ...UI_OPTION_TYPES]) assert.ok(t.includes(a), `acci\u00f3n ${a}`);
-  assert.ok(t.includes(`hasta ${OPTIONS_MAX}`), "el tope de opciones");
-  assert.ok(t.includes(String(TITLE_MAX)) && t.includes(String(DETAIL_MAX)), "los topes de title y detail");
-  assert.match(t, /https/);
-  assert.match(t, /msteams:/);
-  // El ejemplo de la instrucci\u00f3n pasa la validaci\u00f3n real del agent-reply.
-  const line = t.split("\n").find((l) => l.startsWith("Ejemplo con opciones: "));
-  assert.ok(line, "hay un ejemplo con opciones");
-  const ex = JSON.parse(line.slice("Ejemplo con opciones: ".length));
-  const v = validateReply(ex);
-  assert.equal(v.ok, true, v.errors.join(" "));
-  assert.ok(v.reply.kind && v.reply.title && v.reply.options.length >= 2);
-  assert.equal(ex.inReplyTo, "4afa1abb-8ff1-4d76-ad21-7d0d76187995");
-  assert.doesNotMatch(t, /[\u2013\u2014]/);
+test("replyInstruction: con '{CONV}' (el prompt del asistente) deja el marcador para reemplazar", () => {
+  const t = replyInstruction("{CONV}", "asistente-ab12");
+  assert.match(t, /^inReplyTo: \{CONV\}$/m);
+  assert.match(t, /"inReplyTo": ?"\{CONV\}"/);
 });
 
 test("validateReply: from y text obligatorios, tamaños acotados", () => {
@@ -198,13 +187,6 @@ test("validateReply: files opcional, rutas absolutas de Windows, sin UNC ni cont
   assert.match(err(Array.from({ length: FILES_MAX + 1 }, (_, i) => `C:\\ws\\f${i}.png`)), new RegExp(`a lo sumo ${FILES_MAX}`));
 });
 
-test("la instrucción documenta files para Vista", () => {
-  const t = replyInstruction("c1");
-  assert.match(t, /"files"/);
-  assert.match(t, /Vista/);
-  assert.doesNotMatch(t, /[\u2013\u2014]/);
-});
-
 test("validateReply: artifact opcional (6.2) con path absoluto, url https, status y detail", () => {
   const base = { from: "demo-web", text: "Publicado" };
   assert.equal("artifact" in validateReply(base).reply, false, "sin artifact, reply no cambia");
@@ -224,9 +206,3 @@ test("validateReply: artifact opcional (6.2) con path absoluto, url https, statu
   assert.match(err({ path: "C:\\a.html", status: "error", detail: "x".repeat(DETAIL_MAX + 1) }), /artifact\.detail/);
 });
 
-test("la instrucción pide sumar a files el archivo enlazado a un artifact cuando lo cambia", () => {
-  const t = replyInstruction("c1");
-  assert.match(t, /artifact/);
-  assert.match(t, /enlazado/);
-  assert.doesNotMatch(t, /[\u2013\u2014]/);
-});

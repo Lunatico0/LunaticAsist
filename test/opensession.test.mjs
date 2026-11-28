@@ -88,7 +88,7 @@ test("finalPrompt suma el bloque de respuesta al asistente si hay conversación"
   const p = finalPrompt("  Entrá a mi mail y fijate mis postulaciones  ", "c0nv-123");
   assert.ok(p.startsWith("Entrá a mi mail y fijate mis postulaciones"));
   assert.ok(p.endsWith(replyInstruction("c0nv-123", assistantName("c0nv-123"))));
-  assert.match(p, /SendMessage a asistente-c0nv\./, "el nombre de ESA conversación");
+  assert.match(p, /SendMessage a asistente-c0nv,/, "el nombre de ESA conversación");
   assert.equal(finalPrompt("Hacé X", null), "Hacé X");
 });
 
