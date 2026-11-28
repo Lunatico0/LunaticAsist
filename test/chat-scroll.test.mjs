@@ -13,8 +13,12 @@ const src = readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
 function load() {
   const start = src.indexOf("function chatScrollPlan(");
   assert.ok(start >= 0, "public/app.js tiene chatScrollPlan");
-  const end = src.indexOf("\n}\n", start);
-  return new Function(`${src.slice(start, end + 2)}; return chatScrollPlan;`)();
+  // El checkout en Windows trae public/app.js con CRLF (core.autocrlf): el cierre puede ser \n}\n o \r\n}\r\n.
+  const close = /\r?\n}\r?\n/g;
+  close.lastIndex = start;
+  const m = close.exec(src);
+  assert.ok(m, "chatScrollPlan tiene su llave de cierre");
+  return new Function(`${src.slice(start, m.index + m[0].length)}; return chatScrollPlan;`)();
 }
 
 test("chatScrollPlan: al fondo si estabas cerca, si se fuerza, si no había chat o si cambió la conversación", () => {
