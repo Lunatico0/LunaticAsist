@@ -757,3 +757,33 @@ body[data-fit] .content { flex: 1; min-height: 0; max-width: none; padding: 0; o
   .caret { animation: none; }
   .qcard, .msg, .tmsg, .pop, .conv-drawer, .day-drawer, .conv-scrim, .day-scrim { animation: none; }
 }
+/* Sesiones: pestañas (A4) */
+.ses-tabs { flex: none; display: flex; gap: var(--space-1); padding: 6px 12px 0; border-bottom: 1px solid var(--glass-edge); overflow-x: auto; scrollbar-width: none; }
+.ses-tabs + .ses-git { padding-top: var(--space-2); }
+.ses-tab { flex: none; height: 38px; padding: 0 var(--space-3); border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; background: none; color: var(--ink-muted); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: color var(--dur-quick) linear, border-color var(--dur-quick) linear; }
+.ses-tab:hover { color: var(--ink); }
+.ses-tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--brand-ink); }
+.ses-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; border-radius: 6px; }
+.ses-panel { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.ses-panel-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: var(--space-4); scrollbar-width: thin; scrollbar-color: var(--control-edge) transparent; }
+.ses-sec { display: flex; flex-direction: column; gap: 8px; }
+.ses-sec h3, .ses-recipes .eyebrow { margin: 0; }
+.ses-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.ses-row { display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 4px 0; border-bottom: 1px solid var(--glass-edge); }
+.ses-row:last-child { border-bottom: 0; }
+.ses-row-text { min-width: 0; overflow-wrap: anywhere; }
+.ses-add { color: var(--success); }
+.ses-del { color: var(--danger); }
+.ses-mem-intro { margin: 0; }
+.ses-mem-count { margin: 8px 0 0; }
+.ses-mem-del { flex: none; width: 32px; height: 32px; display: grid; place-items: center; border: 0; border-radius: var(--radius-sm); background: none; color: var(--ink-muted); cursor: pointer; }
+.ses-mem-del:hover { color: var(--danger); background: var(--glass-2); }
+.ses-mem-del:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ses-mem-add { flex: none; border-top: 1px solid var(--glass-edge); }
+.ses-recipes { display: flex; align-items: center; gap: var(--space-2); padding: 10px 12px 0; min-width: 0; }
+.ses-recipes[hidden] { display: none; }
+.ses-recipes .eyebrow { flex: none; }
+@media (max-width: 640px) {
+  .ses-panel-scroll { padding: 12px; }
+}
+

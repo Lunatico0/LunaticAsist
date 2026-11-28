@@ -90,7 +90,7 @@ test("server: GET y PUT de /api/memory/:proyecto, con nombre saneado y tope", { 
   await withServer(4630, async ({ base, data }) => {
     const get = async (p) => (await fetch(`${base}/api/memory/${encodeURIComponent(p)}`)).json();
     const put = (p, text) => fetch(`${base}/api/memory/${encodeURIComponent(p)}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) });
-    assert.deepEqual(await get("demo-web"), { project: "demo-web", text: "", words: 0, max: 1500 });
+    assert.deepEqual(await get("demo-web"), { project: "demo-web", text: "", items: [], words: 0, max: 1500 });
     assert.equal((await put("demo-web", "- Gina aprueba los deploys\n")).status, 200);
     const got = await get("Demo-Web");
     assert.equal(got.text, "- Gina aprueba los deploys\n");

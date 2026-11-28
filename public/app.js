@@ -38,7 +38,7 @@ const S = {
   ag: { project: "all", q: "", showAll: new Set() },
   // Sesiones: hilo elegido (nombre de la sesión), filtros, pedidos mandados con "Pedir" por sesión
   // ({ at, text }), borradores por sesión y el popover "Abrir".
-  ses: { sel: null, project: "all", q: "", pending: {}, drafts: {}, asking: null, open: false, openProject: "", openText: "", tab: "mensajes" },
+  ses: { sel: null, project: "all", q: "", pending: {}, drafts: {}, asking: null, open: false, openProject: "", openText: "", tab: "conversacion", changes: { name: null }, mem: { project: null }, recipes: {} },
   // Vista (6.1): lista de hoy (dataFor: la sesión con la que se pidió, null = todas), archivo elegido
   // (ruta), tamaño del visor, código o diseño, y el pedido de cambio.
   vista: { data: null, dataFor: undefined, session: null, sel: null, size: "escritorio", code: false, asking: false, draft: "", err: null, es: null, art: { links: [], autoHeld: null, error: null }, publishing: false,
@@ -2062,6 +2062,174 @@ async function sesToggleClosed(name, wasClosed) {
     paintSes(true);
   } catch (err) { toast(err.message, "danger"); }
 }
+// A4, Sesiones en pestañas: Conversación, Cambios, Memoria del proyecto y Vista (la de 6.1, que se queda como cuarta).
+const SES_TABS = [
+  { value: "conversacion", label: "Conversación" },
+  { value: "cambios", label: "Cambios" },
+  { value: "memoria", label: "Memoria del proyecto" },
+  { value: "vista", label: "Vista" },
+];
+/** La pestaña a mostrar: solo las conocidas; el valor viejo "mensajes" o cualquier otro cae en Conversación. */
+function sesTabValue(v) {
+  return SES_TABS.some((t) => t.value === v) ? v : "conversacion";
+}
+/** A qué pestaña va una tecla desde la actual (flechas con vuelta, Inicio, Fin); null si no mueve. */
+function sesTabMove(cur, key) {
+  const n = SES_TABS.length, i = Math.max(0, SES_TABS.findIndex((t) => t.value === cur));
+  if (key === "Home") return SES_TABS[0].value;
+  if (key === "End") return SES_TABS[n - 1].value;
+  const d = key === "ArrowRight" ? 1 : key === "ArrowLeft" ? -1 : 0;
+  return d ? SES_TABS[(i + d + n) % n].value : null;
+}
+/** Qué hace un chip de receta: sin huecos la manda; con huecos abre el diálogo con esa receta elegida. */
+function recipeChipAction(r) {
+  return r.holes && r.holes.length ? { kind: "dialog", id: r.id } : { kind: "send", id: r.id };
+}
+function sesTabsHtml(cur) {
+  const on = sesTabValue(S.ses.tab), project = cur.projects[0];
+  const tabs = SES_TABS.map((t) => {
+    const label = t.value === "memoria" && project ? `Memoria de ${project}` : t.label;
+    return `<button type="button" class="ses-tab" role="tab" id="sestab-${t.value}" data-sestab="${t.value}" aria-selected="${t.value === on}" aria-controls="sespanel" tabindex="${t.value === on ? 0 : -1}">${esc(label)}</button>`;
+  }).join("");
+  return `<div class="ses-tabs" role="tablist" aria-label="Qué ver de esta sesión">${tabs}</div>`;
+}
+function sesSelectTab(v, focus) {
+  v = sesTabValue(v);
+  if (v !== sesTabValue(S.ses.tab)) {
+    S.ses.tab = v;
+    if (v !== "vista") vistaWatchStop();
+    S.ses.changes = { name: null };
+    S.ses.mem = { project: null };
+    paintSesThread(true);
+  }
+  if (focus) { const t = $(`#sestab-${v}`); if (t) t.focus(); }
+}
+const clockOf = (iso) => { const d = new Date(iso); return Number.isNaN(d.getTime()) ? "" : d.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", hour12: false }); };
+// Cambios: commits de hoy, archivos tocados y CI de la rama de la sesión. Lo arma el server con git y gh, sin Claude.
+const CI_TONE = { success: "success", failure: "danger", running: "info", other: "neutral" };
+const CI_LABEL = { success: "Pasó", failure: "Falló", running: "Corriendo", other: "Sin resultado" };
+const CI_EMPTY = {
+  "sin-remote": "Esta carpeta no tiene un remoto de GitHub.",
+  "sin-gh": "No encontré gh (GitHub CLI) en esta PC.",
+  "sin-auth": "gh no tiene sesión iniciada. Corré gh auth login.",
+  error: "No pude leer el CI ahora.",
+};
+function sesChangesBody(st) {
+  if (st.loading || (!st.data && !st.err)) return skeleton(4);
+  if (st.err) return empty("info", "No pude leer los cambios", esc(st.err));
+  const d = st.data;
+  if (!d.repo) return empty("info", d.noFolder ? "Esta sesión no tiene carpeta" : "No hay cambios para mostrar", d.noFolder ? "Sin carpeta no hay de dónde leer git." : d.error ? "No pude leer git en esta carpeta." : "Esta carpeta no es un repositorio de git.");
+  const commits = d.commits.length
+    ? `<ul class="ses-rows">${d.commits.map((c) => `<li class="ses-row"><span class="mono xs">${esc(c.hash)}</span><span class="grow ses-row-text">${esc(c.subject)}</span><span class="xs muted">${esc(clockOf(c.at))}</span></li>`).join("")}</ul>`
+    : `<p class="sm muted">Sin commits hoy.</p>`;
+  const files = d.files.length
+    ? `<ul class="ses-rows">${d.files.map((f) => `<li class="ses-row"><span class="mono xs grow ses-row-text">${esc(f.path)}</span><span class="mono xs ses-add">+${f.add}</span><span class="mono xs ses-del">−${f.del}</span></li>`).join("")}</ul>`
+    : `<p class="sm muted">La carpeta no cambió hoy.</p>`;
+  const ci = d.ci || {};
+  const runs = ci.status === "ok"
+    ? (ci.runs.length
+      ? `<ul class="ses-rows">${ci.runs.map((r) => `<li class="ses-row"><span class="xs muted">${esc(clockOf(r.at))}</span><span class="grow ses-row-text">${esc(r.title || r.workflow)}</span>${chip(CI_TONE[r.result] || "neutral", CI_LABEL[r.result] || CI_LABEL.other)}</li>`).join("")}</ul>`
+      : `<p class="sm muted">Sin corridas de CI en esta rama.</p>`)
+    : `<p class="sm muted">${esc(CI_EMPTY[ci.status] || CI_EMPTY.error)}</p>`;
+  return `<section class="ses-sec"><h3 class="eyebrow">Commits de hoy</h3>${commits}</section><section class="ses-sec"><h3 class="eyebrow">Archivos tocados</h3>${files}</section><section class="ses-sec"><h3 class="eyebrow">CI</h3>${runs}</section>`;
+}
+function sesChangesPanel() {
+  return `<div class="ses-panel ses-changes" role="tabpanel" id="sespanel" aria-labelledby="sestab-cambios" data-tab="cambios"><div class="ses-panel-scroll" id="ses-chg-body">${sesChangesBody(S.ses.changes)}</div></div>`;
+}
+async function sesLoadChanges(name) {
+  if (S.ses.changes.name === name) return;
+  S.ses.changes = { name, data: null, err: null, loading: true };
+  const body = () => { const el = $("#ses-chg-body"); if (el && S.ses.changes.name === name) el.innerHTML = sesChangesBody(S.ses.changes); };
+  body();
+  try {
+    const data = await api("GET", `/api/sessions/${encodeURIComponent(name)}/changes`);
+    if (S.ses.changes.name === name) S.ses.changes = { name, data, err: null, loading: false };
+  } catch (err) {
+    if (S.ses.changes.name === name) S.ses.changes = { name, data: null, err: err.message, loading: false };
+  }
+  body();
+}
+// Memoria del proyecto: la lista de recuerdos de data/memory/<proyecto>.md, con agregar y borrar de a uno.
+function sesMemBody(st) {
+  if (st.err) return `<p class="sm muted">${esc(st.err)}</p>`;
+  if (st.loading || !st.items) return skeleton(3);
+  const n = st.items.length;
+  const list = n
+    ? `<ul class="ses-rows ses-mem-list">${st.items.map((it, i) => `<li class="ses-row"><span class="grow ses-row-text">${esc(it.text)}</span><button type="button" class="ses-mem-del" data-mem-del="${i}" aria-label="Borrar este recuerdo" title="Borrar este recuerdo">${icon("trash", 16)}</button></li>`).join("")}</ul>`
+    : `<p class="sm muted">Todavía no hay recuerdos.</p>`;
+  const max = (st.max || 1500).toLocaleString("es-AR");
+  return `${list}<p class="xs muted ses-mem-count" aria-live="polite">${n} ${n === 1 ? "recuerdo" : "recuerdos"} · tope de ${max} palabras por proyecto</p>`;
+}
+function sesMemoryPanel(project) {
+  if (!project) return `<div class="ses-panel" role="tabpanel" id="sespanel" aria-labelledby="sestab-memoria" data-tab="memoria">${empty("info", "Esta sesión no tiene proyecto", "La memoria es por proyecto: sin uno no hay dónde guardarla.")}</div>`;
+  return `<div class="ses-panel ses-memory" role="tabpanel" id="sespanel" aria-labelledby="sestab-memoria" data-tab="memoria"><div class="ses-panel-scroll">
+    <p class="sm muted ses-mem-intro">Lo que el asistente y las sesiones saben de ${esc(project)} sin recargar conversaciones viejas. Lo sumás vos o el asistente; todo se puede editar.</p>
+    <div id="ses-mem-body">${sesMemBody(S.ses.mem)}</div></div>
+    <div class="composer ses-composer ses-mem-add"><div class="ta-wrap"><label for="ses-mem-in" class="sr-only">Nuevo recuerdo de ${esc(project)}</label><input id="ses-mem-in" type="text" autocomplete="off" maxlength="500" placeholder="Por ejemplo: el deploy es los martes"></div>${btn("Agregar", { variant: "primary", icon: "check", attrs: "data-mem-add" })}</div></div>`;
+}
+function sesMemApply(project, r) {
+  S.ses.mem = { project, items: r.items || [], words: r.words, max: r.max, loading: false, err: null };
+  const el = $("#ses-mem-body");
+  if (el) el.innerHTML = sesMemBody(S.ses.mem);
+}
+async function sesLoadMemory(project, quiet = false) {
+  if (!quiet && S.ses.mem.project === project) return;
+  if (!quiet) { S.ses.mem = { project, items: null, loading: true, err: null }; const el = $("#ses-mem-body"); if (el) el.innerHTML = sesMemBody(S.ses.mem); }
+  try {
+    const r = await api("GET", `/api/memory/${encodeURIComponent(project)}`);
+    if (S.ses.mem.project === project || quiet) sesMemApply(project, r);
+  } catch (err) {
+    if (S.ses.mem.project === project) { S.ses.mem = { project, items: null, loading: false, err: err.message }; const el = $("#ses-mem-body"); if (el) el.innerHTML = sesMemBody(S.ses.mem); }
+  }
+}
+async function sesMemAdd() {
+  const inp = $("#ses-mem-in"), project = S.ses.mem.project;
+  if (!inp || !project) return;
+  const text = inp.value.trim();
+  if (!text) { inp.focus(); return; }
+  try {
+    const r = await api("POST", `/api/memory/${encodeURIComponent(project)}/items`, { text });
+    sesMemApply(project, r);
+    inp.value = "";
+    toast(`Guardado en la memoria de ${project}`, "success");
+  } catch (err) { toast(err.message, "danger"); }
+  inp.focus();
+}
+async function sesMemDel(i) {
+  const project = S.ses.mem.project, it = S.ses.mem.items && S.ses.mem.items[i];
+  if (!project || !it) return;
+  try {
+    const r = await api("POST", `/api/memory/${encodeURIComponent(project)}/items/delete`, { line: it.line });
+    sesMemApply(project, r);
+    toast("Recuerdo borrado", "success");
+  } catch (err) { toast(err.message, "danger"); sesLoadMemory(project, true); }
+  const inp = $("#ses-mem-in");
+  if (inp) inp.focus();
+}
+// Recetas como chips arriba del campo: un clic la manda (sin huecos) o abre el diálogo (con huecos).
+function sesRecipeChips(name, asking) {
+  const list = S.ses.recipes[name];
+  if (!list || !list.length) return "";
+  return list.map((r) => `<button type="button" class="chip-btn" data-ses-chip="${esc(r.id)}"${asking ? " disabled" : ""}>${esc(r.name)}</button>`).join("");
+}
+async function sesLoadRecipes(name) {
+  if (S.ses.recipes[name]) return;
+  S.ses.recipes[name] = [];
+  try {
+    const data = await api("GET", `/api/recipes?session=${encodeURIComponent(name)}`);
+    S.ses.recipes[name] = data.recipes || [];
+  } catch { delete S.ses.recipes[name]; return; }
+  const el = $("#ses-recipe-chips");
+  if (el && el.dataset.name === name) { el.innerHTML = sesRecipeChips(name, S.ses.asking === name); el.parentElement.hidden = !S.ses.recipes[name].length; }
+}
+function sesRecipeChip(id) {
+  const name = (($("#ses-ask") || {}).dataset || {}).name;
+  const r = name && (S.ses.recipes[name] || []).find((x) => x.id === id);
+  if (!r || S.ses.asking) return;
+  const a = recipeChipAction(r);
+  if (a.kind === "dialog") return openRecipeDialog(name, a.id);
+  return sesSend(name, `/api/sessions/${encodeURIComponent(name)}/recipe`, { id: r.id, values: {} }, `Receta: ${r.name}`);
+}
 function paintSesThread(full) {
   const host = $("#ses-thread");
   if (!host) return;
@@ -2086,34 +2254,71 @@ function paintSesThread(full) {
   const wait = cur.waiting ? `<li class="row xs muted smsg-wait"><span class="lg-spinner" aria-hidden="true"></span>${esc(cur.name)} todavía no contestó. Cuando lo haga, te aparece en Hoy.</li>` : "";
   const none = cur.msgs.length ? "" : `<li class="xs muted smsg-wait">Todavía no hay mensajes con ${esc(cur.name)}.</li>`;
   const last = cur.msgs[cur.msgs.length - 1];
-  const tabs = segmented("sestab", [{ value: "mensajes", label: "Mensajes" }, { value: "vista", label: "Vista" }], S.ses.tab, "Qué ver de esta sesión", "sm");
-  const head = `<div class="chead ses-chead"><div class="grow col ses-title"><h2 id="t-thread" class="handle">${esc(cur.name)}</h2><span class="xs muted">${cur.count} ${cur.count === 1 ? "mensaje" : "mensajes"}${last ? ` · el último ${esc(last.pending ? "recién" : relTime(last.ts))}` : ""}</span></div>${cur.projects.map((p) => chip("brand", p)).join("")}${tabs}</div>${sesGitHtml(cur.name)}${sesLiveHtml()}`;
+  const tab = sesTabValue(S.ses.tab);
+  if (host.dataset.tab !== tab) full = true;
+  const head = `<div class="chead ses-chead"><div class="grow col ses-title"><h2 id="t-thread" class="handle">${esc(cur.name)}</h2><span class="xs muted">${cur.count} ${cur.count === 1 ? "mensaje" : "mensajes"}${last ? ` · el último ${esc(last.pending ? "recién" : relTime(last.ts))}` : ""}</span></div>${cur.projects.map((p) => chip("brand", p)).join("")}${sesCloseBtn(cur.name)}</div>${sesTabsHtml(cur)}${sesGitHtml(cur.name)}${sesLiveHtml()}`;
   const bindTabs = () => {
-    bindSegmented(host, "sestab", (v) => { S.ses.tab = v; if (v !== "vista") vistaWatchStop(); paintSesThread(true); });
-    requestAnimationFrame(() => placeThumbs(host));
+    const tl = $(".ses-tabs", host);
+    if (!tl) return;
+    tl.addEventListener("click", (e) => { const b = e.target.closest("[data-sestab]"); if (b) sesSelectTab(b.dataset.sestab, false); });
+    tl.addEventListener("keydown", (e) => {
+      const v = sesTabMove(sesTabValue(S.ses.tab), e.key);
+      if (!v) return;
+      e.preventDefault();
+      sesSelectTab(v, true);
+    });
   };
+  // El foco no se pierde si el head se repinta por un refresco de fondo estando en una pestaña.
+  const af = document.activeElement && String(document.activeElement.id || "").startsWith("sestab-") ? document.activeElement.id : "";
+  const restoreFocus = () => { if (af) { const t = document.getElementById(af); if (t) t.focus(); } };
   // Pestaña Vista (6.1): lo que hizo hoy esta sesión, en el mismo visor que la pantalla Vista.
-  if (S.ses.tab === "vista") {
+  if (tab === "vista") {
     if (full || !$("#vista-root", host)) {
-      host.innerHTML = `<div id="ses-head">${head}</div><div class="vista-body" id="vista-root" data-mode="session"></div>`;
+      host.innerHTML = `<div id="ses-head">${head}</div><div class="vista-body" id="vista-root" data-mode="session" role="tabpanel" aria-labelledby="sestab-vista"></div>`;
       mountVista($("#vista-root", host), cur.name);
     } else $("#ses-head", host).innerHTML = head;
     host.dataset.name = cur.name;
+    host.dataset.tab = tab;
     bindTabs();
+    restoreFocus();
+    return;
+  }
+  if (tab === "cambios" || tab === "memoria") {
+    const project = cur.projects[0] || "";
+    if (full || !$("#sespanel", host)) host.innerHTML = `<div id="ses-head">${head}</div>${tab === "cambios" ? sesChangesPanel() : sesMemoryPanel(project)}`;
+    else $("#ses-head", host).innerHTML = head;
+    host.dataset.name = cur.name;
+    host.dataset.tab = tab;
+    bindTabs();
+    restoreFocus();
+    if (tab === "cambios") sesLoadChanges(cur.name);
+    else if (project) {
+      const inp = $("#ses-mem-in", host);
+      if (inp && !inp.dataset.bound) {
+        inp.dataset.bound = "1";
+        inp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); sesMemAdd(); } });
+      }
+      sesLoadMemory(project, S.ses.mem.project === project && !full);
+    }
     return;
   }
   if (full || !list) {
     const asking = S.ses.asking === cur.name;
-    host.innerHTML = `<div id="ses-head">${head}</div><ol class="msgs ses-msgs" id="ses-msgs" aria-label="Mensajes con ${esc(cur.name)}">${msgs}${wait}${none}</ol>
-      <div class="ses-foot"><div class="composer ses-composer"><div class="ta-wrap"><label for="ses-ask" class="sr-only">Pedirle algo a esta sesión</label><input id="ses-ask" data-name="${esc(cur.name)}" type="text" autocomplete="off" placeholder="Pedile algo a ${esc(cur.name)} (lo manda el asistente)" value="${esc(S.ses.drafts[cur.name] || "")}"${asking ? " disabled" : ""}></div>
+    const chips = sesRecipeChips(cur.name, asking), project = cur.projects[0];
+    host.innerHTML = `<div id="ses-head">${head}</div><div class="ses-panel" role="tabpanel" id="sespanel" aria-labelledby="sestab-conversacion" data-tab="conversacion"><ol class="msgs ses-msgs" id="ses-msgs" aria-label="Mensajes con ${esc(cur.name)}">${msgs}${wait}${none}</ol>
+      <div class="ses-foot"><div class="ses-recipes"${chips ? "" : " hidden"}><span class="eyebrow" id="ses-rec-l">Recetas</span><div class="ses-chips" id="ses-recipe-chips" role="group" aria-labelledby="ses-rec-l" data-name="${esc(cur.name)}">${chips}</div></div>
+      <div class="composer ses-composer"><div class="ta-wrap"><label for="ses-ask" class="sr-only">Pedirle algo a esta sesión</label><input id="ses-ask" data-name="${esc(cur.name)}" type="text" autocomplete="off" placeholder="Pedile algo a ${esc(cur.name)} (lo manda el asistente)" value="${esc(S.ses.drafts[cur.name] || "")}"${asking ? " disabled" : ""}></div>
       ${btn("Receta", { variant: "glass", icon: "list", attrs: `data-ses-recipe="${esc(cur.name)}"${asking ? " disabled" : ""}` })}${cur.projects.length ? btn("Memoria", { variant: "glass", icon: "info", attrs: `data-ses-memory="${esc(cur.projects[0])}"` }) : ""}${btn(asking ? "Pidiendo" : "Pedir", { variant: "primary", icon: "send", busy: asking, attrs: `data-ses-ask${asking ? " disabled" : ""}` })}</div>
-      <p class="xs muted ses-note">Se lee de los transcripts de Claude Code y del buzón del asistente. Mandar un pedido no gasta del asistente; procesar la respuesta, sí.</p></div>`;
+      <p class="xs muted ses-note">${project ? `Cada receta suma la memoria de ${esc(project)} y le pide que te conteste a vos. ` : ""}Se lee de los transcripts de Claude Code y del buzón del asistente. Mandar un pedido no gasta del asistente; procesar la respuesta, sí.</p></div></div>`;
     host.dataset.name = cur.name;
+    host.dataset.tab = tab;
   } else {
     $("#ses-head", host).innerHTML = head;
     list.innerHTML = msgs + wait + none;
   }
   bindTabs();
+  restoreFocus();
+  sesLoadRecipes(cur.name);
   const ol = $("#ses-msgs", host);
   if (keep && !keep.near) ol.scrollTop = keep.top; else ol.scrollTop = ol.scrollHeight;
 }
@@ -2272,62 +2477,6 @@ async function openRecipeDialog(name, recipeId = null) {
   const first = $("[data-hole]", d.el) || $("[data-rec]", d.el);
   if (first) first.focus();
 }
-// 5.1, Memoria: data/memory/<proyecto>.md, una línea por decisión, persona clave, convención o
-// cosa que no hay que repetir. La suma el asistente (memory.add) o "acordate de que en <proyecto> ...";
-// acá se ve y se edita entera. Mismo tope que el server: pasado, no se guarda.
-const MEMORY_WORDS = (t) => String(t || "").split(/\s+/).filter((w) => /[\p{L}\p{N}]/u.test(w)).length;
-/** Los proyectos de las sesiones (sin "Otros"), con el pedido primero. */
-function sesMemoryProjects(first) {
-  const all = sesThreads().flatMap((t) => t.projects || []).filter((p) => p && p !== "Otros");
-  return [...new Set([first, ...all.sort()])];
-}
-async function openMemoryDialog(start, projects = [start]) {
-  let cur = start, max = 1500, loaded = false;
-  const d = openDialog({
-    title: "Memoria del proyecto", icon: "info", wide: true,
-    description: "Decisiones, gente clave, convenciones y qué no repetir, una línea por cosa. El asistente la usa al retomar una conversación de este proyecto y en las recetas.",
-    body: `${projects.length > 1 ? `<div class="lg-field"><span class="lg-field-label" id="mem-pl">Proyecto</span><div class="ses-chips wrap" role="group" aria-labelledby="mem-pl">${projects.map((p) => `<button type="button" class="chip-btn" data-mem-proj="${esc(p)}" aria-pressed="${p === cur}">${esc(p)}</button>`).join("")}</div></div>` : ""}
-      <div class="lg-field"><label class="lg-field-label" for="mem-ta" id="mem-l">${esc(cur)}</label><textarea id="mem-ta" class="lg-input lg-textarea mem-ta" rows="12" disabled aria-describedby="mem-count"></textarea><span id="mem-count" class="xs muted mem-count" aria-live="polite">Cargando...</span></div>`,
-    actions: `${btn("Cancelar", { variant: "ghost", attrs: "data-close" })}${btn("Guardar", { variant: "primary", icon: "check", attrs: "data-save disabled" })}`,
-  });
-  const ta = $("#mem-ta", d.el), count = $("#mem-count", d.el), save = $("[data-save]", d.el);
-  const paintCount = () => {
-    const n = MEMORY_WORDS(ta.value), over = n > max;
-    count.textContent = over ? `${n} de ${max} palabras: recortala para poder guardar.` : `${n} de ${max} palabras.`;
-    count.dataset.over = String(over);
-    save.disabled = !loaded || over;
-  };
-  const load = async (p) => {
-    loaded = false; ta.disabled = true; save.disabled = true; count.textContent = "Cargando...";
-    try {
-      const r = await api("GET", `/api/memory/${encodeURIComponent(p)}`);
-      if (p !== cur) return;
-      max = r.max || max; ta.value = r.text || ""; loaded = true; ta.disabled = false;
-      ta.placeholder = `Por ejemplo: - Los PR de ${p} van contra develop`;
-      paintCount(); ta.focus();
-    } catch (err) { count.textContent = err.message; }
-  };
-  ta.addEventListener("input", paintCount);
-  $("[data-close]", d.el).addEventListener("click", d.close);
-  d.el.addEventListener("click", (e) => {
-    const b = e.target.closest("[data-mem-proj]");
-    if (!b || b.dataset.memProj === cur) return;
-    cur = b.dataset.memProj;
-    $$("[data-mem-proj]", d.el).forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
-    $("#mem-l", d.el).textContent = cur;
-    load(cur);
-  });
-  save.addEventListener("click", async () => {
-    if (save.disabled) return;
-    save.disabled = true;
-    try {
-      await api("PUT", `/api/memory/${encodeURIComponent(cur)}`, { text: ta.value });
-      toast(`Memoria de ${cur} guardada`, "success");
-      d.close();
-    } catch (err) { toast(err.message, "danger"); paintCount(); }
-  });
-  load(cur);
-}
 function sesClick(e) {
   const sel = e.target.closest("[data-ses-sel]");
   if (sel) { S.ses.sel = sel.dataset.sesSel; paintSes(true); return; }
@@ -2339,7 +2488,12 @@ function sesClick(e) {
   const rc = e.target.closest("[data-ses-recipe]");
   if (rc) return openRecipeDialog(rc.dataset.sesRecipe);
   const mm = e.target.closest("[data-ses-memory]");
-  if (mm) return openMemoryDialog(mm.dataset.sesMemory, sesMemoryProjects(mm.dataset.sesMemory));
+  if (mm) return sesSelectTab("memoria", false);
+  const chp = e.target.closest("[data-ses-chip]");
+  if (chp) return sesRecipeChip(chp.dataset.sesChip);
+  const md = e.target.closest("[data-mem-del]");
+  if (md) return sesMemDel(Number(md.dataset.memDel));
+  if (e.target.closest("[data-mem-add]")) return sesMemAdd();
   if (e.target.closest("[data-ses-open]")) return toggleOpenPop(!S.ses.open);
   if (e.target.closest("[data-op-cancel]")) return toggleOpenPop(false);
   const op = e.target.closest("[data-op-proj]");

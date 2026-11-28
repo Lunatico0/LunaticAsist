@@ -20,7 +20,7 @@ import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs"
 import { TranscriptScanner } from "./lib/transcripts.mjs";
 import { runSync, isSyncRunning, cancelAllSyncs } from "./lib/sync.mjs";
 import { sendChat, stopChat, chatBusy, chatBusyWith, newConversation, undoChatAction, appendAgentReply, setLiveRunner, roleLive, runSessionTurn, contextPrompt, prepareResume, liveSystemPrompt, applyAnyAction } from "./lib/chat.mjs";
-import { readMemory, writeMemory, resolveMemoryProject, wordCount, memoryFullError, MEMORY_MAX_WORDS } from "./lib/memory.mjs";
+import { readMemory, writeMemory, resolveMemoryProject, wordCount, memoryFullError, MEMORY_MAX_WORDS, MEMORY_TEXT_MAX, appendMemory, memoryItems, removeMemoryLine } from "./lib/memory.mjs";
 import { SessionTurnQueue, sessionTurnDecision, conversationWarm, warmMinutesLeft, coldTurnEstimate, clip, resumeMode } from "./lib/sessionturn.mjs";
 import { validateReply, isDuplicateReply, importRepliesFromTimeline, replyKey } from "./lib/agentinbox.mjs";
 import { projectFromSessionName } from "./lib/transcripts.mjs";
@@ -56,7 +56,7 @@ import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageVie
 import { showToast } from "./lib/notify.mjs";
 import { readFollowups, writeFollowups, dueFollowups, markOverdue, followupCard, closeFollowupsFor, FOLLOWUP_ABOUT_MAX } from "./lib/followups.mjs";
 import { readPlanner, writePlanner, pendingPlanner, markQueued, plannerCard } from "./lib/planner.mjs";
-import { makeRunner, createGitWatch } from "./lib/gitwatch.mjs";
+import { makeRunner, createGitWatch, sessionChanges, createTtlCache } from "./lib/gitwatch.mjs";
 import { ghFetch, ghChanges, nextGhDoc, ghForSession, readGh, writeGh } from "./lib/ghwatch.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 import { stuckCandidate, stuckCheck, stuckCard, needsStuckCard, folderActivityMs, focusTerminal, remindStuck } from "./lib/stuck.mjs";
@@ -845,6 +845,7 @@ async function plannerTick(now) {
 const WATCH_MS = isTestServer() && Number(process.env.ASISTENTE_WATCH_MS) > 0 ? Number(process.env.ASISTENTE_WATCH_MS) : 5 * 60 * 1000;
 const cmdRunner = makeRunner({ execFile, fakeGh: isTestServer() ? process.env.ASISTENTE_FAKE_GH || null : null });
 const gitWatch = createGitWatch({ run: cmdRunner });
+const changesCache = createTtlCache(20000);
 let watchRunning = null;
 const sessionKey = (name) => String(name || "").replace(/\s+/g, " ").trim().toLowerCase();
 function watchTick() {
@@ -1745,7 +1746,40 @@ const server = http.createServer(async (req, res) => {
         broadcast({ type: "data-changed" });
       }
       const text = await readMemory(project);
-      return json(res, 200, { project, text, words: wordCount(text), max: MEMORY_MAX_WORDS });
+      return json(res, 200, { project, text, items: memoryItems(text), words: wordCount(text), max: MEMORY_MAX_WORDS });
+    }
+    // A4: la pestaña Memoria del proyecto agrega y borra de a un ítem, en la cadena serializada: no pisa lo que sume el chat.
+    const mim = /^\/api\/memory\/([^/]+)\/items(\/delete)?$/.exec(pathname);
+    if (mim && m === "POST") {
+      const project = resolveMemoryProject(decodeParam(mim[1]));
+      if (!project) return json(res, 400, { error: "Nombre de proyecto inválido." });
+      const body = await readBody(req);
+      let text;
+      try {
+        if (mim[2]) {
+          if (typeof body.line !== "string" || !body.line.trim()) return json(res, 400, { error: "Falta line." });
+          const r = await runSerialized(async () => {
+            const out = removeMemoryLine(await readMemory(project), body.line);
+            if (out.removed) await writeMemory(project, out.text);
+            return out;
+          });
+          if (!r.removed) return json(res, 404, { error: "Ese recuerdo ya no está." });
+          text = r.text;
+        } else {
+          const item = typeof body.text === "string" ? body.text.replace(/\s+/g, " ").trim() : "";
+          if (!item) return json(res, 400, { error: "Escribí qué guardar." });
+          if (item.length > MEMORY_TEXT_MAX) return json(res, 400, { error: `Es muy largo: máximo ${MEMORY_TEXT_MAX} caracteres.` });
+          text = await runSerialized(async () => {
+            const next = appendMemory(await readMemory(project), item, project);
+            await writeMemory(project, next);
+            return next;
+          });
+        }
+      } catch (e) {
+        return json(res, e && e.status === 400 ? 400 : 500, { error: String((e && e.message) || e).replace(/: editala.*$/, ": borrá alguno antes de sumar.") });
+      }
+      broadcast({ type: "data-changed" });
+      return json(res, 200, { project, text, items: memoryItems(text), words: wordCount(text), max: MEMORY_MAX_WORDS });
     }
 
     // ----- calendario e inbox -----
@@ -2143,6 +2177,16 @@ const server = http.createServer(async (req, res) => {
       const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
       const session = listSessions(index, queue, new Date()).find((s) => sessionKey(s.name) === key) || null;
       return json(res, 200, closing ? { ok: true, session, discarded } : { ok: true, session });
+    }
+    // A4, pestaña Cambios: commits de hoy, archivos del día y CI de la rama de la sesión. git y gh locales, cache corta, sin Claude.
+    const scg = /^\/api\/sessions\/([^/]+)\/changes$/.exec(pathname);
+    if (scg && m === "GET") {
+      const name = decodeParam(scg[1]).trim();
+      if (!name || name.length > 100) return json(res, 400, { error: "Nombre de sesión inválido." });
+      const entry = ((await readJson("sessions.json")) || EMPTY_SESSIONS).sessions[sessionKey(name)];
+      if (!entry) return json(res, 404, { error: `No encontré la sesión ${name}.` });
+      if (!entry.cwd) return json(res, 200, { repo: false, error: null, noFolder: true });
+      return json(res, 200, await changesCache.get(entry.cwd.toLowerCase(), () => sessionChanges(entry.cwd, { run: cmdRunner })));
     }
     // "Pedile a <sesión>": no le escribe a la sesión; deja el pedido en la conversación activa, como un mensaje del chat.
     const sam = /^\/api\/sessions\/([^/]+)\/ask$/.exec(pathname);
