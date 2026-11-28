@@ -2910,6 +2910,8 @@ const AJ_SECS = [
   { id: "chat", label: "Chat", icon: "chat" },
   { id: "uso", label: "Uso y costo", icon: "clock" },
   { id: "avisos", label: "Avisos", icon: "alert" },
+  { id: "github", label: "GitHub", icon: "agents" },
+  { id: "atajos", label: "Atajos", icon: "sliders" },
   { id: "sync", label: "Sincronización", icon: "refresh" },
   { id: "apariencia", label: "Apariencia", icon: "moon" },
   { id: "acerca", label: "Acerca de", icon: "info" },
@@ -2937,6 +2939,22 @@ const ajField = (id, label, control, help = "", cls = "") => `<div class="field$
 const ajNumber = (id, value, suffix, attrs = "", placeholder = "") => `<div class="row">${ajInput(id, value, { type: "number", mono: true, num: true, placeholder, attrs: `inputmode="numeric" ${attrs}` })}${suffix ? `<span class="sm muted">${suffix}</span>` : ""}</div>`;
 const ajHead = (title, help = "") => `<div><h1 class="sec-h" id="sec-h" tabindex="-1">${title}</h1>${help ? `<p class="help">${help}</p>` : ""}</div>`;
 const segField = (label, seg, help = "") => `<div class="field"><span class="lbl-t">${label}</span><div>${seg}</div>${help ? `<p class="help">${help}</p>` : ""}</div>`;
+
+// Ajustes > GitHub (solo lectura): GET /api/github/status trae los repos que se vigilan, cada cuánto y el estado de gh.
+// El server nunca manda la salida de gh, solo { state, user }.
+let ajGh = { st: "load", data: null, error: "" };
+/** Estado de gh en palabras simples y su tono. */
+function ghStateText(gh) {
+  if (gh && gh.state === "ok") return { tone: "success", text: gh.user ? `Conectado como ${gh.user}` : "Conectado" };
+  if (gh && gh.state === "no-auth") return { tone: "warning", text: "No conectado: corré gh auth login" };
+  if (gh && gh.state === "missing") return { tone: "warning", text: "gh no está instalado" };
+  return { tone: "danger", text: "No pude mirar gh" };
+}
+async function loadGithub() {
+  try { ajGh = { st: "ok", data: await api("GET", "/api/github/status"), error: "" }; } catch (e) { ajGh = { st: "error", data: null, error: e.message }; }
+  const form = $("#aj-scroll .aj-form");
+  if (form && ajSec === "github") form.innerHTML = AJ_BODY.github();
+}
 
 const AJ_BODY = {
   asistente(s) {
@@ -3020,7 +3038,7 @@ const AJ_BODY = {
       ${ajField("briefMax", "Tope diario de briefs con Teams", ajNumber("briefMax", s.briefDailyMax ?? 6, "por día", 'min="0" max="50" step="1"'), "Con la preparación de cada reunión te armo un brief: quiénes van, lo último que hablaron en Teams, cómo vienen las sesiones y el plan. Leer Teams es una llamada corta por reunión; pasado el tope (o en el corte del 95 %) el brief sale solo con lo local. 0 nunca lee Teams.")}
       ${segField("Burbuja para avisos de Teams", segmented("teamsBubble", [{ value: "importantes", label: "Solo importantes" }, { value: "ninguno", label: "Ninguno" }], s.teamsBubble || "importantes", "Burbuja para avisos de Teams"), "Lo que no es importante queda plegado en Novedades: sin burbuja, sin punto en el ícono y sin gastar Claude.")}`;
   },
-  sync() {
+  sync(s) {
     const st = S.status || {};
     const jobRow = (k, label, when) => {
       const j = (st.jobs && st.jobs[k]) || {}, r = j.lastResult;
@@ -3035,7 +3053,29 @@ const AJ_BODY = {
         ${jobRow("inbox", "Menciones en Teams", "Una vez por día, desde las 08:00.")}
         ${jobRow("mail", "Mails de Outlook", "A la mañana y cada 2 horas hasta el cierre (cada 4 en modo ahorro).")}
         <div class="sync"><div><p class="strong">Vigía de notificaciones</p><p class="help">${watch}</p></div>${w.available ? chip("success", "Activo", { live: true }) : chip("neutral", "Apagado")}</div>
+      </div>
+      <hr class="divider">
+      ${ajSwitch("plannerTasks", s.plannerTasks !== false, "Tareas de Planner", "Los mails que manda Planner cuando te asignan una tarea o cambia una tuya se vuelven tarjetas en Te necesitan, con fecha y link. Viajan en el sync de mail: no gastan más. Apagado no armo tarjetas; las tareas quedan guardadas y aparecen si lo prendés de nuevo. Necesita las notificaciones por mail de Planner prendidas.")}`;
+  },
+  github() {
+    const g = ajGh;
+    const head = ajHead("GitHub", "Lo que miro con gh y git en tu PC. No gasta Claude y no se puede cambiar desde acá.");
+    if (g.st === "load") return `${head}<div aria-busy="true">${skeleton(3)}</div>`;
+    if (g.st === "error") return `${head}<p class="help" role="alert">No pude traer el estado de GitHub: ${esc(g.error)}</p>`;
+    const d = g.data || {}, gh = ghStateText(d.gh), repos = d.repos || [];
+    return `${head}
+      <div class="aj-card"><div class="row between"><span class="row strong"><span class="dot" data-tone="${gh.tone}"></span>${esc(gh.text)}</span></div>
+        <p class="help">Cada ${esc(d.everyMin)} minutos mientras haya sesiones activas.</p></div>
+      <div class="field"><span class="lbl-t">Repos que se vigilan</span>
+        ${repos.length ? repos.map((r) => `<div class="sync"><div><p class="strong">${esc(r.project)}</p><p class="help mono">${esc(r.slug)}${r.branches && r.branches.length ? " · " + esc(r.branches.join(", ")) : ""}</p></div></div>`).join("") : '<p class="help">Ninguna sesión activa tiene repo de GitHub.</p>'}
       </div>`;
+  },
+  atajos() {
+    const row = (title, help, keys) => `<div class="sync"><div><p class="strong">${title}</p><p class="help">${help}</p></div><span class="col xs mono" style="gap:var(--space-1);text-align:right">${keys}</span></div>`;
+    return `${ajHead("Atajos", "Para manejar Lunatic sin mouse y sin abrir la ventana. Por ahora no se pueden cambiar.")}
+      ${row("Paleta y búsqueda", "Ir a una pantalla, usar una receta, buscar o pedir algo.", '<span class="kbd">Ctrl + K</span>')}
+      ${row("Abrir la burbuja del widget", "Desde cualquier app, con el campo listo para escribirle al asistente. Anda con el widget prendido.", '<span class="kbd">Ctrl + Alt + L</span>')}
+      ${row("Captura rápida", "En el chat y en la paleta, sin pasar por Claude.", "<span>nota: texto → nota de mejora</span><span>plan: texto → plan de hoy</span>")}`;
   },
   apariencia(s) {
     return `${ajHead("Apariencia")}${segField("Tema", segmented("theme", [{ value: "dark", label: "Noche" }, { value: "light", label: "Niebla" }], s.theme, "Tema"), "Noche es el principal. Niebla, para trabajar de día.")}`;
@@ -3081,6 +3121,7 @@ function paintAj() {
   on("vac", (v) => save({ vacationUntil: v || null }, true));
   on("close", (v) => v && save({ closeTime: v }));
   for (const [id, fn] of Object.entries(AJ_TEXT)) on(id, (v) => save(fn(v)));
+  if (ajSec === "github") loadGithub();
   for (const job of MODEL_JOBS) on(`model-${job}`, (v) => save({ models: { [job]: v } }));
   for (const [id, r] of Object.entries(AJ_NUM)) on(id, (v, el) => {
     const p = H.parseIntIn(v, r.min, r.max, { empty: r.empty });

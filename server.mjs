@@ -56,7 +56,7 @@ import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageVie
 import { showToast } from "./lib/notify.mjs";
 import { readFollowups, writeFollowups, dueFollowups, markOverdue, followupCard, closeFollowupsFor, FOLLOWUP_ABOUT_MAX } from "./lib/followups.mjs";
 import { readPlanner, writePlanner, pendingPlanner, markQueued, plannerCard } from "./lib/planner.mjs";
-import { makeRunner, createGitWatch, sessionChanges, createTtlCache } from "./lib/gitwatch.mjs";
+import { makeRunner, createGitWatch, sessionChanges, createTtlCache, watchedRepos, ghAuthState, WATCH_EVERY_MIN } from "./lib/gitwatch.mjs";
 import { ghFetch, ghChanges, nextGhDoc, ghForSession, readGh, writeGh } from "./lib/ghwatch.mjs";
 import { getProfile, publicProfile } from "./lib/profile.mjs";
 import { stuckCandidate, stuckCheck, stuckCard, needsStuckCard, folderActivityMs, focusTerminal, remindStuck } from "./lib/stuck.mjs";
@@ -817,7 +817,9 @@ async function followupTick(now) {
  * cola ya tenía una igual). Mismo orden que followupTick: cola por fuera, acciones por dentro.
  */
 async function plannerTick(now) {
+  // Ajustes > Sincronización > Tareas de Planner: apagado, no se crean tarjetas y las tareas siguen sin marcar.
   const [cfg, st] = await Promise.all([getSettings(), getState()]);
+  if (cfg.plannerTasks === false) return;
   // Fuera del flujo de trabajo (sin trabajo hoy, inactivo, vacaciones, no hábil, cerrado) no se crean tarjetas.
   if (!workFlowOn(now, cfg, st)) return;
   const cards = [];
@@ -842,10 +844,12 @@ async function plannerTick(now) {
 // Cada 5 minutos, solo si hay sesiones activas con carpeta: git en cada carpeta (en serie, con
 // timeout) y después gh. Comandos con execFile y args en lista. ASISTENTE_WATCH_MS acorta el
 // intervalo solo en un server de test; ASISTENTE_FAKE_GH (también solo en test) es un gh falso.
-const WATCH_MS = isTestServer() && Number(process.env.ASISTENTE_WATCH_MS) > 0 ? Number(process.env.ASISTENTE_WATCH_MS) : 5 * 60 * 1000;
+const WATCH_MS = isTestServer() && Number(process.env.ASISTENTE_WATCH_MS) > 0 ? Number(process.env.ASISTENTE_WATCH_MS) : WATCH_EVERY_MIN * 60 * 1000;
 const cmdRunner = makeRunner({ execFile, fakeGh: isTestServer() ? process.env.ASISTENTE_FAKE_GH || null : null });
 const gitWatch = createGitWatch({ run: cmdRunner });
 const changesCache = createTtlCache(20000);
+// Ajustes > GitHub: el estado de gh se mira con `gh auth status` y se recuerda unos minutos.
+const ghAuthCache = createTtlCache(3 * 60 * 1000);
 let watchRunning = null;
 const sessionKey = (name) => String(name || "").replace(/\s+/g, " ").trim().toLowerCase();
 function watchTick() {
@@ -870,15 +874,7 @@ function watchTick() {
  * sesión: queda el estado y se loguea una sola vez, cuando cambia.
  */
 async function ghTick(sessions, now) {
-  const repos = new Map();
-  for (const s of sessions) {
-    const g = gitWatch.get(s.cwd);
-    if (!g || !g.repo || !g.repoSlug) continue;
-    const r = repos.get(g.repoSlug) || { slug: g.repoSlug, project: s.project || g.repoSlug.split("/")[1], branches: [] };
-    if (g.branch && !r.branches.includes(g.branch)) r.branches.push(g.branch);
-    repos.set(g.repoSlug, r);
-  }
-  const fresh = await ghFetch({ run: cmdRunner, repos: [...repos.values()] });
+  const fresh = await ghFetch({ run: cmdRunner, repos: watchedRepos(sessions, (cwd) => gitWatch.get(cwd)) });
   const prev = await readGh();
   if (fresh.status !== prev.status && (fresh.status !== "ok" || prev.status)) console.log(`gh: ${fresh.status}${fresh.error ? ` (${fresh.error})` : ""}`);
   const changes = ghChanges(fresh, prev.seen);
@@ -2043,8 +2039,11 @@ const server = http.createServer(async (req, res) => {
     // Lo que la UI necesita del perfil (nombre de la app, del usuario, zona, proyecto raíz).
     if (m === "GET" && pathname === "/api/profile") return json(res, 200, publicProfile(PROFILE));
     if (m === "PUT" && pathname === "/api/settings") {
+      const prevSettings = await getSettings();
       const r = await saveSettings(await readBody(req));
       if (r.ok) { broadcast({ type: "settings", settings: r.settings }); ensureWidget().catch(() => {}); ensureLive().catch(() => {}); }
+      // Tareas de Planner vuelve a prenderse: las que quedaron sin marcar aparecen ya, sin esperar al reloj.
+      if (r.ok && prevSettings.plannerTasks === false && r.settings.plannerTasks !== false) plannerTick(new Date()).then(() => broadcast({ type: "queue" })).catch((e) => console.error("planner:", e));
       return json(res, r.ok ? 200 : 400, r.ok ? r.settings : { error: r.errors.join(" ") });
     }
 
@@ -2177,6 +2176,14 @@ const server = http.createServer(async (req, res) => {
       const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
       const session = listSessions(index, queue, new Date()).find((s) => sessionKey(s.name) === key) || null;
       return json(res, 200, closing ? { ok: true, session, discarded } : { ok: true, session });
+    }
+    // Ajustes > GitHub (solo lectura): los repos que se vigilan, cada cuánto y si gh tiene sesión. Nunca trae la salida cruda de gh.
+    if (m === "GET" && pathname === "/api/github/status") {
+      const [index, queue] = await Promise.all([readJson("sessions.json"), readJson("queue.json")]);
+      const active = listSessions(index, queue, new Date()).filter((s) => s.state !== "inactiva" && s.state !== "cerrada" && s.cwd);
+      if (active.some((s) => !gitWatch.get(s.cwd))) await gitWatch.refresh(active);
+      const gh = await ghAuthCache.get("auth", async () => ghAuthState(await cmdRunner("gh", ["auth", "status"], { timeout: 15000 })));
+      return json(res, 200, { repos: watchedRepos(active, (cwd) => gitWatch.get(cwd)), everyMin: WATCH_EVERY_MIN, gh });
     }
     // A4, pestaña Cambios: commits de hoy, archivos del día y CI de la rama de la sesión. git y gh locales, cache corta, sin Claude.
     const scg = /^\/api\/sessions\/([^/]+)\/changes$/.exec(pathname);

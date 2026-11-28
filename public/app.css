@@ -483,6 +483,8 @@ mark { background: var(--warning-soft); color: inherit; border-radius: 3px; padd
 .tag-add { display: flex; gap: 8px; max-width: 420px; }
 .sync { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid var(--glass-edge); }
 .sync p { margin: 0; }
+.sync > div { min-width: 0; overflow-wrap: anywhere; }
+.sync > button { flex-shrink: 0; }
 .aj-dl { grid-template-columns: 140px minmax(0, 1fr); }
 @media (max-width: 760px) {
   .aj-body { flex-direction: column; height: auto; }
