@@ -119,3 +119,9 @@ test("resolveLocalArtifact: rechaza .., % mal formado, id desconocido, artifact 
   const relOut = path.relative(path.dirname(t.html), path.join(t.fuera, "secreto.png")).split(/[\\/]/).map(encodeURIComponent).join("/");
   assert.equal(resolveLocalArtifact(`${PREFIX}abc123/${relOut}`, findItem, { prefix: PREFIX }).status, 403);
 });
+
+test("artifactChip (B5): Cambios sin publicar dice cuándo se publica (auto: sola en 2 min; manual: a mano)", () => {
+  const base = { url: "https://claude.ai/artifact/x", status: "published", dirty: true, pending: false, detail: null };
+  assert.deepEqual(artifactChip({ ...base, mode: "auto" }), { tone: "warning", label: "Cambios sin publicar", detail: "Se publica sola en 2 min sin cambios." });
+  assert.deepEqual(artifactChip({ ...base, mode: "manual" }), { tone: "warning", label: "Cambios sin publicar", detail: "La sincronización está en manual: usá Sincronizar ahora." });
+});

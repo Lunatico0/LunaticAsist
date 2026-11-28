@@ -57,7 +57,7 @@ export function artifactChip(link) {
   if (link.status === "conflict") return { tone: "warning", label: "Conflicto", detail: detail || "El artifact cambió en claude.ai: no se pisó. Revisalo y sincronizá a mano." };
   if (link.status === "no-session") return { tone: "warning", label: "Sin sesión", detail: detail || "La sesión que hizo el archivo no está activa: no se publicó nada." };
   if (link.status === "error") return { tone: "danger", label: "Error", detail: detail || "No se pudo publicar." };
-  if (link.dirty) return { tone: "warning", label: "Cambios sin publicar", detail: null };
+  if (link.dirty) return { tone: "warning", label: "Cambios sin publicar", detail: link.mode === "manual" ? "La sincronización está en manual: usá Sincronizar ahora." : "Se publica sola en 2 min sin cambios." };
   if (link.url) return { tone: "success", label: "Publicado", detail: null };
   return { tone: "neutral", label: "Solo local", detail: null };
 }
