@@ -14,7 +14,7 @@ import { LiveChat, wakeAllowed, countWake, assistantName, liveDecision, applyWak
 import { extractSuggestions } from "./public/suggest.js";
 import { stripActionBlocks } from "./public/md.js";
 import { assistantStatus, dueJobs, closingDecision, applyClosingAnswer, liveBlockReason, JOBS, applyWorkToday, applyPersonalMode, weeklyDue, WEEKLY_WEEKDAY } from "./lib/schedule.mjs";
-import { modelFor } from "./lib/models.mjs";
+import { modelFor, effectiveModel } from "./lib/models.mjs";
 import { localDateKey, localTime, zonedParts, addDays } from "./lib/time.mjs";
 import { validatePlan, validateInbox, INBOX_STATUSES } from "./lib/validate.mjs";
 import { TranscriptScanner } from "./lib/transcripts.mjs";
@@ -204,7 +204,13 @@ async function ensureLive(convId, { full = false } = {}) {
   // Fría: sesión nueva liviana en vez de --resume (o la original con "Retomar completo").
   conv = (await prepareResume(conv.id, { full })) || conv;
   if (here && live.sessionId === conv.claudeSessionId) return;
-  live.start({ convId: conv.id, sessionId: conv.claudeSessionId, resume: Boolean(conv.claudeStarted), systemPrompt: liveSystemPrompt(conv, roleLive(assistantName(conv.id))), primed: Boolean(conv.lightResume), model: modelFor(settings, "chat"), costBase: conv.claudeCostTotal });
+  live.start({ convId: conv.id, sessionId: conv.claudeSessionId, resume: Boolean(conv.claudeStarted), systemPrompt: liveSystemPrompt(conv, roleLive(assistantName(conv.id))), primed: Boolean(conv.lightResume), model: effectiveModel(settings, "chat", { saving: sv.on }), costBase: conv.claudeCostTotal });
+}
+/** Antes de un turno con "Pensar más": si el vivo está en esta conversación, se espera a que termine y se cierra (dos procesos sobre la misma sesión se pisan). */
+async function releaseLiveForThink(convId) {
+  if (!live.alive || live.convId !== convId) return;
+  for (let i = 0; i < 360 && live.busy; i++) await new Promise((r) => setTimeout(r, 500));
+  live.stop("Pensar más");
 }
 // El chat usa el proceso vivo si está en esa conversación; si está ocupado con un despertar, espera.
 setLiveRunner(async (conv) => {
@@ -386,7 +392,7 @@ async function runSessionFor(convId) {
     return;
   }
   let r;
-  try { r = await runSessionTurn({ convId, settings }); } catch (e) { if (explicit) await reopenResolved(explicit.itemId); throw e; }
+  try { r = await runSessionTurn({ convId, settings, saving: await savingOn() }); } catch (e) { if (explicit) await reopenResolved(explicit.itemId); throw e; }
   // "Procesar ahora" que no llegó a procesar (turno con error u ocupado): el ítem vuelve a abrirse.
   if (explicit && (r.status === "error" || r.status === "busy")) await reopenResolved(explicit.itemId);
   if (r.status === "busy") { if (!explicit) sessionTurns.notify(convId); return; }
@@ -531,6 +537,11 @@ const usageOpts = (state, settings) => ({ dailySnap: (state && state.usageDaily)
 function savingNow(settings, state, now = new Date()) {
   return savingState({ usage: (state && state.usage) || null, now, setting: settings && settings.savingMode, prev: (state && state.saving) || null });
 }
+/** ¿Está prendido el modo ahorro ahora? Lo usan los trabajos que bajan de opus a sonnet (lib/models.mjs effectiveModel). */
+async function savingOn(settings) {
+  const s = settings || (await getSettings());
+  return savingNow(s, await getState()).on;
+}
 /** ¿Cambió la decisión automática? Solo se guarda con datos frescos (savingState no decide con viejos). */
 const savingChanged = (prev, decision) => !prev || Boolean(prev.on) !== Boolean(decision.on) || (prev.reasons || []).join() !== (decision.reasons || []).join();
 
@@ -586,10 +597,11 @@ async function estadoData(now) {
 
 /** Reservar foco y proponer horarios (4.3, lib/slots.mjs): pedidos del usuario, en primer plano. */
 async function slotsAnswer(route, settings, now) {
-  if (route.command === "horarios") return proposeTurn({ args: route.args, now, settings, people: await readPeople() });
+  const saving = await savingOn(settings);
+  if (route.command === "horarios") return proposeTurn({ args: route.args, now, settings, saving, people: await readPeople() });
   const [cal, personal] = await Promise.all([readJson("calendar.json"), readPersonal()]);
   return focusTurn({
-    args: route.args, now, settings, events: (cal && cal.events) || [], personal,
+    args: route.args, now, settings, saving, events: (cal && cal.events) || [], personal,
     apply: (a) => applyAction(a, { by: "asistente" }),
   });
 }
@@ -598,9 +610,9 @@ async function quickAnswer(command, settings, now) {
   if (command === "teams") {
     const data = teamsQuickPrompt(await readJson("novedades.json"), now);
     if (!data) return { ok: true, text: "No hay novedades importantes de Teams hoy." };
-    return runQuick({ command, prompt: data, settings });
+    return runQuick({ command, prompt: data, settings, saving: await savingOn(settings) });
   }
-  return runQuick({ command, prompt: await contextPrompt(), settings });
+  return runQuick({ command, prompt: await contextPrompt(), settings, saving: await savingOn(settings) });
 }
 
 // Lo que el router manda a guardar sin claude: "acordate de que en <proyecto> ...", "nota: ..." y "plan: ...".
@@ -667,7 +679,8 @@ async function startSync(kind, reason) {
   if (isSyncRunning(kind)) return { ok: false, error: "Ya se está sincronizando." };
   const settings = await getSettings();
   // Modo ahorro: el sync va con Haiku, también el manual. Lo automático además lo frenan tick y onNovedad desde el 95 %.
-  const syncModel = modelFor(backgroundSettings(settings, savingNow(settings, await getState())), "sync");
+  const svSync = savingNow(settings, await getState());
+  const syncModel = effectiveModel(backgroundSettings(settings, svSync), "sync", { saving: svSync.on });
   const prevCalendar = kind === "calendar" ? await readJson("calendar.json") : null;
   await updateState((s) => ({ ...s, lastRuns: { ...(s.lastRuns || {}), [kind]: new Date().toISOString() } }));
   broadcast({ type: "sync", kind, phase: "start", reason });
@@ -1802,7 +1815,8 @@ const server = http.createServer(async (req, res) => {
       if (item.full && item.full.status === "ok") return json(res, 200, { ok: true, status: "ok" });
       // Manual: con el tope normal y nunca frenado, pero con Haiku si el modo ahorro está prendido.
       const frSettings = await getSettings();
-      const frSyncModel = modelFor(backgroundSettings(frSettings, savingNow(frSettings, await getState())), "sync");
+      const frSv = savingNow(frSettings, await getState());
+      const frSyncModel = effectiveModel(backgroundSettings(frSettings, frSv), "sync", { saving: frSv.on });
       const r = await fullReadFor(item, { ...frSettings, models: { ...frSettings.models, sync: frSyncModel } }, { manual: true });
       r.done.catch((e) => console.error("leer completo:", e));
       if (r.status === "cupo") return json(res, 429, { error: "Llegué al tope de lecturas completas de hoy.", status: "cupo" });
@@ -1866,7 +1880,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const settings = await getSettings();
         // Es un pedido tuyo: corre también en el corte del 95 %. El modelo de debrief no cambia en modo ahorro.
-        const model = modelFor(settings, "debrief");
+        const model = effectiveModel(settings, "debrief", { saving: await savingOn(settings) });
         const r = await runDebrief({ event, text, model });
         if (!r.ok) return json(res, r.status || 502, { error: `No pude repartirlo: ${r.error}` });
         broadcast({ type: "data-changed" });
@@ -2312,7 +2326,9 @@ function resolveColdFor(convId, now = new Date()) {
 }
 
 /** Mensaje del usuario al chat con streaming SSE. Lo usan el chat y "Pedile a <sesión>" (POST /api/sessions/:name/ask). */
-async function chatSend(res, convId, { text, provider, from, attachments, full } = {}) {
+async function chatSend(res, convId, { text, provider, from, attachments, full, think } = {}) {
+  // "Pensar más": este turno va con opus por claude -p (no por el vivo, que arrancó con otro modelo).
+  const thinkMore = think === true;
   // full: "Retomar completo" (--resume con todo el contexto en vez de la reanudación liviana).
   const fullResume = full === true;
   const cm = [null, convId];
@@ -2335,12 +2351,13 @@ async function chatSend(res, convId, { text, provider, from, attachments, full }
       const r = await recipeTurn(route.args, cm[1]);
       if (r.text) { chatText = r.text; route = { kind: "chat" }; } else route = { ...route, reply: r.reply };
     }
-    if (route.kind === "chat") await ensureLive(cm[1], { full: fullResume }).catch(() => {});
+    if (route.kind === "chat" && thinkMore) await releaseLiveForThink(cm[1]);
+    else if (route.kind === "chat") await ensureLive(cm[1], { full: fullResume }).catch(() => {});
     res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive" });
     const send = (ev) => { try { res.write(`data: ${JSON.stringify(ev)}\n\n`); } catch { /* el navegador se fue */ } };
     try {
       const msg = route.kind === "chat"
-        ? await sendChat({ convId: cm[1], text: chatText, attachments: att.items, provider, settings: await getSettings(), send, startSync: (k, r) => startSync(k, r).catch(() => {}), full: fullResume })
+        ? await sendChat({ convId: cm[1], text: chatText, attachments: att.items, provider, settings: await getSettings(), send, startSync: (k, r) => startSync(k, r).catch(() => {}), full: fullResume, think: thinkMore, saving: await savingOn() })
         : await localTurn(route, { convId: cm[1], text: String(text || "").trim(), send });
       // La fría se cierra solo si el turno leyó las respuestas: si falló o se cortó, sigue abierta.
       if (route.kind === "chat" && msg.status === "ok") await resolveColdFor(cm[1]).catch((e) => console.error("cola:", e.message || e));

@@ -228,6 +228,17 @@ a.icon-link[aria-current="page"] { color: var(--brand-ink); background: var(--br
 .composer textarea::placeholder { color: var(--ink-muted); }
 .composer .lg-btn { height: 46px; flex: none; }
 .composer .lg-btn[data-icon-only] { width: 46px; }
+/* Menú contextual de Enviar: "Pensar más (Opus)". Fondo opaco como .pop: el blur anidado no ve el chat. */
+.send-menu { position: absolute; right: 12px; bottom: calc(100% + 4px); z-index: 30; min-width: 220px; padding: 6px; border-radius: var(--radius-md); animation: lg-rise var(--dur-base) var(--ease-out); }
+.lg-glass.send-menu { background: linear-gradient(var(--glass-3), var(--glass-3)), var(--ground); }
+.send-menu[hidden] { display: none; }
+.send-mi { all: unset; box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 8px 12px; border-radius: 14px; font-size: 14px; line-height: 20px; font-weight: 600; color: var(--ink); cursor: pointer; }
+.send-mi svg { flex: none; color: var(--brand-ink); }
+.send-mi:hover, .send-mi:focus-visible { background: var(--glass-2); }
+.send-mi:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.send-mi[aria-disabled="true"] { color: var(--ink-muted); cursor: not-allowed; }
+.send-mi[aria-disabled="true"] svg { color: var(--ink-muted); }
+.send-mi[aria-disabled="true"]:hover { background: none; }
 .ta-hint { margin: 0; padding: 0 16px 10px; }
 
 /* ---------- Cajones (conversaciones y Mi día) ---------- */

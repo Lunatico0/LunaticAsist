@@ -6,24 +6,24 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 process.env.ASISTENTE_DATA = mkdtempSync(path.join(tmpdir(), "asis-models-"));
-const { modelFor, MODEL_JOBS, RECOMMENDED_MODELS } = await import("../lib/models.mjs");
+const { modelFor, effectiveModel, MODEL_JOBS, RECOMMENDED_MODELS } = await import("../lib/models.mjs");
 const { saveSettings, getSettings } = await import("../lib/store.mjs");
 const { savingState, backgroundSettings } = await import("../lib/usage.mjs");
 
 test("MODEL_JOBS y RECOMMENDED_MODELS: un recomendado por cada trabajo", () => {
   assert.deepEqual(MODEL_JOBS, ["chat", "wake", "sync", "brief", "debrief", "weekly"]);
   for (const job of MODEL_JOBS) assert.equal(typeof RECOMMENDED_MODELS[job], "string", job);
-  assert.equal(RECOMMENDED_MODELS.chat, "opus");
+  assert.equal(RECOMMENDED_MODELS.chat, "sonnet");
   assert.equal(RECOMMENDED_MODELS.wake, "haiku");
-  assert.equal(RECOMMENDED_MODELS.sync, "sonnet");
-  assert.equal(RECOMMENDED_MODELS.brief, "haiku");
+  assert.equal(RECOMMENDED_MODELS.sync, "haiku");
+  assert.equal(RECOMMENDED_MODELS.brief, "sonnet");
   assert.equal(RECOMMENDED_MODELS.debrief, "sonnet");
   assert.equal(RECOMMENDED_MODELS.weekly, "sonnet");
 });
 
 test("modelFor: sin nada guardado devuelve el recomendado de ese trabajo", () => {
-  assert.equal(modelFor({}, "chat"), "opus");
-  assert.equal(modelFor(null, "sync"), "sonnet");
+  assert.equal(modelFor({}, "chat"), "sonnet");
+  assert.equal(modelFor(null, "sync"), "haiku");
   assert.equal(modelFor({ models: {} }, "weekly"), "sonnet");
 });
 
@@ -32,7 +32,7 @@ test("modelFor: el ajuste viejo guardado (claudeModel, syncModel, wakeModel) gan
   assert.equal(modelFor({ syncModel: "haiku" }, "sync"), "haiku");
   assert.equal(modelFor({ wakeModel: "opus" }, "wake"), "opus");
   // brief, debrief y weekly no tenían ajuste viejo: sin settings.models, el recomendado (no heredan syncModel).
-  assert.equal(modelFor({ syncModel: "haiku" }, "brief"), RECOMMENDED_MODELS.brief);
+  assert.equal(modelFor({ syncModel: "opus" }, "brief"), RECOMMENDED_MODELS.brief);
 });
 
 test("modelFor: settings.models[job] gana al ajuste viejo y al recomendado", () => {
@@ -96,4 +96,24 @@ test("modelFor: wake solo aplica al arrancar una sesión nueva, nunca sobre un -
   await chat.runSessionTurn({ convId: conv.id, settings });
   assert.equal(argAfter(calls[0], "--model"), "opus", "resume caliente: el wake no aplica, sigue el chat");
   chat.setClaudeRunner(null);
+});
+
+test("effectiveModel: sin ahorro ni Pensar más es modelFor", () => {
+  assert.equal(effectiveModel({}, "chat"), "sonnet");
+  assert.equal(effectiveModel({ models: { chat: "opus" } }, "chat"), "opus");
+  assert.equal(effectiveModel({ models: { sync: "haiku" } }, "sync", { saving: false, think: false }), "haiku");
+});
+
+test("effectiveModel: el modo ahorro baja opus a sonnet y no toca lo demás", () => {
+  const settings = { models: { chat: "opus", brief: "opus", debrief: "haiku", weekly: "sonnet" } };
+  assert.equal(effectiveModel(settings, "chat", { saving: true }), "sonnet");
+  assert.equal(effectiveModel(settings, "brief", { saving: true }), "sonnet");
+  assert.equal(effectiveModel(settings, "debrief", { saving: true }), "haiku");
+  assert.equal(effectiveModel(settings, "weekly", { saving: true }), "sonnet");
+  assert.equal(effectiveModel({ claudeModel: "opus" }, "chat", { saving: true }), "sonnet", "también el ajuste viejo");
+});
+
+test("effectiveModel: Pensar más fuerza opus, con o sin ahorro", () => {
+  assert.equal(effectiveModel({}, "chat", { think: true }), "opus");
+  assert.equal(effectiveModel({ models: { chat: "haiku" } }, "chat", { saving: true, think: true }), "opus");
 });

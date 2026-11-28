@@ -1439,7 +1439,8 @@ async function renderChat(host) {
         ${btn("Adjuntar imagen", { variant: "ghost", icon: "clip", iconOnly: true, attrs: `data-attach${S.chat.streaming ? " disabled" : ""}` })}
         <div class="ta-wrap"><div class="ghost" aria-hidden="true"><span class="ghost-typed"></span><span class="ghost-rest"></span></div>
         <textarea id="ta" rows="1" aria-describedby="ta-hint" placeholder="${sugs.length ? "" : "Escribile al asistente"}" ${S.chat.streaming ? "disabled" : ""}></textarea></div>
-        ${S.chat.streaming ? btn("Detener", { variant: "danger", icon: "stop", attrs: "data-stop" }) : `<button type="submit" class="lg-btn lg-btn-${H.emphasis(Boolean(draft.trim())).send}" data-icon-only="true" data-send aria-label="Enviar">${icon("send")}</button>`}
+        ${S.chat.streaming ? btn("Detener", { variant: "danger", icon: "stop", attrs: "data-stop" }) : `<button type="submit" class="lg-btn lg-btn-${H.emphasis(Boolean(draft.trim())).send}" data-icon-only="true" data-send aria-haspopup="menu" aria-expanded="false" aria-controls="send-menu" aria-label="Enviar" title="Enviar. Clic derecho, Shift+F10 o mantener apretado: Pensar más (Opus)">${icon("send")}</button>
+        <div class="lg-glass send-menu" id="send-menu" role="menu" aria-label="Otras formas de enviar" hidden><button type="button" class="send-mi" role="menuitem" data-think aria-disabled="${thinkMoreDisabled(draft, S.chat.streaming)}" aria-label="Pensar más: manda este mensaje con Opus" title="Pensar más: manda este mensaje con Opus">${icon("sparkle", 16)}<span>Pensar más (Opus)</span></button></div>`}
       </form>
       <p id="ta-hint" class="xs muted ta-hint">${sugs.length ? "Tab completa la respuesta sugerida; Escape la descarta." : "Enter manda, Shift+Enter baja de línea."}</p>
     </div>`;
@@ -1455,6 +1456,7 @@ async function renderChat(host) {
   else { msgs.scrollTop = plan.top; S.chat.unseen = (S.chat.unseen || 0) + plan.added; setJump(true); }
   msgs.addEventListener("scroll", () => { if (!$("#jump-last").hidden && isNearBottom(msgs)) setJump(false); }, { passive: true });
   $("#jump-last", host).addEventListener("click", jumpToLast);
+  bindSendMenu(host);
   const ta = $("#ta", host);
   const grow = () => { ta.style.height = "auto"; ta.style.height = Math.min(220, ta.scrollHeight) + "px"; };
   ta.value = draft;
@@ -1469,6 +1471,8 @@ async function renderChat(host) {
     const em = H.emphasis(Boolean(ta.value.trim()));
     const send = $("[data-send]", host);
     if (send) send.className = `lg-btn lg-btn-${em.send}`;
+    const think = $("[data-think]", host);
+    if (think) think.setAttribute("aria-disabled", String(thinkMoreDisabled(ta.value, S.chat.streaming)));
     for (const b of $$("#hoy-left [data-primary]")) b.className = `lg-btn lg-btn-${em.card}`;
   };
   ta.addEventListener("input", () => { drafts.set(conv.id, ta.value); grow(); paintGhost(); syncEmphasis(); });
@@ -1563,7 +1567,53 @@ async function uploadAttachments(convId) {
   }
   return out;
 }
-async function submitComposer(ta) {
+/** "Pensar más" no sirve con el borrador vacío, con el chat respondiendo ni con "nota:" o "plan:" (esas no usan Claude). */
+function thinkMoreDisabled(draft, streaming) {
+  const t = String(draft || "").trim();
+  return !t || Boolean(streaming) || /^(nota|plan)\s*:/i.test(t);
+}
+/** Tecla de menú o Shift+F10: abren el menú contextual del botón con foco. */
+function isMenuKey(e) {
+  return e.key === "ContextMenu" || (e.shiftKey && e.key === "F10");
+}
+/** Clic derecho, tecla de menú, Shift+F10 o mantener apretado (touch) sobre Enviar abren "Pensar más (Opus)". */
+function bindSendMenu(host) {
+  const send = $("[data-send]", host), menu = $("#send-menu", host);
+  if (!send || !menu) return;
+  const item = $("[data-think]", menu);
+  let timer = 0, held = false;
+  const outside = (e) => { if (!menu.isConnected || (!menu.contains(e.target) && !send.contains(e.target))) close(false); };
+  const close = (refocus) => {
+    document.removeEventListener("pointerdown", outside, true);
+    if (menu.hidden) return;
+    menu.hidden = true; send.setAttribute("aria-expanded", "false");
+    if (refocus) send.focus();
+  };
+  const open = () => {
+    const ta = $("#ta", host);
+    item.setAttribute("aria-disabled", String(thinkMoreDisabled(ta ? ta.value : "", S.chat.streaming)));
+    menu.hidden = false; send.setAttribute("aria-expanded", "true");
+    document.addEventListener("pointerdown", outside, true);
+    item.focus();
+  };
+  const cancel = () => { clearTimeout(timer); timer = 0; };
+  send.addEventListener("contextmenu", (e) => { e.preventDefault(); cancel(); open(); });
+  send.addEventListener("keydown", (e) => { if (isMenuKey(e)) { e.preventDefault(); open(); } });
+  send.addEventListener("pointerdown", (e) => { if (e.pointerType !== "touch") return; held = false; cancel(); timer = setTimeout(() => { timer = 0; held = true; open(); }, 500); });
+  for (const ev of ["pointerup", "pointercancel", "pointerleave"]) send.addEventListener(ev, cancel);
+  // Soltar después de mantener apretado no tiene que mandar el mensaje.
+  send.addEventListener("click", (e) => { if (held) { held = false; e.preventDefault(); e.stopPropagation(); } }, true);
+  menu.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); }
+    else if (e.key === "Tab") close(false);
+  });
+  item.addEventListener("click", () => close(false));
+}
+/** Suma think: true al cuerpo del POST del chat cuando el turno va con "Pensar más". */
+function withThink(body, think) {
+  return think ? { ...body, think: true } : body;
+}
+async function submitComposer(ta, { think = false } = {}) {
   const t = ta.value.trim();
   if ((!t && !S.chat.att.length) || S.chat.streaming || S.chat.uploading) return;
   let atts = [];
@@ -1578,7 +1628,7 @@ async function submitComposer(ta) {
     S.chat.att = [];
   }
   drafts.clear(S.chat.conv.id);
-  sendMsg(t, atts);
+  sendMsg(t, atts, { think });
 }
 function msgAttachments(m) {
   if (!m.attachments || !m.attachments.length || !S.chat.conv) return "";
@@ -1700,6 +1750,11 @@ async function chatClick(e) {
     } catch (err) { toast(err.message, "danger"); }
     return;
   }
+  if (e.target.closest("[data-think]")) {
+    const ta = $("#ta");
+    if (ta && !thinkMoreDisabled(ta.value, S.chat.streaming)) submitComposer(ta, { think: true });
+    return;
+  }
   const sg = e.target.closest("[data-suggest]");
   if (sg) return sendMsg(sg.dataset.suggest);
   if (e.target.closest("[data-stop]")) { try { await api("POST", "/api/chat/stop"); } catch (err) { toast(err.message, "danger"); } }
@@ -1747,7 +1802,7 @@ function askInChat(text) {
   S.chat.pending = text;
   if (isChatShown()) rerenderChat(); else location.hash = "#/hoy";
 }
-async function sendMsg(text, atts = []) {
+async function sendMsg(text, atts = [], { think = false } = {}) {
   const conv = S.chat.conv;
   const full = S.chat.fullResume === conv.id; // Retomar completo: vale para este mensaje y se apaga
   S.chat.fullResume = null;
@@ -1768,7 +1823,7 @@ async function sendMsg(text, atts = []) {
   const setThinking = (t) => { thinking.style.display = ""; $(".shimmer", thinking).textContent = t; };
   let final = null;
   try {
-    const res = await fetch(`/api/chat/${conv.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(H.chatSendBody({ text, attachments: atts.map((a) => a.name), full })) });
+    const res = await fetch(`/api/chat/${conv.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(withThink(H.chatSendBody({ text, attachments: atts.map((a) => a.name), full }), think)) });
     if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || `Error ${res.status}`); }
     const reader = res.body.getReader(), dec = new TextDecoder();
     let buf = "";

@@ -61,7 +61,7 @@ test("focusTurn de trabajo: una llamada a outlook_find_available_time y el link 
   });
   assert.equal(r.ok, true, r.text);
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].model, "sonnet", "pedido por el usuario: primer plano");
+  assert.equal(calls[0].model, "haiku", "pedido por el usuario: primer plano, el sync recomendado");
   assert.deepEqual(calls[0].tools, ["mcp__claude_ai_Microsoft_365__outlook_find_available_time"]);
   assert.match(calls[0].prompt, /afterDateTime 2026-11-26T17:00:00Z/);
   assert.match(calls[0].prompt, /beforeDateTime 2026-11-26T22:00:00Z/);

@@ -70,7 +70,7 @@ test("briefLines: el texto para el widget y el calendario", () => {
 
 test("briefCallPlan: tope diario, modo ahorro con Haiku y corte del 95 % sin llamada", () => {
   const settings = { syncModel: "sonnet", briefDailyMax: 6 };
-  assert.deepEqual(B.briefCallPlan({ settings, sv: null, count: 0 }), { call: true, model: "haiku", reason: null });
+  assert.deepEqual(B.briefCallPlan({ settings, sv: null, count: 0 }), { call: true, model: "sonnet", reason: null });
   assert.deepEqual(B.briefCallPlan({ settings, sv: null, count: 6 }), { call: false, model: null, reason: "tope" });
   assert.deepEqual(B.briefCallPlan({ settings: { ...settings, briefDailyMax: 0 }, sv: null, count: 0 }), { call: false, model: null, reason: "tope" });
   const saving = { on: true, backgroundAllowed: true, backgroundModel: "haiku", intervalFactor: 2 };
@@ -120,7 +120,7 @@ test("ensureBrief: una llamada por reunión, persiste por evento y la segunda ve
   const run = fakeRun({ messages: [{ from: "Juan Perez", text: "Mañana vemos el login", date: "2026-11-17T20:00:00Z" }] }, calls);
   const b = await B.ensureBrief({ ...CTX, event: EV, settings, sv: null, now: NOW, run });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].model, "haiku");
+  assert.equal(calls[0].model, "sonnet");
   assert.match(calls[0].prompt, /Juan Perez/);
   assert.equal(b.teams.status, "ok");
   assert.equal(b.teams.messages[0].text, "Mañana vemos el login");

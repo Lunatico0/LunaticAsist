@@ -162,9 +162,9 @@ test("defaults v5: anticipación de preparación 120 min y widget de escritorio 
   assert.equal(DEFAULT_SETTINGS.widget, true);
 });
 
-test("RECOMMENDED_MODELS: el chat usa opus de 200k, no el de 1M (compacta antes y relee menos)", async () => {
+test("RECOMMENDED_MODELS: el chat usa sonnet (B7: opus solo con Pensar más)", async () => {
   const { RECOMMENDED_MODELS } = await import("../lib/models.mjs");
-  assert.equal(RECOMMENDED_MODELS.chat, "opus");
+  assert.equal(RECOMMENDED_MODELS.chat, "sonnet");
 });
 
 // ---------- proceso vivo: por qué se corta (cada razón con su nombre en server.log) ----------
