@@ -9,6 +9,7 @@ import { MODEL_JOBS, RECOMMENDED_MODELS, modelFor } from "/lib/models.mjs";
 import * as H from "/hoy.js";
 import { paletteItems } from "/palette.js";
 import * as V from "/vista.js";
+import { mountProviders, fallbackNotice as fallbackText, claudeLimitUntil } from "/providers-ui.js";
 // Import tolerante: con un server viejo (sin /lib/notes.mjs) la app sigue andando, solo sin el bloque de mejoras.
 const NOTES = await import("/lib/notes.mjs").catch(() => null);
 
@@ -1676,7 +1677,27 @@ function chatEmpty() {
   const s = ["¿Qué tengo hoy?", "¿Qué me falta responder?", "Armame el plan de mañana", "Preguntale a las sesiones cómo vienen"];
   return `<div class="chat-empty">${empty("sparkle", "¿En qué te ayudo?", "Puedo leer tu calendario y tus menciones, marcar lo que ya respondiste, armarte el plan, anotarte cosas en tu calendario personal y consultar a las sesiones de cada proyecto.", `<div class="suggest">${s.map((x) => btn(x, { variant: "glass", size: "sm", attrs: `data-suggest="${esc(x)}"` })).join("")}</div>`)}</div>`;
 }
-function provLabel(m) { return m.provider === "local" ? "Respuesta local" : m.provider === "openai" ? (m.fallback ? "Alternativo (fallback)" : "Alternativo") : "Claude Code"; }
+function provLabel(m) { return m.providerName || (m.provider === "local" ? "Respuesta local" : m.provider === "imagen" ? "Imagen generada" : m.provider === "openai" ? (m.fallback ? "Alternativo (fallback)" : "Alternativo") : "Claude Code"); }
+/** Aviso en línea cuando el chat cambia de proveedor. from "claude" es el caso normal (se quedó sin uso). */
+function fallbackNotice(ev) {
+  const prev = PV.providers().find((p) => p.id === ev.from) || null;
+  return fallbackText(ev, { prevName: prev ? prev.nombre : "", localTime: (d) => T.localTime(d) });
+}
+/** Fuentes de una búsqueda web: lista numerada de links, debajo del texto. */
+function msgSources(m) {
+  const list = (m.sources || []).filter((s) => s && /^https?:\/\//i.test(s.url || ""));
+  if (!list.length) return "";
+  return `<div class="msg-sources"><p class="xs strong" id="src-${esc(m.id)}">Fuentes</p><ol aria-labelledby="src-${esc(m.id)}">${list.map((s) => `<li><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title || s.url)}</a></li>`).join("")}</ol></div>`;
+}
+/** Imágenes que generó un proveedor: abren en otra pestaña (la app no tiene visor propio). */
+function msgImages(m) {
+  const list = (m.images || []).filter((a) => a && a.name);
+  if (!list.length) return "";
+  return `<div class="msg-gens">${list.map((a) => {
+    const url = `/api/generated-images/${encodeURIComponent(a.name)}`;
+    return `<a class="msg-gen" href="${url}" target="_blank" rel="noopener" title="Abrir la imagen en otra pestaña"><img src="${url}" alt="Imagen generada" loading="lazy"></a>`;
+  }).join("")}</div>`;
+}
 function actionChips(m) {
   if (!m.actions || !m.actions.length) return "";
   return `<div class="act-row">${m.actions.map((a) => {
@@ -1691,7 +1712,7 @@ function msgHtml(m) {
   if (m.role === "user") return `<div class="msg" data-role="user">${msgAttachments(m)}${m.content ? `<div class="bubble">${esc(m.content)}</div>` : ""}<div class="meta">${esc(relTime(m.ts))}</div></div>`;
   const alert = m.status === "error" || m.status === "limit"
     ? `<div class="lg-alert" data-tone="${m.status === "limit" ? "warning" : "danger"}" role="alert"><span class="lg-alert-icon">${icon("alert")}</span><div class="lg-alert-body"><p class="lg-alert-title">${m.status === "limit" ? "Claude se quedó sin uso" : "No pude responder"}</p><p class="lg-alert-text">${esc(m.error || "")}${m.status === "limit" && m.resetsAt ? ` Vuelve ${esc(relTime(m.resetsAt))}.` : ""}${m.status === "limit" ? " Podés pasar al proveedor alternativo arriba o activar el fallback automático en Ajustes." : ""}</p></div></div>` : "";
-  return `<div class="msg" data-role="assistant" data-id="${esc(m.id)}"><div class="bubble md">${m.content ? renderMarkdown(stripActionBlocks(m.content)) : ""}</div>${actionChips(m)}${alert}<div class="meta">${icon("sparkle", 14)}${esc(provLabel(m))}${m.quick ? ' <span class="msg-tag">consulta rápida</span>' : ""} · ${esc(relTime(m.ts))}${H.formatUsd(m.cost) ? ` <span class="mono">· ${esc(H.formatUsd(m.cost))}</span>` : ""}${m.status === "cancelled" ? " · detenido" : ""}${m.content ? `<button type="button" class="copy-msg" data-copy-msg="${esc(m.id)}" aria-label="Copiar la respuesta completa">${icon("copy", 14)}<span>Copiar respuesta</span></button>` : ""}</div></div>`;
+  return `<div class="msg" data-role="assistant" data-id="${esc(m.id)}"><div class="bubble md">${m.content ? renderMarkdown(stripActionBlocks(m.content)) : ""}</div>${msgImages(m)}${msgSources(m)}${actionChips(m)}${alert}<div class="meta">${icon("sparkle", 14)}${esc(provLabel(m))}${m.quick ? ' <span class="msg-tag">consulta rápida</span>' : ""} · ${esc(relTime(m.ts))}${H.formatUsd(m.cost) ? ` <span class="mono">· ${esc(H.formatUsd(m.cost))}</span>` : ""}${m.status === "cancelled" ? " · detenido" : ""}${m.content ? `<button type="button" class="copy-msg" data-copy-msg="${esc(m.id)}" aria-label="Copiar la respuesta completa">${icon("copy", 14)}<span>Copiar respuesta</span></button>` : ""}</div></div>`;
 }
 async function chatClick(e) {
   if (e.target.closest("[data-full-resume]")) {
@@ -1836,6 +1857,8 @@ async function sendMsg(text, atts = [], { think = false } = {}) {
   let text2 = "", raf = 0;
   const paint = () => { raf = 0; bubble.innerHTML = renderMarkdown(stripActionBlocks(text2)) + '<span class="caret" aria-hidden="true"></span>'; if (isNearBottom(msgs)) msgs.scrollTop = msgs.scrollHeight; else if (msgs.isConnected) setJump(true); };
   const setThinking = (t) => { thinking.style.display = ""; $(".shimmer", thinking).textContent = t; };
+  // Avisos en línea (cambio de proveedor, búsqueda fallida): quedan sobre el texto mientras dura este turno.
+  const addNote = (t) => { const n = document.createElement("p"); n.className = "msg-note"; n.setAttribute("role", "status"); n.innerHTML = `${icon("info", 14)}<span>${esc(t)}</span>`; live.insertBefore(n, bubble); };
   let final = null;
   try {
     const res = await fetch(`/api/chat/${conv.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(withThink(H.chatSendBody({ text, attachments: atts.map((a) => a.name), full }), think)) });
@@ -1856,7 +1879,11 @@ async function sendMsg(text, atts = [], { think = false } = {}) {
         else if (ev.type === "delta") { text2 += ev.text; thinking.style.display = "none"; if (!raf) raf = requestAnimationFrame(paint); }
         else if (ev.type === "tool") setThinking(`Usando ${ev.name}`);
         else if (ev.type === "actions") setThinking("Aplicando lo que pediste");
-        else if (ev.type === "fallback") { setThinking("Claude se quedó sin uso: sigo con el proveedor alternativo"); toast("Claude se quedó sin uso. Sigo con el proveedor alternativo.", "info"); text2 = ""; }
+        else if (ev.type === "fallback") { const t = fallbackNotice(ev); setThinking(`Sigo con ${ev.toName}`); addNote(t); text2 = ""; }
+        else if (ev.type === "search") setThinking(`Buscando en la web con ${ev.provider}…`);
+        else if (ev.type === "search-done") setThinking("Pensando");
+        else if (ev.type === "search-failed") { setThinking("Pensando"); addNote(`No pude buscar en la web: ${ev.error}`); }
+        else if (ev.type === "image") setThinking(`Generando la imagen con ${ev.provider}…`);
         else if (ev.type === "done") { final = ev.message; conv.title = ev.title; }
         else if (ev.type === "error") throw new Error(ev.error);
       }
@@ -2908,6 +2935,7 @@ const WD = [["L", 1, "lunes"], ["M", 2, "martes"], ["X", 3, "miércoles"], ["J",
 const AJ_SECS = [
   { id: "asistente", label: "Asistente", icon: "power" },
   { id: "chat", label: "Chat", icon: "chat" },
+  { id: "proveedores", label: "Proveedores de IA", icon: "sparkle" },
   { id: "uso", label: "Uso y costo", icon: "clock" },
   { id: "avisos", label: "Avisos", icon: "alert" },
   { id: "github", label: "GitHub", icon: "agents" },
@@ -2926,7 +2954,6 @@ const AJ_NUM = {
   alertPct: { key: "usageAlertPct", min: 50, max: 100 },
   dailyPct: { key: "dailyUsagePct", min: 1, max: 100, empty: true },
 };
-const AJ_TEXT = { baseUrl: (v) => ({ openai: { baseUrl: v } }), model: (v) => ({ openai: { model: v } }), apiKeyEnv: (v) => ({ openai: { apiKeyEnv: v } }) };
 
 /** Etiquetas en criollo para cada trabajo de lib/models.mjs MODEL_JOBS, en el orden de la tabla de Ajustes. */
 const MODEL_LABEL = { chat: "Chat", wake: "Despertar sesión", sync: "Lectura de Teams/Outlook", brief: "Brief de reunión", debrief: "¿Cómo salió?", weekly: "Repaso del viernes" };
@@ -2939,6 +2966,10 @@ const ajField = (id, label, control, help = "", cls = "") => `<div class="field$
 const ajNumber = (id, value, suffix, attrs = "", placeholder = "") => `<div class="row">${ajInput(id, value, { type: "number", mono: true, num: true, placeholder, attrs: `inputmode="numeric" ${attrs}` })}${suffix ? `<span class="sm muted">${suffix}</span>` : ""}</div>`;
 const ajHead = (title, help = "") => `<div><h1 class="sec-h" id="sec-h" tabindex="-1">${title}</h1>${help ? `<p class="help">${help}</p>` : ""}</div>`;
 const segField = (label, seg, help = "") => `<div class="field"><span class="lbl-t">${label}</span><div>${seg}</div>${help ? `<p class="help">${help}</p>` : ""}</div>`;
+
+// Proveedores de IA (Ajustes > Proveedores de IA): toda la sección vive en /providers-ui.js. Acá solo el montaje y 3 llamadas:
+// PV.html() en AJ_BODY.proveedores, PV.load() en paintAj y PV.click(e) en ajClick.
+const PV = mountProviders({ api, toast, btn, chip, esc, $, $$, openDialog, skeleton, ajField, ajInput, localTime: (d) => T.localTime(d), setSettings: (s) => { S.settings = s; }, settings: () => S.settings, claudeState: () => ({ on: S.settings.provider !== "openai", until: claudeLimitUntil(S.usage, new Date()) }), setClaude: async (on) => { S.settings = await api("PUT", "/api/settings", { provider: on ? "claude" : "openai" }); } });
 
 // Ajustes > GitHub (solo lectura): GET /api/github/status trae los repos que se vigilan, cada cuánto y el estado de gh.
 // El server nunca manda la salida de gh, solo { state, user }.
@@ -2976,14 +3007,11 @@ const AJ_BODY = {
   },
   chat(s) {
     return `${ajHead("Chat", "Con qué IA hablás y qué pasa si se queda sin uso.")}
-      ${segField("Proveedor", segmented("prov", PROVIDERS, s.provider, "Proveedor del chat"))}
-      ${ajSwitch("autoFallback", s.autoFallback, "Fallback automático", "Si Claude Code se queda sin uso, repito la misma pregunta con el proveedor alternativo.")}
-      <div class="aj-card"><span class="strong">Proveedor alternativo</span>
-        <p class="help">Cualquier API compatible con OpenAI: Ollama, LM Studio, OpenRouter. No tiene herramientas: le paso tu día en el prompt.</p>
-        ${ajField("baseUrl", "Base URL", ajInput("baseUrl", s.openai.baseUrl, { mono: true, placeholder: "http://localhost:11434/v1" }))}
-        <div class="aj-row">${ajField("model", "Modelo", ajInput("model", s.openai.model, { mono: true, placeholder: "llama3.1" }))}${ajField("apiKeyEnv", "Variable con la API key", ajInput("apiKeyEnv", s.openai.apiKeyEnv, { mono: true, placeholder: "OPENROUTER_API_KEY" }))}</div>
-        <p class="help">El nombre de la variable, nunca la clave. Vacío para Ollama.</p>
-      </div>`;
+      <div class="aj-card"><div class="row between"><div><span class="strong">Proveedores de IA</span><p class="help">Claude, Gemini, Groq y las demás: el orden, las claves y qué pasa cuando una se queda sin uso.</p></div>${btn("Proveedores de IA", { variant: "glass", size: "sm", attrs: 'data-aj-sec="proveedores"' })}</div></div>`;
+  },
+  proveedores() {
+    return `${ajHead("Proveedores de IA", "Lunatic le pregunta a la primera de la lista que esté prendida y lista. Si se queda sin uso o sin saldo, pasa sola a la siguiente y te avisa en el chat.")}
+      ${PV.html()}`;
   },
   uso(s) {
     const st = S.status || {};
@@ -3120,7 +3148,7 @@ function paintAj() {
   const on = (id, fn) => { const el = $("#" + id, sc); if (el) el.addEventListener("change", () => fn(el.value, el)); };
   on("vac", (v) => save({ vacationUntil: v || null }, true));
   on("close", (v) => v && save({ closeTime: v }));
-  for (const [id, fn] of Object.entries(AJ_TEXT)) on(id, (v) => save(fn(v)));
+  if (ajSec === "proveedores") PV.load();
   if (ajSec === "github") loadGithub();
   for (const job of MODEL_JOBS) on(`model-${job}`, (v) => save({ models: { [job]: v } }));
   for (const [id, r] of Object.entries(AJ_NUM)) on(id, (v, el) => {
@@ -3153,6 +3181,7 @@ async function ajClick(e) {
     $("#aj-scroll").scrollTop = 0;
     return;
   }
+  if (PV.click(e)) return;
   const sw = e.target.closest("[data-switch]");
   if (sw) { const on = sw.getAttribute("aria-checked") !== "true"; sw.setAttribute("aria-checked", String(on)); return save({ [sw.dataset.switch]: on }); }
   const pm = e.target.closest("[data-personal-mode]");

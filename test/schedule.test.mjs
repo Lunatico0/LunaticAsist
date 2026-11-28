@@ -20,6 +20,7 @@ test("defaults: activo, L a V, cierre 18:00, proveedor claude", () => {
   assert.deepEqual(DEFAULT_SETTINGS.workdays, [1, 2, 3, 4, 5]);
   assert.equal(DEFAULT_SETTINGS.closeTime, "18:00");
   assert.equal(DEFAULT_SETTINGS.provider, "claude");
+  assert.deepEqual(DEFAULT_SETTINGS.openai, { baseUrl: "", model: "", apiKeyEnv: "" }, "nada de modelos locales por defecto");
 });
 
 test("assistantStatus: encendido un martes hábil", () => {

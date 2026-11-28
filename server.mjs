@@ -49,6 +49,9 @@ import { routeMessage } from "./lib/router.mjs";
 import { launchTerminal } from "./lib/terminal.mjs";
 import { teamsQuickPrompt, runQuick, estadoText, farewellText, costToday, conversationCost, quickPendingItem, recordLocalTurn } from "./lib/quick.mjs";
 import { randomUUID } from "node:crypto";
+import { providerStatus, exhaustion } from "./lib/providers.mjs";
+import { testProvider, saveProviderModel } from "./lib/aiproviders.mjs";
+import { keystore, setKeystore, createKeystore } from "./lib/keystore.mjs";
 import { soundLevel, soundRepeat, applyMute } from "./lib/sound.mjs";
 import { execFile } from "node:child_process";
 import { resolveClaudeBin, onRateLimitEvent, isTestServer } from "./lib/claude.mjs";
@@ -94,6 +97,8 @@ const STATIC = {
   "/icons.js": ["icons.js", "text/javascript; charset=utf-8"],
   "/palette.js": ["palette.js", "text/javascript; charset=utf-8"],
   "/vista.js": ["vista.js", "text/javascript; charset=utf-8"],
+  "/providers-ui.js": ["providers-ui.js", "text/javascript; charset=utf-8"],
+  "/guia-ia.js": ["guia-ia.js", "text/javascript; charset=utf-8"],
   "/icon.svg": ["icon.svg", "image/svg+xml"],
 };
 
@@ -2040,11 +2045,63 @@ const server = http.createServer(async (req, res) => {
     if (m === "GET" && pathname === "/api/profile") return json(res, 200, publicProfile(PROFILE));
     if (m === "PUT" && pathname === "/api/settings") {
       const prevSettings = await getSettings();
+      const prevIds = prevSettings.providers.map((x) => x.id);
       const r = await saveSettings(await readBody(req));
+      // Un proveedor que sale de la lista se lleva su clave guardada.
+      if (r.ok) {
+        const keep = new Set((r.settings.providers || []).map((x) => x.id));
+        for (const id of prevIds) if (!keep.has(id)) { try { await keystore.remove(id); } catch { console.error("claves: no se pudo borrar la clave de un proveedor quitado."); } }
+      }
       if (r.ok) { broadcast({ type: "settings", settings: r.settings }); ensureWidget().catch(() => {}); ensureLive().catch(() => {}); }
       // Tareas de Planner vuelve a prenderse: las que quedaron sin marcar aparecen ya, sin esperar al reloj.
       if (r.ok && prevSettings.plannerTasks === false && r.settings.plannerTasks !== false) plannerTick(new Date()).then(() => broadcast({ type: "queue" })).catch((e) => console.error("planner:", e));
       return json(res, r.ok ? 200 : 400, r.ok ? r.settings : { error: r.errors.join(" ") });
+    }
+
+    // ----- proveedores de IA: la lista con su estado (nunca el valor de una clave) y la prueba de cada uno -----
+    if (m === "GET" && pathname === "/api/providers") {
+      const set = await getSettings();
+      // keyInvalid: hay una clave guardada que no se pudo descifrar (la UI pide pegarla de nuevo).
+      return json(res, 200, { providers: set.providers.map((p) => ({ ...p, status: { ...providerStatus(p, { exhaustion }), keyInvalid: keystore.info(p.id).invalid === true } })), autoFallback: set.autoFallback, provider: set.provider });
+    }
+    // Clave de un proveedor: se guarda cifrada en data/secrets (lib/keystore.mjs). El cuerpo trae la clave
+    // en claro: nunca se loguea ni se devuelve, y los errores del almacén no la incluyen.
+    const pkm = /^\/api\/providers\/([^/]+)\/key$/.exec(pathname);
+    if (pkm && (m === "PUT" || m === "DELETE")) {
+      const id = decodeParam(pkm[1]);
+      if (!(await getSettings()).providers.some((x) => x.id === id)) return json(res, 404, { error: "No existe ese proveedor." });
+      if (m === "DELETE") {
+        try { await keystore.remove(id); } catch (e) { return json(res, 500, { error: e.message }); }
+        exhaustion.clear(id);
+        return json(res, 200, { ok: true, keySaved: false });
+      }
+      const { key } = await readBody(req);
+      let saved;
+      try { saved = await keystore.set(id, key); } catch (e) { return json(res, 400, { error: e.message }); }
+      exhaustion.clear(id);
+      return json(res, 200, { ok: true, keySaved: true, keyLast4: saved.last4 });
+    }
+    const ptm = /^\/api\/providers\/([^/]+)\/test$/.exec(pathname);
+    if (ptm && m === "POST") {
+      const p = (await getSettings()).providers.find((x) => x.id === decodeParam(ptm[1]));
+      if (!p) return json(res, 404, { error: "No existe ese proveedor." });
+      const r = await testProvider(p);
+      if (r.ok) exhaustion.clear(p.id);
+      // Si la prueba eligió el modelo sola (estaba vacío o el proveedor no lo conocía), queda guardado.
+      if (r.ok && r.model) { try { await saveProviderModel(p.id, r.model); } catch { console.error("proveedores: no se pudo guardar el modelo elegido."); } }
+      const out = { ok: r.ok, code: r.code, ms: r.ms, message: r.message };
+      if (r.model) out.model = r.model;
+      if (r.resetsAt) { out.resetsAt = r.resetsAt; exhaustion.mark(p.id, Date.parse(r.resetsAt), "limite"); }
+      return json(res, 200, out);
+    }
+    // Imágenes que generó un proveedor: solo nombres seguros dentro de data/generated-images.
+    const gim = /^\/api\/generated-images\/([^/]+)$/.exec(pathname);
+    if (gim && m === "GET") {
+      const name = decodeParam(gim[1]);
+      const file = /^[A-Za-z0-9._-]+\.(png|jpe?g|webp)$/.test(name) && !name.includes("..") ? path.join(DATA_DIR, "generated-images", name) : null;
+      if (!file || !existsSync(file)) return json(res, 404, { error: "No existe esa imagen." });
+      res.writeHead(200, { "Content-Type": contentTypeFor(file), "X-Content-Type-Options": "nosniff", "Cache-Control": "private, max-age=31536000, immutable" });
+      return res.end(await readFile(file));
     }
 
     // ----- "Trabajo hoy": la marca de hoy gana sobre vacaciones y día no hábil hasta las 00:00 -----
@@ -2526,6 +2583,36 @@ async function recoverFullReads() {
   await updateNovedades((d) => { for (const x of d.items) if (stuck(x)) x.full = { status: "error", error: "Se cortó la lectura" }; return d; });
 }
 await recoverFullReads().catch((e) => console.error("leer completo:", e));
+
+// Almacén de claves de los proveedores de IA. El server de test usa un cifrado falso (reversible, solo
+// para tests) para no llamar a PowerShell; el real usa DPAPI. Si no carga, avisa sin datos y sigue.
+if (isTestServer()) {
+  const b64 = (s) => Buffer.from(String(s), "utf8").toString("base64");
+  setKeystore(createKeystore({
+    file: path.join(DATA_DIR, "secrets", "keys.json"),
+    crypto: { protect: async (plain) => `fake:${b64(plain)}`, unprotect: async (blob) => Buffer.from(String(blob).replace(/^fake:/, ""), "base64").toString("utf8") },
+  }));
+}
+try { await keystore.load(); } catch { console.error("claves: no se pudo cargar el almacén de claves, sigo sin ellas."); }
+// Una sola vez por arranque: la clave guardada con un id viejo de Gemini pasa a "gemini", y la de una
+// variable de entorno se guarda cifrada. Nunca se loguea el valor.
+try {
+  const provs = (await getSettings()).providers || [];
+  if (provs.some((p) => p.id === "gemini")) {
+    for (const old of ["gemini-texto", "gemini-busqueda", "gemini-imagenes"]) {
+      const k = keystore.keys()[old];
+      if (!k) continue;
+      if (!keystore.info("gemini").hasKey) await keystore.set("gemini", k);
+      await keystore.remove(old);
+    }
+  }
+  for (const p of provs) {
+    if (!p.apiKeyEnv || keystore.info(p.id).hasKey) continue;
+    const v = String(process.env[p.apiKeyEnv] || "").trim();
+    if (!v) continue;
+    try { await keystore.set(p.id, v); } catch { console.error("claves: no se pudo guardar una clave que venía de una variable de entorno."); }
+  }
+} catch { console.error("claves: no se pudieron migrar las claves de las variables de entorno."); }
 
 server.listen(PORT, HOST, () => {
   console.log(`\n  ${APP_NAME}  ->  ${URL_BASE}\n  (Ctrl+C para cerrar)\n`);

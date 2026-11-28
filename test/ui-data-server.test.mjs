@@ -37,7 +37,8 @@ test("server: datos de la UI nueva (status, chat, uso, prep, novedades, snooze, 
   await new Promise((r) => llm.listen(0, "127.0.0.1", r));
   writeFileSync(path.join(data, "settings.json"), JSON.stringify({
     active: true, workdays: [0, 1, 2, 3, 4, 5, 6], autoWakeDailyMax: 7, fullReadDailyMax: 1, dailyUsagePct: 20, prepLeadMinutes: 60, coldPolicy: "preguntar",
-    openai: { baseUrl: `http://127.0.0.1:${llm.address().port}/v1`, model: "falso", apiKeyEnv: "" },
+    // Proveedores guardados (no pasan por validateProviders): un host local falso solo para el test.
+    providers: [{ id: "falso", nombre: "Falso", tipo: "openai-compatible", baseUrl: `http://127.0.0.1:${llm.address().port}/v1`, model: "falso", apiKeyEnv: "", capacidades: ["chat"], activo: true }],
   }));
   writeFileSync(path.join(data, "state.json"), JSON.stringify({
     usage: { status: "allowed", at: iso(now - 60000), windows: { seven_day: { pct: 40, resetsAt, at: iso(now - 60000) } } },

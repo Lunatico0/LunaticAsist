@@ -139,3 +139,51 @@ test("modelFor: wake por defecto es el recomendado (haiku); se guarda y se valid
   assert.match(bad.errors.join(" "), /Modelo inválido/);
   assert.equal(modelFor(await getSettings(), "wake"), "sonnet");
 });
+
+test("getSettings migra settings.openai a providers y los de fábrica salen sin clave", async () => {
+  const { writeJsonAtomic } = await import("../lib/store.mjs");
+  await writeJsonAtomic("settings.json", { openai: { baseUrl: "https://api.openai.com/v1", model: "gpt-x", apiKeyEnv: "OPENAI_API_KEY" } });
+  const s = await getSettings();
+  assert.deepEqual(s.providers.map((p) => p.id), ["gemini", "groq", "openrouter", "perplexity", "alternativo"]);
+  assert.equal(s.providers.at(-1).model, "gpt-x");
+  assert.deepEqual(s.openai, { baseUrl: "https://api.openai.com/v1", model: "gpt-x", apiKeyEnv: "OPENAI_API_KEY" }, "settings.openai se deja como está");
+  for (const p of s.providers) assert.ok(!("apiKey" in p));
+  await writeJsonAtomic("settings.json", {});
+});
+
+test("saveSettings guarda providers válidos, rechaza inválidos y limpia el agotado de los que cambian", async () => {
+  const { exhaustion } = await import("../lib/providers.mjs");
+  const base = (await getSettings()).providers;
+  const edited = base.map((p) => (p.id === "groq" ? { ...p, model: "otro-modelo" } : p));
+  exhaustion.mark("groq", Date.now() + 3600000, "limite");
+  exhaustion.mark("openrouter", Date.now() + 3600000, "limite");
+  const ok = await saveSettings({ providers: edited });
+  assert.equal(ok.ok, true, ok.errors.join(" "));
+  assert.equal((await getSettings()).providers.find((p) => p.id === "groq").model, "otro-modelo");
+  assert.equal(exhaustion.get("groq", Date.now()), null, "cambió: se limpia");
+  assert.ok(exhaustion.get("openrouter", Date.now()), "no cambió: sigue agotado");
+  exhaustion.clearAll();
+
+  const bad = await saveSettings({ providers: [{ ...edited[0], apiKeyEnv: "AIzaSyDxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }] });
+  assert.equal(bad.ok, false);
+  assert.match(bad.errors.join(" "), /parece una clave/);
+  assert.equal((await getSettings()).providers.length, base.length, "un patch inválido no pisa lo guardado");
+  assert.equal((await saveSettings({ providers: "x" })).ok, false);
+
+  const withKey = await saveSettings({ providers: [{ ...edited[0], apiKey: "SECRETO" }] });
+  assert.equal(withKey.ok, true);
+  const raw = JSON.parse((await import("node:fs")).readFileSync(path.join(process.env.ASISTENTE_DATA, "settings.json"), "utf8"));
+  assert.doesNotMatch(JSON.stringify(raw), /SECRETO/, "ninguna clave llega al disco");
+  assert.equal((await saveSettings({ providers: base })).ok, true);
+});
+
+test("el campo legado openai vacío por defecto y guardar con baseUrl vacía vale", async () => {
+  const { writeJsonAtomic } = await import("../lib/store.mjs");
+  await writeJsonAtomic("settings.json", {});
+  const s = await getSettings();
+  assert.deepEqual(s.openai, { baseUrl: "", model: "", apiKeyEnv: "" });
+  assert.deepEqual(s.providers.map((p) => p.id), ["gemini", "groq", "openrouter", "perplexity"]);
+  const r = await saveSettings({ openai: { baseUrl: "", model: "", apiKeyEnv: "" } });
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+  await writeJsonAtomic("settings.json", {});
+});
