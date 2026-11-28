@@ -55,7 +55,7 @@ import { keystore, setKeystore, createKeystore } from "./lib/keystore.mjs";
 import { soundLevel, soundRepeat, applyMute } from "./lib/sound.mjs";
 import { execFile } from "node:child_process";
 import { resolveClaudeBin, onRateLimitEvent, isTestServer } from "./lib/claude.mjs";
-import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageView, dailyUsageSnapshot, dailyUsageView, dailyBudgetPct, savingState, backgroundSettings } from "./lib/usage.mjs";
+import { parseRateLimitEvent, mergeUsage, weeklyAlertKey, usageSummary, usageView, dailyUsageSnapshot, usageDayLog, dailyUsageView, dailyBudgetPct, savingState, backgroundSettings } from "./lib/usage.mjs";
 import { showToast } from "./lib/notify.mjs";
 import { readFollowups, writeFollowups, dueFollowups, markOverdue, followupCard, closeFollowupsFor, FOLLOWUP_ABOUT_MAX } from "./lib/followups.mjs";
 import { readPlanner, writePlanner, pendingPlanner, markQueued, plannerCard } from "./lib/planner.mjs";
@@ -773,7 +773,8 @@ onRateLimitEvent((ev) => {
       // Dato nuevo: el modo ahorro decide otra vez y la decisión queda guardada para cuando el dato envejezca.
       sv = savingNow(settings, { ...s, usage }, now);
       // La base del uso de hoy: el primer dato semanal del día local (lib/usage.mjs).
-      st = { ...s, usage, usageDaily: dailyUsageSnapshot(s.usageDaily, usage, now), saving: sv.decision, ...(alertKey ? { usageWeeklyAlerted: alertKey } : {}) };
+      const usageDaily = dailyUsageSnapshot(s.usageDaily, usage, now);
+      st = { ...s, usage, usageDaily, usageDayLog: usageDayLog(s.usageDayLog, usageDaily, usage, now), saving: sv.decision, ...(alertKey ? { usageWeeklyAlerted: alertKey } : {}) };
       return st;
     });
     const opts = usageOpts(st, settings);
@@ -1455,10 +1456,10 @@ function startWeekly(now, settings, sv) {
   weeklyRunning = (async () => {
     await updateState((s) => ({ ...s, weekly: { date, at: now.toISOString() } }));
     const r = weekRange(date);
-    const [plan, cal, state, messages, gh] = await Promise.all([
-      readJson("plan.json"), readJson("calendar.json"), getState(), weeklyMessages(), fetchMergedPrs({ run: cmdRunner, since: r.start }),
+    const [plan, cal, state, messages, gh, conversations] = await Promise.all([
+      readJson("plan.json"), readJson("calendar.json"), getState(), weeklyMessages(), fetchMergedPrs({ run: cmdRunner, since: r.start }), allConversations(),
     ]);
-    const review = buildWeeklyReview({ date, events: cal && cal.events, plan, messages, gh, usage: state.usage, now });
+    const review = buildWeeklyReview({ date, events: cal && cal.events, plan, messages, gh, usage: state.usage, dayLog: state.usageDayLog, conversations, now });
     const rec = await runWeekly({ review, settings, sv, now });
     broadcast({ type: "data-changed" });
     notifyWidget(weeklyNotice(rec));

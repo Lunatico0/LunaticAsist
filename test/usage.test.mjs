@@ -1,7 +1,7 @@
 import "./helpers/profile.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRateLimitEvent, mergeUsage, usageLevel, usageView, weeklyAlertKey, usageSummary, dailyBudgetPct, dailyUsageSnapshot, dailyUsageView, DEFAULT_USAGE_ALERT_PCT } from "../lib/usage.mjs";
+import { parseRateLimitEvent, mergeUsage, usageLevel, usageView, weeklyAlertKey, usageSummary, dailyBudgetPct, dailyUsageSnapshot, dailyUsageView, usageDayLog, DEFAULT_USAGE_ALERT_PCT } from "../lib/usage.mjs";
 
 // Evento real del stream de claude -p (CLI 2.1.280, 18/11 10:05 AR).
 const REAL = {
@@ -276,4 +276,22 @@ test("backgroundSettings: en modo ahorro lo de fondo va con Haiku y a la mitad; 
   assert.equal(cut.autoWakeDailyMax, 0);
   assert.equal(cut.fullReadDailyMax, 0);
   assert.deepEqual(base.models, { chat: "opus", sync: "sonnet", wake: "sonnet" }, "no muta los ajustes");
+});
+
+test("usageDayLog: guarda startPct y pct del dia, no muta y conserva 14 fechas", () => {
+  const now = new Date("2026-11-27T15:00:00Z");
+  const usage = { windows: { seven_day: { pct: 40, resetsAt: "2026-11-29T12:00:00Z" } } };
+  const snap = { date: "2026-11-27", weeklyStartPct: 30, resetsAt: "2026-11-29T12:00:00Z" };
+  const prev = { "2026-11-26": { startPct: 20, pct: 30 } };
+  const out = usageDayLog(prev, snap, usage, now);
+  assert.deepEqual(out, { "2026-11-26": { startPct: 20, pct: 30 }, "2026-11-27": { startPct: 30, pct: 40 } });
+  assert.deepEqual(prev, { "2026-11-26": { startPct: 20, pct: 30 } }, "no muta");
+  assert.equal(usageDayLog(prev, { ...snap, date: "2026-11-26" }, usage, now), prev, "snap viejo: sin cambios");
+  assert.deepEqual(usageDayLog(null, snap, { windows: {} }, now), {}, "sin pct");
+  const many = {};
+  for (let d = 1; d <= 20; d++) many[`2026-11-${String(d).padStart(2, "0")}`] = { startPct: 0, pct: 1 };
+  const keys = Object.keys(usageDayLog(many, snap, usage, now));
+  assert.equal(keys.length, 14);
+  assert.equal(keys[keys.length - 1], "2026-11-27");
+  assert.ok(!keys.includes("2026-11-01"));
 });

@@ -125,13 +125,14 @@ test("buildWeeklyReview y weeklyLines: todo lo local, con el uso total (no hay m
   assert.deepEqual(r.meetings, { count: 1, minutes: 90 });
   assert.equal(r.prs.status, "ok");
   assert.equal(r.usage.weeklyPct, 62);
-  assert.equal(r.usage.perSession, false);
+  assert.equal(r.usage.perSession, undefined);
+  assert.equal(r.usage.approx, true);
   const lines = W.weeklyLines(r);
   assert.ok(lines.includes("Reuniones: 1, 1 h 30 min."), JSON.stringify(lines));
   assert.ok(lines.includes("PRs mergeados: 1."), JSON.stringify(lines));
   assert.ok(lines.includes("Plan: 1 hecho, 1 pendiente."), JSON.stringify(lines));
   assert.ok(lines.includes("Sesiones: kiosko-api (1)."), JSON.stringify(lines));
-  assert.ok(lines.includes("Uso semanal: 62 % (total; no hay medición por sesión)."), JSON.stringify(lines));
+  assert.ok(lines.includes("Uso semanal: 62 % (total de la cuenta)."), JSON.stringify(lines));
   const noGh = W.weeklyLines({ ...r, prs: { status: "sin-gh", prs: [] } });
   assert.ok(noGh.includes("PRs mergeados: no pude leer gh (sin-gh)."), JSON.stringify(noGh));
 });
@@ -257,4 +258,25 @@ test("weeklyNotice: aviso del widget con el resumen y Ver en Hoy", () => {
   assert.match(ok.text, /Propuesta para el lunes: 1 ítem\./);
   assert.ok(!DASH.test(n.text + ok.text));
   assert.equal(passesFocus(n), true, "como el cierre, pasa el modo foco");
+});
+
+test("buildWeeklyReview: byDay desde el log y byConversation con costo aproximado de la semana", () => {
+  const msg = (key, hhmm, cost) => ({ role: "assistant", ts: at(key, hhmm).toISOString(), cost });
+  const r = W.buildWeeklyReview({
+    date: FRI, events: [], plan: null, messages: [], gh: { status: "ok", prs: [] },
+    usage: { windows: { seven_day: { pct: 62, resetsAt: "2026-11-29T12:00:00Z" } } },
+    dayLog: { "2026-11-22": { startPct: 0, pct: 5 }, "2026-11-23": { startPct: 10, pct: 22 }, "2026-11-25": { startPct: 30, pct: 28 } },
+    conversations: [
+      { title: "Chica", messages: [msg("2026-11-24", "10:00", 0.304), msg("2026-11-20", "10:00", 9)] },
+      { title: "Grande", messages: [msg("2026-11-25", "10:00", 1.2), msg("2026-11-26", "10:00", 0.55)] },
+      { title: "", messages: [msg("2026-11-26", "11:00", 0.1)] },
+      { title: "Gratis", messages: [msg("2026-11-26", "11:00", 0), { role: "user", ts: at("2026-11-26", "11:00").toISOString() }] },
+    ],
+    now: at(FRI, "18:05"),
+  });
+  assert.deepEqual(r.usage.byDay, [{ date: "2026-11-23", usedPct: 12 }, { date: "2026-11-25", usedPct: 0 }]);
+  assert.deepEqual(r.usage.byConversation, [{ title: "Grande", usd: 1.75 }, { title: "Chica", usd: 0.3 }, { title: "Sin título", usd: 0.1 }]);
+  const none = W.buildWeeklyReview({ date: FRI, events: [], plan: null, messages: [], gh: null, usage: null, now: at(FRI, "18:05") });
+  assert.deepEqual(none.usage.byDay, []);
+  assert.deepEqual(none.usage.byConversation, []);
 });

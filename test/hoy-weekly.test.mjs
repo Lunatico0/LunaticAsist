@@ -47,3 +47,17 @@ test("weeklyLines y hoursText: las líneas del resumen", () => {
   const lines = H.weeklyLines({ meetings: { count: 0, minutes: 0 }, prs: { status: "ok", prs: [] }, plan: { done: [{}, {}], pending: [] }, sessions: [], usage: { weeklyPct: null } });
   assert.deepEqual(lines, ["Reuniones: ninguna.", "PRs mergeados: 0.", "Plan: 2 hechos, 0 pendientes.", "Sesiones: ninguna te escribió esta semana.", "Uso semanal: sin dato."]);
 });
+
+test("weeklyLines: uso total, por dia y gasto aproximado por conversacion", () => {
+  const base = { meetings: { count: 0, minutes: 0 }, prs: { status: "ok", prs: [] }, plan: { done: [], pending: [] }, sessions: [] };
+  const lines = H.weeklyLines({ ...base, usage: {
+    weeklyPct: 62,
+    byDay: [{ date: "2026-11-23", usedPct: 12 }, { date: "2026-11-24", usedPct: 8 }],
+    byConversation: [{ title: "Grande", usd: 1.2 }, { title: "Otra", usd: 0.85 }],
+  } });
+  assert.ok(lines.includes("Uso semanal: 62 % (total de la cuenta)."), JSON.stringify(lines));
+  assert.ok(lines.includes("Por día: lun 12 %, mar 8 %."), JSON.stringify(lines));
+  assert.ok(lines.includes("Gasto aproximado por conversación: Grande 1,20 US$, Otra 0,85 US$ (estimado)."), JSON.stringify(lines));
+  const plain = H.weeklyLines({ ...base, usage: { weeklyPct: 10, byDay: [], byConversation: [] } });
+  assert.equal(plain.length, 5);
+});

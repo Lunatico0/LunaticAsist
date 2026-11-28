@@ -611,6 +611,7 @@ export function closingBack(answer, time = null) {
 }
 
 // ---------- repaso del viernes ----------
+const WEEKLY_DAYS = ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"];
 const weeklyPlural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
 /** "2 h", "1 h 35 min", "40 min". */
@@ -633,7 +634,11 @@ export function weeklyLines(review) {
   const ss = review.sessions || [];
   out.push(ss.length ? `Sesiones: ${ss.map((s) => `${s.name} (${s.count})`).join(", ")}.` : "Sesiones: ninguna te escribió esta semana.");
   const u = review.usage || {};
-  out.push(Number.isFinite(u.weeklyPct) ? `Uso semanal: ${u.weeklyPct} % (total; no hay medición por sesión).` : "Uso semanal: sin dato.");
+  out.push(Number.isFinite(u.weeklyPct) ? `Uso semanal: ${u.weeklyPct} % (total de la cuenta).` : "Uso semanal: sin dato.");
+  const days = (u.byDay || []).filter((d) => d && /^\d{4}-\d{2}-\d{2}$/.test(d.date));
+  if (days.length) out.push(`Por día: ${days.map((d) => `${WEEKLY_DAYS[new Date(+d.date.slice(0, 4), +d.date.slice(5, 7) - 1, +d.date.slice(8, 10)).getDay()]} ${d.usedPct} %`).join(", ")}.`);
+  const convs = u.byConversation || [];
+  if (convs.length) out.push(`Gasto aproximado por conversación: ${convs.map((c) => `${c.title} ${Number(c.usd).toFixed(2).replace(".", ",")} US$`).join(", ")} (estimado).`);
   return out;
 }
 
