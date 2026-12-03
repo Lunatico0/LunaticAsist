@@ -88,3 +88,30 @@ test("createDeckNotifier: emite solo cuando cambia y nunca repite lo mismo", asy
   assert.equal(out[2].state, "waiting");
   assert.equal(out[2].last.ts, "2026-12-01T10:03:00.000Z");
 });
+
+const g = (ts, extra = {}) => ({ id: `g-${ts}`, role: "agent", from: "kiosko-0a", content: `Aviso ${ts}. Detalle.`, ts, delivered: false, ...extra });
+
+test("computeDeck: un aviso de sesión (role agent) como último mensaje cuenta como sin contestar", () => {
+  const d = computeDeck([conv("conv-aaa", [u("2026-12-01T10:00:00.000Z"), g("2026-12-01T10:01:00.000Z")])]);
+  assert.equal(d.unanswered, 1);
+  assert.equal(d.state, "waiting");
+  assert.equal(d.last.conversationId, "conv-aaa");
+  assert.equal(d.last.summary, "Aviso 2026-12-01T10:01:00.000Z.");
+  assert.deepEqual(d.last.suggestions, []);
+});
+
+test("computeDeck: un aviso de sesión seguido de una respuesta del usuario ya no cuenta", () => {
+  const d = computeDeck([conv("conv-aaa", [g("2026-12-01T10:01:00.000Z"), u("2026-12-01T10:02:00.000Z")])]);
+  assert.equal(d.unanswered, 0);
+  assert.equal(d.state, "idle");
+  assert.equal(d.last.conversationId, "conv-aaa", "el fallback any incluye los avisos");
+});
+
+test("computeDeck: last es el más reciente entre avisos y respuestas del asistente sin contestar", () => {
+  const d = computeDeck([
+    conv("conv-aaa", [a("2026-12-01T10:00:00.000Z")]),
+    conv("conv-bbb", [g("2026-12-01T11:00:00.000Z")]),
+  ]);
+  assert.equal(d.unanswered, 2);
+  assert.equal(d.last.conversationId, "conv-bbb");
+});
