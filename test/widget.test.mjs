@@ -41,6 +41,11 @@ test("noticeFromChat: sin RESUMEN guardado, la primera oración sin markdown (nu
   assert.doesNotMatch(noticeFromChat({ content: "Mi señor, ok.", summary: "Todo ok.", status: "ok" }).text, /RESUMEN/);
 });
 
+test("noticeFromWake: con varias sugerencias el widget de escritorio sigue usando solo la primera", () => {
+  assert.deepEqual(noticeFromWake({ from: "x", content: "ok", summary: "Listo.", suggestions: ["Uno", "Dos", "Tres"] }).suggestions, ["Uno"]);
+  assert.deepEqual(noticeFromChat({ content: "ok", summary: "Listo.", suggestions: ["Uno", "Dos", "Tres"], status: "ok" }).suggestions, ["Uno"]);
+});
+
 test("noticeFromWake: el aviso de una respuesta de sesión lleva el resumen; sin texto del asistente, lo que dijo la sesión", () => {
   assert.deepEqual(noticeFromWake({ from: "peluqueria-0e", content: "Mi señor, terminó el build. Detalle.", summary: "Peluqueria terminó.", suggestions: ["Dale"] }),
     { kind: "agent", title: "Respuesta de peluqueria-0e", text: "Peluqueria terminó.", open: "#/chat", suggestions: ["Dale"] });

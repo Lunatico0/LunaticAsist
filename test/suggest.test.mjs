@@ -4,14 +4,21 @@ import assert from "node:assert/strict";
 import { extractSuggestions, ghostFor, tabComplete, createDrafts } from "../public/suggest.js";
 import { stripActionBlocks } from "../public/md.js";
 
-test("extractSuggestions saca el bloque y deja UNA sola sugerencia: la primera (la recomendada)", () => {
-  const r = extractSuggestions('Listo, lo agendé.\n\n```asistente-suggest\n["Gracias", "¿Qué más tengo hoy?", "Movelo a las 16"]\n```');
+test("extractSuggestions saca el bloque y guarda hasta 2 sugerencias, en orden (la primera es la recomendada)", () => {
+  const r = extractSuggestions('Listo, lo agendé.\n\n```asistente-suggest\n["Gracias", "¿Qué más tengo hoy?", "Movelo a las 16", "Una cuarta"]\n```');
   assert.equal(r.clean, "Listo, lo agendé.");
-  assert.deepEqual(r.suggestions, ["Gracias"]);
+  assert.deepEqual(r.suggestions, ["Gracias", "¿Qué más tengo hoy?"]);
+});
+
+test("extractSuggestions: las 2 salen de las válidas (saltea vacías) y cada una topa en 200 caracteres", () => {
+  const r = extractSuggestions('x\n```asistente-suggest\n["", "  ", "Uno", "' + "a".repeat(250) + '", "Tres"]\n```');
+  assert.equal(r.suggestions.length, 2);
+  assert.equal(r.suggestions[0], "Uno");
+  assert.equal(r.suggestions[1].length, 200);
 });
 
 test("extractSuggestions acepta una por línea o un texto suelto, y saltea las vacías", () => {
-  assert.deepEqual(extractSuggestions("Hola\n```asistente-suggest\n\n- Dale\n* Mañana\n```").suggestions, ["Dale"]);
+  assert.deepEqual(extractSuggestions("Hola\n```asistente-suggest\n\n- Dale\n* Mañana\n```").suggestions, ["Dale", "Mañana"]);
   assert.deepEqual(extractSuggestions('Hola\n```asistente-suggest\n"Dale, agendalo"\n```').suggestions, ["Dale, agendalo"]);
 });
 
@@ -37,9 +44,10 @@ test("tabComplete: completa la única sugerencia; ya completa o con otro texto, 
   assert.equal(tabComplete("", []), null);
 });
 
-test("el system prompt pide UNA sola respuesta sugerida", async () => {
+test("el system prompt pide hasta 2 respuestas rápidas cortas", async () => {
   const { SUGGEST_HELP } = await import("../lib/chat.mjs");
-  assert.match(SUGGEST_HELP, /UNA sola/);
+  assert.match(SUGGEST_HELP, /hasta 2 respuestas/);
+  assert.doesNotMatch(SUGGEST_HELP, /UNA sola/);
   assert.doesNotMatch(SUGGEST_HELP, /de 1 a 3/);
 });
 

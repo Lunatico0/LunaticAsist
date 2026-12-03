@@ -1,8 +1,10 @@
-// Respuesta sugerida: el asistente manda UNA, la que recomienda, en la misma respuesta
-// (bloque ```asistente-suggest```, costo extra cero). Si manda más, se usa la primera.
+// Respuesta sugerida: el asistente manda la que recomienda primero, en la misma respuesta
+// (bloque ```asistente-suggest```, costo extra cero). Se guardan hasta 2 (las respuestas rápidas
+// del deck); la web y el widget de escritorio usan solo la primera.
 // Se muestra solo como texto fantasma en el campo: Tab la completa, Escape la descarta. Módulo compartido: lo usan el server
 // (para sacar el bloque y guardarlas), la UI y los tests.
 
+const MAX_SUGGESTIONS = 2;
 const BLOCK_RE = /```asistente-suggest[ \t]*\r?\n([\s\S]*?)```/g;
 
 export function extractSuggestions(text) {
@@ -18,7 +20,7 @@ export function extractSuggestions(text) {
   const suggestions = [];
   for (const raw of found) {
     const sug = String(raw ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
-    if (sug) { suggestions.push(sug); break; }
+    if (sug) { suggestions.push(sug); if (suggestions.length >= MAX_SUGGESTIONS) break; }
   }
   return { clean, suggestions };
 }
