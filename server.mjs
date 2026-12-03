@@ -49,6 +49,7 @@ import { routeMessage } from "./lib/router.mjs";
 import { launchTerminal } from "./lib/terminal.mjs";
 import { teamsQuickPrompt, runQuick, estadoText, farewellText, costToday, conversationCost, quickPendingItem, recordLocalTurn } from "./lib/quick.mjs";
 import { randomUUID } from "node:crypto";
+import { deckSafe, createDeckNotifier } from "./lib/deck.mjs";
 import { providerStatus, exhaustion } from "./lib/providers.mjs";
 import { testProvider, saveProviderModel } from "./lib/aiproviders.mjs";
 import { keystore, setKeystore, createKeystore } from "./lib/keystore.mjs";
@@ -117,7 +118,15 @@ const clients = new Set();
 function broadcast(event) {
   const data = `data: ${JSON.stringify({ ...event, at: new Date().toISOString() })}\n\n`;
   for (const res of clients) { try { res.write(data); } catch { clients.delete(res); } }
+  // El deck (LunaticDeck) se entera por su propio evento, solo si cambió algo de lo suyo.
+  if (DECK_TRIGGERS.has(event.type) && deckNotifier) deckNotifier.refresh().catch(() => {});
 }
+// Estado liviano para el deck (lib/deck.mjs). Sin timers en reposo: se recalcula donde ya se
+// emiten estos eventos y mientras corre un turno del chat (ahí cambia "respondiendo").
+const DECK_TRIGGERS = new Set(["chat-updated", "agent-reply", "data-changed"]);
+let deckNotifier = null; // se arma después de `live`
+/** Cuerpo de GET /api/deck y del evento SSE "deck". */
+const deckNow = () => deckSafe(allConversations, { thinking: () => chatBusy() || live.busy });
 
 // ---------- helpers http ----------
 function json(res, code, data) {
@@ -185,6 +194,14 @@ const live = new LiveChat({
   // Se reinicia si muere, con espera creciente (5 s, 10 s, 20 s... hasta 5 min).
   onExit: () => { if (!shuttingDown) setTimeout(() => ensureLive().catch(() => {}), Math.min(300000, 5000 * 2 ** Math.min(6, live.restarts++))); },
   onWake: (w) => onLiveWake(w).catch((e) => console.error("vivo:", e)),
+});
+deckNotifier = createDeckNotifier({
+  load: allConversations,
+  thinking: () => chatBusy() || live.busy,
+  emit: (deck) => {
+    const frame = `event: deck\ndata: ${JSON.stringify(deck)}\n\n`;
+    for (const res of clients) { try { res.write(frame); } catch { clients.delete(res); } }
+  },
 });
 let shuttingDown = false;
 /**
@@ -1677,6 +1694,7 @@ const server = http.createServer(async (req, res) => {
 
     if (m === "GET" && pathname === "/api/health") return json(res, 200, { ok: true, version: VERSION, pid: process.pid });
     if (m === "GET" && pathname === "/api/status") return json(res, 200, await statusPayload());
+    if (m === "GET" && pathname === "/api/deck") return json(res, 200, await deckNow());
 
     if (m === "GET" && pathname === "/api/events") {
       res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive" });
@@ -2562,6 +2580,8 @@ async function chatSend(res, convId, { text, provider, from, attachments, full, 
     else if (route.kind === "chat") await ensureLive(cm[1], { full: fullResume }).catch(() => {});
     res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store", Connection: "keep-alive" });
     const send = (ev) => { try { res.write(`data: ${JSON.stringify(ev)}\n\n`); } catch { /* el navegador se fue */ } };
+    // Mientras corre el turno el deck ve "pensando": se recalcula seguido (solo durante el turno, nunca en reposo).
+    const deckTick = setInterval(() => deckNotifier.refresh().catch(() => {}), 500);
     try {
       const msg = route.kind === "chat"
         ? await sendChat({ convId: cm[1], text: chatText, attachments: att.items, provider, settings: await getSettings(), send, startSync: (k, r) => startSync(k, r).catch(() => {}), full: fullResume, think: thinkMore, saving: await savingOn() })
@@ -2573,6 +2593,9 @@ async function chatSend(res, convId, { text, provider, from, attachments, full, 
       if (touchesNotes(msg.actions)) broadcast({ type: "notes" });
     } catch (e) {
       send({ type: "error", error: String(e.message || e) });
+    } finally {
+      clearInterval(deckTick);
+      deckNotifier.refresh().catch(() => {});
     }
     return res.end();
   } finally {
@@ -2631,6 +2654,7 @@ try {
 server.listen(PORT, HOST, () => {
   console.log(`\n  ${APP_NAME}  ->  ${URL_BASE}\n  (Ctrl+C para cerrar)\n`);
   if (!AUTO) console.log(`  Server de test (pid ${process.pid}, puerto ${PORT}): sin jobs automáticos ni claude`);
+  deckNotifier.baseline().catch(() => {});
   if (AUTO) setTimeout(tick, 1500);
   if (!NO_DESKTOP) { checkTeams(); setInterval(checkTeams, 60 * 1000); }
   syncPlanTimes().catch((e) => console.error("preparación:", e));
